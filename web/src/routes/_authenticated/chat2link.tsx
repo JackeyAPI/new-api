@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
 import { Loader2 } from 'lucide-react'
 import { useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -28,6 +28,11 @@ import { resolveChatUrl } from '@/features/chat/lib/chat-links'
 import { handleServerError } from '@/lib/handle-server-error'
 
 export const Route = createFileRoute('/_authenticated/chat2link')({
+  beforeLoad: () => {
+    if (import.meta.env.VITE_DISABLE_EXTERNAL_CHAT === 'true') {
+      throw redirect({ to: '/keys', replace: true })
+    }
+  },
   component: Chat2LinkPage,
 })
 

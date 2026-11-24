@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useStatus } from '@/hooks/use-status'
+import { getPublicApiInfo } from '@/lib/public-api-address'
 
-import type { AnnouncementItem, ApiInfoItem, FAQItem } from '../types'
+import type { AnnouncementItem, FAQItem } from '../types'
 
 /**
  * Get specific list from status data
@@ -38,7 +39,16 @@ export function useStatusData<T = unknown>(
  * Get API info list
  */
 export function useApiInfo() {
-  return useStatusData<ApiInfoItem>('api_info_enabled', 'api_info')
+  const { status, loading } = useStatus()
+  const origin = typeof window === 'undefined' ? '' : window.location.origin
+  return {
+    ...getPublicApiInfo(
+      status,
+      import.meta.env.VITE_PUBLIC_API_BASE_URL,
+      origin
+    ),
+    loading,
+  }
 }
 
 /**

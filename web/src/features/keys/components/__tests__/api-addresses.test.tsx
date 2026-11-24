@@ -214,3 +214,21 @@ it('keeps long addresses readable within the scrollable panel and updates when c
   )
   expect(await navigator.clipboard.readText()).toBe('https://new.example.com')
 })
+
+it('copies the deployment gateway while portal status has no API list', async () => {
+  vi.stubEnv('VITE_PUBLIC_API_BASE_URL', 'https://api.example.com')
+  try {
+    const user = userEvent.setup()
+    renderAddresses({ server_address: 'https://portal.example.com' })
+    await user.click(screen.getByRole('button', { name: 'API Addresses' }))
+    const dialog = await screen.findByRole('dialog', { name: 'API Addresses' })
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Copy API URL: https://api.example.com',
+      })
+    )
+    expect(await navigator.clipboard.readText()).toBe('https://api.example.com')
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})

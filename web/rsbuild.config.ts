@@ -53,6 +53,18 @@ export default defineConfig(({ envMode }) => {
       },
     },
     source: {
+      define: {
+        'import.meta.env.VITE_PUBLIC_API_BASE_URL': JSON.stringify(
+          process.env.VITE_PUBLIC_API_BASE_URL ??
+            env.rawPublicVars.VITE_PUBLIC_API_BASE_URL ??
+            ''
+        ),
+        'import.meta.env.VITE_DISABLE_EXTERNAL_CHAT': JSON.stringify(
+          process.env.VITE_DISABLE_EXTERNAL_CHAT ??
+            env.rawPublicVars.VITE_DISABLE_EXTERNAL_CHAT ??
+            'false'
+        ),
+      },
       entry: {
         index: './src/main.tsx',
       },

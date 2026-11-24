@@ -21,6 +21,8 @@ import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
+
 import { CCSwitchDialog } from '../cc-switch-dialog'
 
 let queryClient: QueryClient
@@ -70,6 +72,25 @@ describe('CC Switch model selection', () => {
       expect(dialog).toBeVisible()
     }
   )
+
+  it('imports the public Codex endpoint and keeps the web portal as the homepage', async () => {
+    queryClient.setQueryData(STATUS_QUERY_KEY, {
+      server_address: window.location.origin,
+      api_info: [{ url: 'https://api.example.com/proxy/v1/' }],
+    })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    renderDialog()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('radio', { name: 'Codex' }))
+    await user.click(screen.getByRole('combobox', { name: 'Primary Model' }))
+    await user.click(await screen.findByRole('option', { name: 'gpt-5.4' }))
+    await user.click(screen.getByRole('button', { name: 'Open CC Switch' }))
+    const url = new URL(String(open.mock.calls[0]?.[0]))
+    expect(url.searchParams.get('endpoint')).toBe(
+      'https://api.example.com/proxy/v1'
+    )
+    expect(url.searchParams.get('homepage')).toBe(window.location.origin)
+  })
 
   it('filters model names and supports keyboard selection and Escape without closing the dialog', async () => {
     renderDialog()
