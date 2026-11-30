@@ -218,6 +218,12 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		}
 	}
 	setting := channel.GetSetting()
+	if setting.OwnedBaseURL != nil && descriptor.Credentialless {
+		// Credentialless GET/HEAD descriptors may point at a public artifact CDN.
+		// Bind the guarded transport to that one origin without replaying headers.
+		artifactOrigin := parsedURL.Scheme + "://" + parsedURL.Host
+		setting.OwnedBaseURL = &artifactOrigin
+	}
 	proxy := strings.TrimSpace(setting.Proxy)
 	if err := validateTaskMediaURL(rawURL, proxy); err != nil {
 		return &taskMediaProxyError{
@@ -227,7 +233,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 
 	client := service.GetSSRFProtectedHTTPClient()
-	if proxy != "" {
+	if proxy != "" || setting.OwnedBaseURL != nil {
 		client, err = service.GetHttpClientWithProxySettings(proxy, setting)
 		if err != nil {
 			return &taskMediaProxyError{

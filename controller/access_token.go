@@ -169,6 +169,10 @@ func CreateAccessToken(c *gin.Context) {
 		return
 	}
 	if err := model.CreateUserAccessToken(identity.UserID, token, service.AccessTokenMaxPerUser); err != nil {
+		if errors.Is(err, model.ErrAccessTokenAccountForbidden) {
+			writeAccessTokenError(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", "Unauthorized, insufficient privileges")
+			return
+		}
 		if errors.Is(err, model.ErrAccessTokenLimit) {
 			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_LIMIT", "You can create at most {{count}} access tokens", map[string]any{"count": service.AccessTokenMaxPerUser})
 			return
@@ -350,6 +354,14 @@ func GetAuditLogs(c *gin.Context) {
 	}
 	filter := model.AuditLogFilter{Username: c.Query("username"), Category: c.Query("category"), TokenRef: c.Query("token_ref"), ExcludeTokenRef: c.Query("exclude_token_ref"), RequestId: c.Query("request_id")}
 	viewerRole := c.GetInt("role")
+	if raw := c.Query("channel_id"); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id <= 0 || viewerRole != common.RoleRootUser || c.FullPath() == "/api/audit/self" {
+			common.ApiErrorMsg(c, "Invalid audit filters")
+			return
+		}
+		filter.ChannelID = id
+	}
 	if c.FullPath() == "/api/audit/self" {
 		filter.UserId = c.GetInt("id")
 		filter.Username = ""

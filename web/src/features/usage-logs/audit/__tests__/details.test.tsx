@@ -34,6 +34,8 @@ import zh from '@/i18n/locales/zh.json'
 import type { PermissionResourceDef } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import dayjs from '@/lib/dayjs'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { AuditLog } from '../api'
 import { AuditLogDetailsDialog } from '../components/audit-log-details-dialog'
@@ -469,6 +471,59 @@ it('translates changed field names and shows unknown nested metadata as readable
   expect(dialog).not.toHaveTextContent('[object Object]')
   expect(dialog.querySelector('pre')).not.toBeInTheDocument()
 })
+
+it.each([ROLE.SUPER_ADMIN, ROLE.ADMIN])(
+  'displays the recorded channel snapshots only for Root (viewer role %i)',
+  async (role) => {
+    const auth = useAuthStore.getState().auth
+    useAuthStore.setState({
+      auth: { ...auth, user: { id: 10, username: 'operator', role } },
+    })
+    try {
+      const { dialog } = await openDetails({
+        ...entry,
+        channel_id: 42,
+        other: {
+          root_info: {
+            owner_user_id: 21,
+            before: { base_url: 'https://a.example', models: '', status: 2 },
+            after: {
+              base_url: 'https://b.example',
+              models: 'gpt-4',
+              status: 1,
+              keys: [{ hint: '****1234', status: 1 }],
+            },
+          },
+        },
+      })
+      if (role !== ROLE.SUPER_ADMIN) {
+        expect(within(dialog).queryByRole('table')).not.toBeInTheDocument()
+        expect(dialog).not.toHaveTextContent('https://b.example')
+        return
+      }
+      const comparison = within(dialog).getByRole('table', {
+        name: 'Channel configuration',
+      })
+      for (const [label, previous, next] of [
+        ['Base URL', 'https://a.example', 'https://b.example'],
+        ['Models', 'None', 'gpt-4'],
+        ['Status', 'Disabled', 'Enabled'],
+        ['API Keys', 'Not recorded', '****1234 (Enabled)'],
+      ]) {
+        const row = within(comparison).getByRole('row', {
+          name: new RegExp(`^${label} `),
+        })
+        expect(
+          within(row)
+            .getAllByRole('cell')
+            .map((cell) => cell.textContent)
+        ).toEqual([previous, next])
+      }
+    } finally {
+      useAuthStore.setState({ auth })
+    }
+  }
+)
 
 it.each([null, undefined, '', '{broken', [], 42])(
   'preserves request details when metadata is missing or invalid (%s)',

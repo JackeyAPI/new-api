@@ -704,6 +704,9 @@ func TestEngineInterruptsLongRunningHook(t *testing.T) {
 }
 
 func TestEngineMemoryLimitIsPerHookCall(t *testing.T) {
+	previousLimit := constant.PluginMemoryLimitMB
+	constant.PluginMemoryLimitMB = 8
+	t.Cleanup(func() { constant.PluginMemoryLimitMB = previousLimit })
 	engine, err := Compile(`let calls = 0;
 export function run(mib) {
   calls++;

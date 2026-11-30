@@ -305,7 +305,7 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	}
 	tasks := make([]*model.Task, 0, len(taskIds))
 	for _, upstreamID := range taskIds {
-		if task := taskM[upstreamID]; task != nil {
+		if task := taskM[upstreamID]; task != nil && ch.CanUseTaskCredential(task) {
 			tasks = append(tasks, task)
 		}
 	}
@@ -567,6 +567,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if task == nil {
 		logger.LogError(ctx, common.LogText("Task %s not found in taskM", taskId))
 		return fmt.Errorf("task %s not found", taskId)
+	}
+	if !ch.CanUseTaskCredential(task) {
+		return fmt.Errorf("task channel destination changed or is disabled")
 	}
 	key := ch.Key
 

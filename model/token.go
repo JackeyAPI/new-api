@@ -304,10 +304,42 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	return token, nil
 }
 
+// Insert serializes issuing a relay key with role changes that revoke existing
+// credentials. A request authenticated before a promotion cannot issue a new
+// key after the account becomes a channel administrator.
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var owner User
+		if err := lockForUpdate(tx).Select("id", "role", "status").Take(&owner, token.UserId).Error; err != nil {
+			return err
+		}
+		if owner.Status != common.UserStatusEnabled || owner.Role == common.RoleChannelAdminUser {
+			return common.NewMessage("Unauthorized, insufficient privileges")
+		}
+		return tx.Create(token).Error
+	})
+}
+
+// The caller holds the user row. Include soft-deleted IDs so even an old,
+// still-authenticated Redis token snapshot cannot revive after a later demotion.
+func revokeUserRelayTokens(tx *gorm.DB, user *User) error {
+	var newest []int
+	if err := lockForUpdate(tx.Unscoped()).Model(&Token{}).Where("user_id = ?", user.Id).
+		Order("id desc").Limit(1).Pluck("id", &newest).Error; err != nil {
+		return err
+	}
+	if len(newest) > 0 && newest[0] > user.RevokedRelayTokenID {
+		if err := tx.Model(user).UpdateColumn("revoked_relay_token_id", newest[0]).Error; err != nil {
+			return err
+		}
+	}
+	return tx.Where("user_id = ?", user.Id).Delete(&Token{}).Error
+}
+
+// RelayTokenRevoked compares signed immutable token identity against the current
+// account's signed, version-fenced cutoff without a database query on a cache hit.
+func (user *UserBase) RelayTokenRevoked(token *Token) bool {
+	return token.UserId != user.Id || token.Id <= user.RevokedRelayTokenID
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values

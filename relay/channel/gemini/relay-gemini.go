@@ -611,6 +611,7 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 
 	allModels := make([]string, 0)
 	nextPageToken := ""
+	inventoryRemaining := service.OwnedChannelInventoryLimit
 	maxPages := 100 // Safety limit to prevent infinite loops
 
 	for range maxPages {
@@ -634,6 +635,9 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 			return nil, fmt.Errorf("request failed: %v", err)
 		}
 
+		if setting.OwnedBaseURL != nil {
+			response.Body = http.MaxBytesReader(nil, response.Body, inventoryRemaining)
+		}
 		if response.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(response.Body)
 			response.Body.Close()
@@ -648,6 +652,7 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 			return nil, fmt.Errorf("failed to read response: %v", err)
 		}
 
+		inventoryRemaining -= int64(len(body))
 		var modelsResponse GeminiModelsResponse
 		if err = common.Unmarshal(body, &modelsResponse); err != nil {
 			return nil, fmt.Errorf("failed to parse response: %v", err)

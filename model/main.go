@@ -233,7 +233,8 @@ func InitDB() (err error) {
 }
 
 func InitLogDB() (err error) {
-	if os.Getenv("LOG_SQL_DSN") == "" {
+	logDSN := os.Getenv("LOG_SQL_DSN")
+	if logDSN == "" || logDSN == os.Getenv("SQL_DSN") || (strings.HasPrefix(logDSN, "local") && common.UsingMainDatabase(common.DatabaseTypeSQLite)) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
@@ -323,6 +324,9 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 }
 
 func migrateDB() error {
+	if err := migrateUnassignedOwnedChannels(DB); err != nil {
+		return err
+	}
 	if err := migrateTokenKeyUniqueness(DB); err != nil {
 		return err
 	}
@@ -341,6 +345,7 @@ func migrateDB() error {
 
 	err := DB.AutoMigrate(
 		&Channel{},
+		&AuditLog{},
 		&Token{},
 		&User{},
 		&UserSession{},
@@ -414,6 +419,16 @@ func migrateLOGDB() error {
 func migrateClickHouseLogDB() error {
 	ttlDays := clickHouseLogTTLDays()
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
+		return err
+	}
+	// CREATE IF NOT EXISTS does not upgrade existing MergeTree tables. Rows
+	// recorded without a channel or upstream ID retain an unknown value.
+	if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS channel_id Int32 DEFAULT 0, ADD COLUMN IF NOT EXISTS upstream_request_id String DEFAULT ''").Error; err != nil {
+		return err
+	}
+	// Keep the general log ordering and bound per-channel scans of new/merged
+	// parts without rebuilding the historical table at application startup.
+	if err := LOG_DB.Exec("ALTER TABLE logs ADD INDEX IF NOT EXISTS idx_owned_channel_consumption (channel_id,type,created_at,id) TYPE minmax GRANULARITY 1").Error; err != nil {
 		return err
 	}
 	return syncClickHouseLogTTL(ttlDays)

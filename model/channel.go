@@ -9,18 +9,19 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
-	"github.com/samber/lo"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -28,6 +29,7 @@ import (
 type Channel struct {
 	Id                 int     `json:"id"`
 	OwnerUserID        int     `json:"owner_user_id" gorm:"not null;default:0;index"`
+	PlatformBlocked    bool    `json:"platform_blocked" gorm:"not null;default:false"`
 	Type               int     `json:"type" gorm:"default:0"`
 	Key                string  `json:"key" gorm:"not null"`
 	OpenAIOrganization *string `json:"openai_organization"`
@@ -62,7 +64,8 @@ type Channel struct {
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
 	// cache info
-	Keys []string `json:"-" gorm:"-"`
+	Keys          []string `json:"-" gorm:"-"`
+	pollingCursor *atomic.Int64
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
@@ -266,24 +269,22 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		selectedIdx := enabledIdx[rand.Intn(len(enabledIdx))]
 		return keys[selectedIdx], selectedIdx, nil
 	case constant.MultiKeyModePolling:
-		// Use channel-specific lock to ensure thread-safe polling
-
-		channelInfo, err := CacheGetChannelInfo(channel.Id)
-		if err != nil {
-			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		start := channel.ChannelInfo.MultiKeyPollingIndex
+		cursor := channel.pollingCursor
+		if common.MemoryCacheEnabled && cursor == nil {
+			if cached, err := CacheGetChannel(channel.Id); err == nil && cached.Key == channel.Key {
+				cursor = cached.pollingCursor
+			}
 		}
-		defer func() {
-			if common.DebugEnabled {
-				logger.LogDebug(nil, "channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex)
+		if cursor != nil {
+			start = int(cursor.Load())
+		} else if !common.MemoryCacheEnabled {
+			info, err := CacheGetChannelInfo(channel.Id)
+			if err != nil {
+				return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 			}
-			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
-			} else {
-				// CacheUpdateChannel(channel)
-			}
-		}()
-		// Start from the saved polling index and look for the next enabled key
-		start := channelInfo.MultiKeyPollingIndex
+			start = info.MultiKeyPollingIndex
+		}
 		if start < 0 || start >= len(keys) {
 			start = 0
 		}
@@ -291,7 +292,13 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 			idx := (start + i) % len(keys)
 			if getStatus(idx) == common.ChannelStatusEnabled {
 				// update polling index for next call (point to the next position)
-				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
+				next := (idx + 1) % len(keys)
+				if cursor != nil {
+					cursor.Store(int64(next))
+				} else if !common.MemoryCacheEnabled {
+					channel.ChannelInfo.MultiKeyPollingIndex = next
+					_ = channel.SaveChannelInfo()
+				}
 				return keys[idx], idx, nil
 			}
 		}
@@ -304,25 +311,57 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 }
 
 func (channel *Channel) SaveChannelInfo() error {
+	if channel.OwnerUserID != 0 {
+		// Another node may have rotated the credentials since the request
+		// selected this channel. Only the cursor of an unchanged key set is ours.
+		_, err := UpdateChannelOtherInfo(channel.Id, func(stored *Channel) (map[string]any, error) {
+			if stored.Key != channel.Key || stored.ChannelInfo.MultiKeyMode != constant.MultiKeyModePolling {
+				return nil, nil
+			}
+			stored.ChannelInfo.MultiKeyPollingIndex = channel.ChannelInfo.MultiKeyPollingIndex
+			return map[string]any{"channel_info": stored.ChannelInfo}, nil
+		})
+		return err
+	}
 	return DB.Model(channel).Update("channel_info", channel.ChannelInfo).Error
 }
 
-func (channel *Channel) GetModels() []string {
-	if channel.Models == "" {
-		return []string{}
+func channelRouteNames(value string) []string {
+	result := make([]string, 0)
+	for part := range strings.SplitSeq(value, ",") {
+		if name := strings.TrimSpace(part); name != "" {
+			result = append(result, name)
+		}
 	}
-	return strings.Split(strings.Trim(channel.Models, ","), ",")
+	return result
+}
+
+// NormalizeOwnedChannelModels enforces the routing footprint of a partner
+// channel for every writer (including platform and bulk model changes).
+func NormalizeOwnedChannelModels(raw string) (string, error) {
+	const maxModels = 100
+	seen := make(map[string]bool)
+	var names []string
+	for part := range strings.SplitSeq(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		if len(name) > 255 || strings.ContainsAny(name, "\x00\r\n") || len(names) >= maxModels {
+			return "", common.NewMessage("Invalid parameters")
+		}
+		names = append(names, name)
+		seen[name] = true
+	}
+	return strings.Join(names, ","), nil
+}
+
+func (channel *Channel) GetModels() []string {
+	return channelRouteNames(channel.Models)
 }
 
 func (channel *Channel) GetGroups() []string {
-	if channel.Group == "" {
-		return []string{}
-	}
-	groups := strings.Split(strings.Trim(channel.Group, ","), ",")
-	for i, group := range groups {
-		groups[i] = strings.TrimSpace(group)
-	}
-	return groups
+	return channelRouteNames(channel.Group)
 }
 
 func (channel *Channel) GetOtherInfo() map[string]any {
@@ -448,7 +487,12 @@ func updateOwnedChannelOtherInfo(channelID int, update func(channel *Channel) (m
 		}
 		if _, writesStatus := updates["status"]; writesStatus && channel.Status != status {
 			if err := tx.Model(&Ability{}).Where("channel_id = ?", channelID).
-				Update("enabled", channel.Status == common.ChannelStatusEnabled).Error; err != nil {
+				Update("enabled", channel.routingEnabled()).Error; err != nil {
+				return err
+			}
+		}
+		if _, writesStatus := updates["status"]; writesStatus {
+			if err := BumpChannelSyncInTx(tx); err != nil {
 				return err
 			}
 		}
@@ -573,32 +617,51 @@ func BatchInsertChannels(channels []Channel) error {
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	// 使用事务 分批删除channel表和abilities表
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return 0, tx.Error
-	}
-	var deletedCount int64
-	for _, chunk := range lo.Chunk(ids, 200) {
-		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
-		if result.Error != nil {
-			tx.Rollback()
-			return 0, result.Error
+	return DeleteChannelRecords(context.Background(), ids, nil)
+}
+
+// DeleteChannelRecords executes the hook on the locked configuration before
+// deleting the channel and its abilities. A hook failure rolls back the batch.
+func DeleteChannelRecords(ctx context.Context, ids []int, beforeDelete func(*gorm.DB, *Channel) error) (int64, error) {
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	var count int64
+	var supplier bool
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for chunk := range slices.Chunk(slices.Compact(ids), 200) {
+			var rows []Channel
+			if err := lockForUpdate(tx).Where("id IN ?", chunk).Order("id").Find(&rows).Error; err != nil {
+				return err
+			}
+			for i := range rows {
+				supplier = supplier || rows[i].OwnerUserID != 0
+				if beforeDelete != nil {
+					if err := beforeDelete(tx, &rows[i]); err != nil {
+						return err
+					}
+				}
+			}
+			result := tx.Where("id IN ?", chunk).Delete(&Channel{})
+			if result.Error != nil {
+				return result.Error
+			}
+			count += result.RowsAffected
+			if err := tx.Where("channel_id IN ?", chunk).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
 		}
-		deletedCount += result.RowsAffected
-		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
-			tx.Rollback()
-			return 0, err
+		if supplier {
+			return BumpChannelSyncInTx(tx)
 		}
-	}
-	if err := tx.Commit().Error; err != nil {
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	BumpSyncTopic(SyncTopicChannels)
-	return deletedCount, nil
+	if !supplier && count > 0 {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return count, nil
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -714,7 +777,7 @@ func (channel *Channel) UpdateOwnedRouting() error {
 			return err
 		}
 		if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).
-			Omit("id", "owner_user_id", "key", "channel_info", "status", "other_info").Updates(channel).Error; err != nil {
+			Omit("id", "owner_user_id", "key", "channel_info", "status", "platform_blocked", "other_info").Updates(channel).Error; err != nil {
 			return err
 		}
 		if err := tx.Take(&stored, channel.Id).Error; err != nil {
@@ -751,17 +814,12 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
-	var err error
-	err = DB.Delete(channel).Error
-	if err != nil {
-		return err
+	if channel.Id <= 0 {
+		return gorm.ErrMissingWhereClause
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.DeleteAbilities()
+	_, err := BatchDeleteChannels([]int{channel.Id})
 	return err
 }
-
-var channelStatusLock sync.Mutex
 
 // channelPollingLocks stores locks for each channel.id to ensure thread-safe polling
 var channelPollingLocks sync.Map
@@ -924,121 +982,184 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 	return false
 }
 
-func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
-	// A status set by hand names no key and is never an automatic disable; it
-	// reaches every node within seconds. An automatic change, a disable after a
-	// failure or the re-enable after a test of the key it used, is left to the
-	// periodic channel sync: the keys of busy channels change status often, and
-	// each bump reloads the whole channel cache on every node.
-	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
-	// Runs after the ability update deferred below.
-	defer func() {
-		if changed && bump {
+// UpdateChannelStatus records a request failure, a health check, or a platform
+// action. A cached negative decision may suppress a duplicate failure. Every
+// state transition is checked again against the stored credential and status.
+func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) bool {
+	if usingKey != "" && status == common.ChannelStatusAutoDisabled {
+		writer := false
+		result, _, _ := repeatedChannelFailures.Do(strconv.Itoa(channelId)+":"+usingKey, func() (any, error) {
+			writer = true
+			return updateAndPublishChannelStatus(channelId, usingKey, status, reason), nil
+		})
+		return writer && result.(bool)
+	}
+	return updateAndPublishChannelStatus(channelId, usingKey, status, reason)
+}
+
+var repeatedChannelFailures singleflight.Group
+
+func updateAndPublishChannelStatus(channelId int, usingKey string, status int, reason string) bool {
+	changed, bump := persistChannelStatus(channelId, usingKey, status, reason)
+	if changed {
+		refreshChannelStatusCache(channelId)
+		if bump {
 			BumpSyncTopic(SyncTopicChannels)
 		}
-	}()
-	if common.MemoryCacheEnabled {
-		channelStatusLock.Lock()
-		defer channelStatusLock.Unlock()
 	}
+	return changed
+}
 
-	// ChannelInfo stores both multi-key status and the polling cursor. Hold the
-	// same per-channel lock from the first read through persistence so neither
-	// writer can save a stale JSON snapshot over the other.
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
+func persistChannelStatus(channelId int, usingKey string, status int, reason string) (bool, bool) {
+	lock := GetChannelPollingLock(channelId)
+	lock.Lock()
+	defer lock.Unlock()
 
-	if common.MemoryCacheEnabled {
-		channelCache, _ := CacheGetChannel(channelId)
-		if channelCache == nil {
-			return false
-		}
-		if channelCache.OwnerUserID == 0 {
-			// A request failure must not replace an admin's manual disable;
-			// otherwise automatic recovery could re-enable the channel later.
-			if status == common.ChannelStatusAutoDisabled && channelCache.Status == common.ChannelStatusManuallyDisabled {
-				return false
-			}
-			if channelCache.ChannelInfo.IsMultiKey {
-				beforeStatus := channelCache.Status
-				handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
-				if beforeStatus != channelCache.Status {
-					CacheUpdateChannelStatus(channelId, channelCache.Status)
-				}
-			} else {
-				if channelCache.Status == status {
-					return false
-				}
-				CacheUpdateChannelStatus(channelId, status)
-			}
+	if common.MemoryCacheEnabled && usingKey != "" && status == common.ChannelStatusAutoDisabled {
+		if cached, err := CacheGetChannel(channelId); err == nil && cached.OwnerUserID != 0 &&
+			cached.automaticFailureAlreadyApplied(usingKey) {
+			return false, false
 		}
 	}
 
-	shouldUpdateAbilities := false
-	isOwned := false
-	defer func() {
-		if shouldUpdateAbilities {
-			err := UpdateAbilityStatus(channelId, status == common.ChannelStatusEnabled)
-			if err != nil {
-				common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
-			}
-		}
-	}()
-	// The status, the key statuses and the status reason are written from the
-	// stored row, keeping what another writer stores in other_info meanwhile.
+	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	var updateLegacyAbility bool
+	var enabled bool
 	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
-		isOwned = channel.OwnerUserID != 0
-		shouldUpdateAbilities = false
-		// Check the stored row too, since this node's cache may be stale.
-		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
+		updateLegacyAbility = false
+		oldStatus := channel.Status
+		manual := usingKey == "" && reason != "" && status != common.ChannelStatusAutoDisabled
+		owned := channel.OwnerUserID != 0
+		blocked := owned && manual && status == common.ChannelStatusManuallyDisabled
+		changeBlock := owned && manual && channel.PlatformBlocked != blocked
+		if oldStatus == common.ChannelStatusManuallyDisabled && (status == common.ChannelStatusAutoDisabled || (owned && !manual)) {
 			return nil, nil
 		}
-		// A late health-check success cannot reopen a partner channel that was
-		// manually paused after the check started. A platform enable can.
-		if isOwned && status == common.ChannelStatusEnabled && reason == "" && channel.Status == common.ChannelStatusManuallyDisabled {
+		if owned && channel.PlatformBlocked && !manual {
 			return nil, nil
 		}
-		// The master runs a plugin's scheduled hook when a key is disabled
-		// automatically, so another node's disable reaches it within seconds.
+		if owned && usingKey != "" {
+			if !slices.Contains(channel.GetKeys(), usingKey) || (status == common.ChannelStatusAutoDisabled && channel.automaticFailureAlreadyApplied(usingKey)) {
+				return nil, nil
+			}
+		}
+		overridesKeyExhaustion := manual && status == common.ChannelStatusManuallyDisabled &&
+			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
+		if oldStatus == status && !changeBlock && !overridesKeyExhaustion {
+			return nil, nil
+		}
 		if status == common.ChannelStatusAutoDisabled && !common.IsMasterNode && channelPluginHasHook(channel, "scheduled") {
 			bump = true
 		}
-		// A manual channel operation must replace the exhaustion reason even
-		// when the status value is already manually disabled.
-		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
-			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
-			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
-			return nil, nil
-		}
-
 		if channel.ChannelInfo.IsMultiKey {
-			beforeStatus := channel.Status
 			handlerMultiKeyUpdate(channel, usingKey, status, reason)
-			shouldUpdateAbilities = beforeStatus != channel.Status
 		} else {
 			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
 			channel.Status = status
-			shouldUpdateAbilities = true
 		}
 		updates := map[string]any{"status": channel.Status}
+		if changeBlock {
+			channel.PlatformBlocked = blocked
+			updates["platform_blocked"] = blocked
+		}
 		if channel.ChannelInfo.IsMultiKey {
 			updates["channel_info"] = channel.ChannelInfo
 		}
+		if owned {
+			bump = false
+		} // Already published in the channel transaction.
+		updateLegacyAbility = !owned && oldStatus != channel.Status
+		enabled = channel.Status == common.ChannelStatusEnabled
 		return updates, nil
 	})
-	shouldUpdateAbilities = shouldUpdateAbilities && written && !isOwned
-	if isOwned && written && common.MemoryCacheEnabled {
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
+		}
+		return false, false
+	}
+	if written && updateLegacyAbility {
+		if err := UpdateAbilityStatus(channelId, enabled); err != nil {
+			common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
+		}
+	}
+	return written, bump
+}
+
+func (channel *Channel) automaticFailureAlreadyApplied(key string) bool {
+	if !channel.ChannelInfo.IsMultiKey {
+		return channel.Key == key && channel.Status != common.ChannelStatusEnabled
+	}
+	i := slices.Index(channel.GetKeys(), key)
+	return i >= 0 && channel.ChannelInfo.MultiKeyStatusList[i] != 0 &&
+		channel.ChannelInfo.MultiKeyStatusList[i] != common.ChannelStatusEnabled
+}
+
+// ChannelChangeHook runs after an update under the row lock; an error rolls back the batch.
+type ChannelChangeHook func(*gorm.DB, *Channel, *Channel) error
+
+func runChannelChangeHooks(tx *gorm.DB, before, after *Channel, hooks []ChannelChangeHook) error {
+	for _, hook := range hooks {
+		if err := hook(tx, before, after); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetPlatformChannelStatuses batches publication and reload for the entire
+// selection. Missing and unchanged channel IDs are excluded from the result.
+func SetPlatformChannelStatuses(ids []int, status int, reason string, hooks ...ChannelChangeHook) ([]int, error) {
+	changed := make([]int, 0, len(ids))
+	if len(ids) == 0 {
+		return changed, nil
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := lockForUpdate(tx).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			before := channels[i]
+			written, err := setPlatformChannelStatus(tx, &channels[i], status, reason)
+			if err != nil {
+				return err
+			}
+			if written {
+				if err := runChannelChangeHooks(tx, &before, &channels[i], hooks); err != nil {
+					return err
+				}
+				changed = append(changed, channels[i].Id)
+			}
+		}
+		if len(changed) > 0 {
+			return BumpChannelSyncInTx(tx)
+		}
+		return nil
+	})
+	if err == nil && len(changed) > 0 {
 		InitChannelCache()
 	}
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
+	return changed, err
+}
+
+func setPlatformChannelStatus(tx *gorm.DB, channel *Channel, status int, reason string) (bool, error) {
+	blocked := channel.OwnerUserID != 0 && status == common.ChannelStatusManuallyDisabled
+	info := channel.GetOtherInfo()
+	if channel.Status == status && channel.PlatformBlocked == blocked && info["status_reason"] != ChannelStatusReasonAllKeysDisabled {
+		return false, nil
 	}
-	return written
+	channel.Status, channel.PlatformBlocked = status, blocked
+	info["status_time"], info["status_reason"] = common.GetTimestamp(), reason
+	channel.SetOtherInfo(info)
+	if err := tx.Model(channel).Select("status", "other_info", "platform_blocked").Updates(channel).Error; err != nil {
+		return false, err
+	}
+	err := tx.Model(&Ability{}).Where("channel_id = ?", channel.Id).Update("enabled", channel.routingEnabled()).Error
+	return err == nil, err
 }
 
 // channelPluginHasHook reports a task plugin channel whose plugin exports
@@ -1053,94 +1174,80 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 	return ok && plugin.HasProviderHook(hook)
 }
 
-func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
-}
-
-func DisableChannelByTag(tag string) error {
-	// Explicit tag-level disable also cancels automatic restoration for
-	// channels that were already disabled because all keys were unavailable.
-	var channels []Channel
-	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
-		return err
-	}
-	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
-			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
-				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
-			}
-		}
-	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, false)
-	return err
-}
-
-func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
-	updateData := Channel{}
-	shouldReCreateAbilities := false
-	updatedTag := tag
-	// 如果 newTag 不为空且不等于 tag，则更新 tag
-	if newTag != nil && *newTag != tag {
-		updateData.Tag = newTag
-		updatedTag = *newTag
-	}
-	if modelMapping != nil {
-		updateData.ModelMapping = modelMapping
-	}
-	if models != nil && *models != "" {
-		shouldReCreateAbilities = true
-		updateData.Models = *models
-	}
-	if group != nil && *group != "" {
-		shouldReCreateAbilities = true
-		updateData.Group = *group
-	}
-	if priority != nil {
-		updateData.Priority = priority
-	}
-	if weight != nil {
-		updateData.Weight = weight
-	}
-	if paramOverride != nil {
-		updateData.ParamOverride = paramOverride
-	}
-	if headerOverride != nil {
-		updateData.HeaderOverride = headerOverride
-	}
-
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err == nil {
-			for _, channel := range channels {
-				err = channel.UpdateAbilities(nil)
-				if err != nil {
-					common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
-				}
-			}
-		}
-	} else {
-		err := UpdateAbilityByTag(tag, newTag, priority, weight)
-		if err != nil {
+func changeTaggedChannels(tag string, hooks []ChannelChangeHook, change func(*gorm.DB, *Channel) error) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := lockForUpdate(tx).Where("tag = ?", tag).Order("id").Find(&channels).Error; err != nil {
 			return err
 		}
-	}
-	return nil
+		for i := range channels {
+			before := channels[i]
+			if err := change(tx, &channels[i]); err != nil {
+				return err
+			}
+			if err := runChannelChangeHooks(tx, &before, &channels[i], hooks); err != nil {
+				return err
+			}
+		}
+		if len(channels) > 0 {
+			return BumpChannelSyncInTx(tx)
+		}
+		return nil
+	})
+}
+
+func EnableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
+	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+		_, err := setPlatformChannelStatus(tx, channel, common.ChannelStatusEnabled, "manual tag operation")
+		return err
+	})
+}
+
+func DisableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
+	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+		_, err := setPlatformChannelStatus(tx, channel, common.ChannelStatusManuallyDisabled, "manual tag operation")
+		return err
+	})
+}
+
+func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string, hooks ...ChannelChangeHook) error {
+	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+		if newTag != nil {
+			channel.Tag = newTag
+		}
+		if modelMapping != nil {
+			channel.ModelMapping = modelMapping
+		}
+		if models != nil && *models != "" {
+			channel.Models = *models
+			if channel.OwnerUserID != 0 {
+				normalized, err := NormalizeOwnedChannelModels(*models)
+				if err != nil {
+					return err
+				}
+				channel.Models = normalized
+			}
+		}
+		if group != nil && *group != "" {
+			channel.Group = *group
+		}
+		if priority != nil {
+			channel.Priority = priority
+		}
+		if weight != nil {
+			channel.Weight = weight
+		}
+		if paramOverride != nil {
+			channel.ParamOverride = paramOverride
+		}
+		if headerOverride != nil {
+			channel.HeaderOverride = headerOverride
+		}
+		if err := tx.Model(channel).Select("tag", "model_mapping", "models", "group", "priority", "weight", "param_override", "header_override").Updates(channel).Error; err != nil {
+			return err
+		}
+		return channel.UpdateAbilities(tx)
+	})
 }
 
 func UpdateChannelUsedQuota(id int, quota int) {
@@ -1164,11 +1271,40 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	if result.Error == nil {
+	channels, err := DeleteDisabledChannelRecords()
+	return int64(len(channels)), err
+}
+
+// DeleteDisabledChannelRecords returns only committed removals so external
+// credential revocation and WebSocket closure use the same row selection.
+func DeleteDisabledChannelRecords() ([]*Channel, error) {
+	var channels []*Channel
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Where("owner_user_id = 0 AND status IN ?", []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}).
+			Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for chunk := range slices.Chunk(channels, 200) {
+			ids := make([]int, len(chunk))
+			for i, channel := range chunk {
+				ids[i] = channel.Id
+			}
+			if err := tx.Where("channel_id IN ?", ids).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", ids).Delete(&Channel{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(channels) > 0 {
 		BumpSyncTopic(SyncTopicChannels)
 	}
-	return result.RowsAffected, result.Error
+	return channels, nil
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
@@ -1278,6 +1414,10 @@ func (channel *Channel) ValidateSettings() error {
 
 func (channel *Channel) GetSetting() dto.ChannelSettings {
 	setting := dto.ChannelSettings{}
+	if channel.OwnerUserID != 0 {
+		baseURL := channel.GetBaseURL()
+		setting.OwnedBaseURL = &baseURL
+	}
 	if channel.Setting != nil && *channel.Setting != "" {
 		err := common.Unmarshal([]byte(*channel.Setting), &setting)
 		if err != nil {
@@ -1354,41 +1494,30 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	return channels, err
 }
 
-func BatchSetChannelTag(ids []int, tag *string) error {
-	// 开启事务
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
-	}
-
-	// 更新标签
-	err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	// update ability status
-	channels, err := GetChannelsByIds(ids)
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-
-	for _, channel := range channels {
-		err = channel.UpdateAbilities(tx)
-		if err != nil {
-			tx.Rollback()
+func BatchSetChannelTag(ids []int, tag *string, hooks ...ChannelChangeHook) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := lockForUpdate(tx).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
 			return err
 		}
-	}
-
-	// 提交事务
-	if err = tx.Commit().Error; err != nil {
-		return err
-	}
-	BumpSyncTopic(SyncTopicChannels)
-	return nil
+		if len(channels) == 0 {
+			return nil
+		}
+		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("tag", tag).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("tag", tag).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			before := channels[i]
+			channels[i].Tag = tag
+			if err := runChannelChangeHooks(tx, &before, &channels[i], hooks); err != nil {
+				return err
+			}
+		}
+		return BumpChannelSyncInTx(tx)
+	})
 }
 
 // CountAllChannels returns total channels in DB

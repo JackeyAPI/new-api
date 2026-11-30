@@ -40,15 +40,18 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 // the longest log time range. A missing start reaches back the whole range, and
 // time after now does not count toward it.
 func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) {
+	if startTimestamp < 0 || endTimestamp < 0 || (endTimestamp != 0 && startTimestamp > endTimestamp) || (endTimestamp == 0 && startTimestamp > common.GetTimestamp()) {
+		return 0, common.NewMessage("Invalid parameters")
+	}
 	maxRange := operation_setting.GetLogSetting().MaxRangeSeconds()
 	end := common.GetTimestamp()
 	if endTimestamp != 0 {
 		end = min(end, endTimestamp)
 	}
 	if startTimestamp == 0 {
-		return end - maxRange, nil
+		return max(0, end-maxRange), nil
 	}
-	if end-startTimestamp > maxRange {
+	if startTimestamp < end-maxRange {
 		return 0, common.NewMessage("The time range cannot exceed {{days}} days", map[string]any{"days": maxRange / (24 * 60 * 60)})
 	}
 	return startTimestamp, nil

@@ -398,6 +398,9 @@ func GetHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
 // channel transport settings. Default auto + 1 shard shares the same client pool as
 // GetHttpClientWithProxy / GetHttpClient for the empty-proxy case.
 func GetHttpClientWithProxySettings(rawProxyURL string, settings dto.ChannelSettings) (*http.Client, error) {
+	if settings.OwnedBaseURL != nil {
+		return ownedChannelHTTPClient(rawProxyURL, settings)
+	}
 	policy := NormalizeHTTPTransportPolicy(settings)
 	trimmedProxyURL := strings.TrimSpace(rawProxyURL)
 
@@ -451,7 +454,7 @@ func InvalidateProxyClient(rawProxyURL string) {
 	if legacySuffixStripped {
 		warnLegacyProxyURLOnce(config)
 	}
-	for _, client := range proxyClients.removeProxy(config.cacheKey) {
+	for _, client := range append(proxyClients.removeProxy(config.cacheKey), ownedChannelClients.removeProxy(config.cacheKey)...) {
 		client.CloseIdleConnections()
 	}
 }
@@ -463,6 +466,9 @@ func InvalidateProxyClient(rawProxyURL string) {
 // a pointer replacement.
 func ResetProxyClientCache() {
 	defaultClient := httpClient
+	for _, client := range ownedChannelClients.reset() {
+		client.CloseIdleConnections()
+	}
 	for _, client := range proxyClients.reset() {
 		client.CloseIdleConnections()
 	}

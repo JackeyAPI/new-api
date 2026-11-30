@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,46 +30,49 @@ var channelSyncLock sync.RWMutex
 var channelCacheReloadLock sync.Mutex
 
 func InitChannelCache() {
+	if err := ReloadChannelCache(); err != nil {
+		common.SysError(common.LogText("failed to load channels: %s", err.Error()))
+	}
+}
+
+// ReloadChannelCache returns a failed read to the node synchronizer so it
+// retries the same revision while traffic continues using the previous view.
+func ReloadChannelCache() error {
 	channelCacheReloadLock.Lock()
 	defer channelCacheReloadLock.Unlock()
 	if !common.MemoryCacheEnabled {
 		InvalidatePricingCache()
 		rebuildTaskAliasView()
-		return
+		return nil
 	}
 	newChannelId2channel := make(map[int]*Channel)
 	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
+	newGroup2model2channels := make(map[string]map[string][]int)
 	var channels []*Channel
-	DB.Find(&channels)
+	if err := DB.Find(&channels).Error; err != nil {
+		return err
+	}
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
+		if channel.ChannelInfo.IsMultiKey {
+			channel.Keys = channel.GetKeys()
+			channel.pollingCursor = new(atomic.Int64)
+			channel.pollingCursor.Store(int64(channel.ChannelInfo.MultiKeyPollingIndex))
+		}
 		if channel.Type == constant.ChannelTypeAdvancedCustom {
 			if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
 				newChannel2advancedCustomConfig[channel.Id] = config
 			}
 		}
-	}
-	var abilities []*Ability
-	DB.Find(&abilities)
-	groups := make(map[string]bool)
-	for _, ability := range abilities {
-		groups[ability.Group] = true
-	}
-	newGroup2model2channels := make(map[string]map[string][]int)
-	for group := range groups {
-		newGroup2model2channels[group] = make(map[string][]int)
-	}
-	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
+		if !channel.routingEnabled() {
+			continue
 		}
-		groups := strings.SplitSeq(channel.Group, ",")
-		for group := range groups {
-			models := channel.GetModels()
+		models := channel.GetModels()
+		for _, group := range channel.GetGroups() {
+			if newGroup2model2channels[group] == nil {
+				newGroup2model2channels[group] = make(map[string][]int)
+			}
 			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
 				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
 			}
 		}
@@ -86,18 +90,10 @@ func InitChannelCache() {
 
 	channelSyncLock.Lock()
 	group2model2channels = newGroup2model2channels
-	//channelsIDM = newChannelId2channel
-	for i, channel := range newChannelId2channel {
-		if channel.ChannelInfo.IsMultiKey {
-			channel.Keys = channel.GetKeys()
-			if channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-				if oldChannel, ok := channelsIDM[i]; ok {
-					// 存在旧的渠道，如果是多key且轮询，保留轮询索引信息
-					if oldChannel.ChannelInfo.IsMultiKey && oldChannel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-						channel.ChannelInfo.MultiKeyPollingIndex = oldChannel.ChannelInfo.MultiKeyPollingIndex
-					}
-				}
-			}
+	for id, channel := range newChannelId2channel {
+		if old := channelsIDM[id]; old != nil && old.pollingCursor != nil && old.Key == channel.Key &&
+			channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling && old.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
+			channel.pollingCursor = old.pollingCursor
 		}
 	}
 	channelsIDM = newChannelId2channel
@@ -110,6 +106,7 @@ func InitChannelCache() {
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
 	common.SysLog(common.LogText("channels synced from database"))
+	return nil
 }
 
 func SyncChannelCache(frequency int) {
@@ -254,6 +251,56 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	return &c.ChannelInfo, nil
 }
 
+// Reload just the affected row on automatic status changes. Serialize the
+// read and publication with full rebuilds, so neither can install stale data
+// over a newer snapshot. No polling or database lock is held by the caller.
+func refreshChannelStatusCache(id int) {
+	if !common.MemoryCacheEnabled {
+		return
+	}
+	channelCacheReloadLock.Lock()
+	defer channelCacheReloadLock.Unlock()
+	channel, err := GetChannelById(id, true)
+	if err != nil {
+		return
+	}
+	channel.Keys = channel.GetKeys()
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	old := channelsIDM[id]
+	if old == nil {
+		return
+	}
+	if channel.ChannelInfo.IsMultiKey {
+		channel.pollingCursor = old.pollingCursor
+		if channel.pollingCursor == nil || old.Key != channel.Key {
+			channel.pollingCursor = new(atomic.Int64)
+			channel.pollingCursor.Store(int64(channel.ChannelInfo.MultiKeyPollingIndex))
+		}
+	}
+	channelsIDM[id] = channel
+	for _, group := range old.GetGroups() {
+		for _, model := range old.GetModels() {
+			if routes := group2model2channels[group]; routes != nil {
+				routes[model] = slices.DeleteFunc(routes[model], func(n int) bool { return n == id })
+			}
+		}
+	}
+	if !channel.routingEnabled() {
+		return
+	}
+	for _, group := range channel.GetGroups() {
+		if group2model2channels[group] == nil {
+			group2model2channels[group] = make(map[string][]int)
+		}
+		for _, model := range channel.GetModels() {
+			ids := append(group2model2channels[group][model], id)
+			sort.SliceStable(ids, func(i, j int) bool { return channelsIDM[ids[i]].GetPriority() > channelsIDM[ids[j]].GetPriority() })
+			group2model2channels[group][model] = ids
+		}
+	}
+}
+
 func CacheUpdateChannelStatus(id int, status int) {
 	if !common.MemoryCacheEnabled {
 		return
@@ -261,7 +308,9 @@ func CacheUpdateChannelStatus(id int, status int) {
 	channelSyncLock.Lock()
 	defer channelSyncLock.Unlock()
 	if channel, ok := channelsIDM[id]; ok {
-		channel.Status = status
+		updated := *channel
+		updated.Status = status
+		channelsIDM[id] = &updated
 	}
 	if status != common.ChannelStatusEnabled {
 		// delete the channel from group2model2channels

@@ -71,6 +71,13 @@ export function useSidebarView(): ResolvedSidebarView {
       })
   }, [configFilteredRoot, userRole])
 
+  if (userRole === ROLE.CHANNEL_ADMIN) {
+    return {
+      key: ROOT_VIEW_KEY,
+      view: null,
+      navGroups: rootSidebarData.navGroups,
+    }
+  }
   const view = resolveSidebarView(pathname)
 
   if (view) {

@@ -13,6 +13,10 @@ import (
 )
 
 type ChannelSettings struct {
+	// OwnedBaseURL is populated from the same database row as the credentials.
+	// A non-nil pointer, including an empty URL, selects the strict upstream transport.
+	OwnedBaseURL *string `json:"-"`
+
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool   `json:"force_format,omitempty"`
 	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`

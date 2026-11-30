@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 
@@ -44,4 +45,32 @@ func readAnonymousRequestBody(body io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, common.ErrRequestBodyTooLarge
 	}
 	return data, nil
+}
+
+// Enforce the limit before a JSON decoder can allocate for an incoming string.
+// Reading through the limit also rejects trailing bytes and chunked requests.
+func OwnedChannelWriteBodyLimit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet || c.Request.Body == nil {
+			return
+		}
+		const limit = 1 << 20
+		if c.Request.ContentLength > limit {
+			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+			return
+		}
+		body := http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		data, err := io.ReadAll(body)
+		_ = body.Close()
+		if err != nil {
+			var limitError *http.MaxBytesError
+			if errors.As(err, &limitError) {
+				c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+			} else {
+				c.AbortWithStatus(http.StatusBadRequest)
+			}
+			return
+		}
+		c.Request.Body = io.NopCloser(bytes.NewReader(data))
+	}
 }

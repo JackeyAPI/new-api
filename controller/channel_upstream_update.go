@@ -30,6 +30,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -44,6 +45,7 @@ const (
 
 var channelUpstreamModelUpdateSelectFields = []string{
 	"id",
+	"owner_user_id",
 	"name",
 	"type",
 	"key",
@@ -341,6 +343,9 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 		return nil, err
 	}
 	defer response.Body.Close()
+	if channel.OwnerUserID != 0 {
+		response.Body = http.MaxBytesReader(nil, response.Body, service.OwnedChannelInventoryLimit)
+	}
 	return readFetchModelsResponse(response)
 }
 
@@ -375,6 +380,9 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	if channel.OwnerUserID != 0 && !channel.SupportsOwnedChannelAPIKeys() {
+		return nil, fmt.Errorf("unsupported owned channel type")
+	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
@@ -580,15 +588,39 @@ func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Re
 	return client.Do(request)
 }
 
-func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
+func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool, previousModels string) error {
+	previousSettings := channel.OtherSettings
 	channel.SetOtherSettings(settings)
-	updates := map[string]any{
-		"settings": channel.OtherSettings,
-	}
+	updates := map[string]any{"settings": channel.OtherSettings}
 	if updateModels {
 		updates["models"] = channel.Models
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	if channel.OwnerUserID == 0 {
+		return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	}
+	return model.OwnedChannelTransaction(context.Background(), 0, channel.Id, func(tx *gorm.DB, stored *model.Channel) error {
+		// A slow upstream response must not overwrite a more recent edit or
+		// publish a model list learned from a previous credential recipient.
+		if stored.OwnerUserID != channel.OwnerUserID || stored.Type != channel.Type || stored.GetBaseURL() != channel.GetBaseURL() ||
+			stored.Key != channel.Key || stored.Models != previousModels || stored.OtherSettings != previousSettings {
+			return errors.New("channel changed during model discovery")
+		}
+		if updateModels {
+			names, err := model.NormalizeOwnedChannelModels(channel.Models)
+			if err != nil {
+				return err
+			}
+			stored.Models = names
+			updates["models"] = names
+		}
+		if err := tx.Model(stored).Updates(updates).Error; err != nil {
+			return err
+		}
+		if updateModels {
+			return stored.UpdateAbilities(tx)
+		}
+		return nil
+	})
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(
@@ -606,10 +638,11 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		}
 	}
 
+	previousModels := channel.Models
 	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
 	settings.UpstreamModelUpdateLastCheckTime = now
 	if fetchErr != nil {
-		if err = updateChannelUpstreamModelSettings(channel, *settings, false); err != nil {
+		if err = updateChannelUpstreamModelSettings(channel, *settings, false, previousModels); err != nil {
 			return false, 0, err
 		}
 		return false, 0, fetchErr
@@ -629,11 +662,13 @@ func checkAndPersistChannelUpstreamModelUpdates(
 	}
 	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
 
-	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged); err != nil {
+	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged, previousModels); err != nil {
 		return false, autoAdded, err
 	}
 	if modelsChanged {
-		err = channel.UpdateAbilities(nil)
+		if channel.OwnerUserID == 0 {
+			err = channel.UpdateAbilities(nil)
+		}
 		model.BumpSyncTopic(model.SyncTopicChannels)
 		if err != nil {
 			return true, autoAdded, err
@@ -1067,6 +1102,7 @@ func applyChannelUpstreamModelUpdates(
 	modelsChanged bool,
 	err error,
 ) {
+	previousModels := channel.Models
 	settings := channel.GetOtherSettings()
 	pendingAddModels := normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels)
 	pendingRemoveModels := normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
@@ -1092,12 +1128,14 @@ func applyChannelUpstreamModelUpdates(
 	settings.UpstreamModelUpdateLastRemovedModels = remainingRemoveModels
 	settings.UpstreamModelUpdateLastCheckTime = common.GetTimestamp()
 
-	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged); err != nil {
+	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged, previousModels); err != nil {
 		return nil, nil, nil, nil, false, err
 	}
 
 	if modelsChanged {
-		err := channel.UpdateAbilities(nil)
+		if channel.OwnerUserID == 0 {
+			err = channel.UpdateAbilities(nil)
+		}
 		model.BumpSyncTopic(model.SyncTopicChannels)
 		if err != nil {
 			return addModels, removeModels, remainingModels, remainingRemoveModels, true, err

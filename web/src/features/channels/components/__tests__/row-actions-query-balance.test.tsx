@@ -17,6 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createRootRoute,
+  createRouter,
+  createMemoryHistory,
+  RouterContextProvider,
+} from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -58,6 +64,56 @@ afterEach(() => {
   useAuthStore.setState({ auth: originalAuth })
   vi.restoreAllMocks()
 })
+
+test.each([
+  { role: ROLE.SUPER_ADMIN, owner: 20, link: true },
+  { role: ROLE.ADMIN, owner: 20, link: false },
+  { role: ROLE.SUPER_ADMIN, owner: 0, link: false },
+])(
+  'offers the committed history link only to Root for owned channels (role $role, owner $owner)',
+  async ({ role, owner, link }) => {
+    useAuthStore.setState({
+      auth: { ...originalAuth, user: { id: 1, username: 'operator', role } },
+    })
+    const channel = channelSchema.parse({
+      id: 81,
+      owner_user_id: owner,
+      name: 'Channel',
+      type: 1,
+      key: '',
+      status: 1,
+      created_time: 1,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+    })
+    const router = createRouter({
+      routeTree: createRootRoute(),
+      history: createMemoryHistory({ initialEntries: ['/'] }),
+    })
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RouterContextProvider router={router}>
+          <ChannelsProvider>
+            <TooltipProvider>
+              <DataTableRowActions
+                row={{ original: channel } as Row<Channel>}
+              />
+            </TooltipProvider>
+          </ChannelsProvider>
+        </RouterContextProvider>
+      </QueryClientProvider>
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    await screen.findByRole('menuitem', { name: 'Test Connection' })
+    const item = screen.queryByRole('menuitem', { name: 'Audit Logs' })
+    if (link) {
+      expect(item).toHaveAttribute('href', '/usage-logs/audit?channel_id=81')
+    } else {
+      expect(item).not.toBeInTheDocument()
+    }
+  }
+)
 
 test.each([
   { name: 'a built-in channel', type: 1, plugin: '', shown: true },

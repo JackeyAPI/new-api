@@ -126,6 +126,9 @@ func disableMultiKeyChannelIfUnavailable(channel *model.Channel) bool {
 }
 
 func restoreMultiKeyChannelIfAvailable(channel *model.Channel) {
+	if channel.PlatformBlocked {
+		return
+	}
 	// Manual key disables and request-driven key failures both record the
 	// all-keys reason; any later manual channel disable replaces it.
 	disabled := channel.Status == common.ChannelStatusManuallyDisabled || channel.Status == common.ChannelStatusAutoDisabled
@@ -541,11 +544,19 @@ func GetChannelKey(c *gin.Context) {
 		return
 	}
 
-	// 记录操作审计日志（高危：查看渠道密钥）
-	recordManageAudit(c, "channel.key_view", map[string]any{
-		"id":   channelId,
-		"name": channel.Name,
-	})
+	if channel.OwnerUserID != 0 {
+		err = model.OwnedChannelTransaction(c.Request.Context(), 0, channelId, func(tx *gorm.DB, current *model.Channel) error {
+			channel = current
+			return writeOwnedAudit(c, tx, current, "channel.key_view", "view", nil, nil)
+		})
+		if err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		markAuditLogged(c)
+	} else {
+		recordManageAudit(c, "channel.key_view", map[string]any{"id": channelId, "name": channel.Name})
+	}
 
 	// 返回渠道密钥
 	// A plugin credential shows as its summary, never its secrets.
@@ -973,67 +984,64 @@ func AddChannel(c *gin.Context) {
 	return
 }
 
+// deleteManagedChannels captures the committed configuration for plugin cleanup
+// and records a final canonical event for every supplier in either delete path.
+func deleteManagedChannels(c *gin.Context, ids []int, operation string) (int64, []*model.Channel, error) {
+	var cleanup []*model.Channel
+	count, err := model.DeleteChannelRecords(c.Request.Context(), ids, func(tx *gorm.DB, current *model.Channel) error {
+		if len(ids) == 1 || (current.OwnerUserID == 0 && current.Type == constant.ChannelTypeTaskPlugin) {
+			cleanup = append(cleanup, current)
+		}
+		if current.OwnerUserID != 0 {
+			return writeOwnedAudit(c, tx, current, "channel.delete", operation, ownedAuditSnapshot(current), nil)
+		}
+		return nil
+	})
+	return count, cleanup, err
+}
+
 func DeleteChannel(c *gin.Context) {
-	id, _ := strconv.Atoi(c.Param("id"))
-	channelName := ""
-	channelProxy := ""
-	channelLookupFailed := false
-	existing, err := model.GetChannelById(id, true)
-	if err == nil && existing != nil {
-		channelName = existing.Name
-		channelProxy = existing.GetSetting().Proxy
-	} else {
-		channelLookupFailed = true
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
 	}
-	channel := model.Channel{Id: id}
-	err = channel.Delete()
+	_, deleted, err := deleteManagedChannels(c, []int{id}, "delete")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if !channelLookupFailed {
-		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
-	}
+	service.RevokeDeletedChannelCredentials(deleted)
 	model.InitChannelCache()
-	if channelLookupFailed {
+	if len(deleted) == 0 {
 		service.ResetProxyClientCache()
 	} else {
-		service.InvalidateProxyClient(channelProxy)
+		service.InvalidateProxyClient(deleted[0].GetSetting().Proxy)
 	}
-	recordManageAudit(c, "channel.delete", map[string]any{
-		"id":   id,
-		"name": channelName,
-	})
+	if len(deleted) != 0 && deleted[0].OwnerUserID != 0 {
+		markAuditLogged(c)
+	} else {
+		name := ""
+		if len(deleted) != 0 {
+			name = deleted[0].Name
+		}
+		recordManageAudit(c, "channel.delete", map[string]any{"id": id, "name": name})
+	}
 	closeActiveChannelWebSockets([]int{id})
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
-	var ids []int
-	if err := model.DB.Model(&model.Channel{}).
-		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
-		Pluck("id", &ids).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
-		Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	rows, err := model.DeleteDisabledChannel()
+	deleted, err := model.DeleteDisabledChannelRecords()
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	service.RevokeDeletedChannelCredentials(revoked)
-	model.InitChannelCache()
+	rows := len(deleted)
+	ids := channelIDsFromChannels(deleted)
+	service.RevokeDeletedChannelCredentials(deleted)
 	if rows > 0 {
+		model.InitChannelCache()
 		service.ResetProxyClientCache()
 	}
 	recordManageAudit(c, "channel.delete_disabled", map[string]any{
@@ -1060,6 +1068,48 @@ type ChannelTag struct {
 	HeaderOverride *string `json:"header_override"`
 }
 
+func recordOwnedPlatformChange(c *gin.Context, action, operation string) model.ChannelChangeHook {
+	return func(tx *gorm.DB, before, after *model.Channel) error {
+		if after.OwnerUserID == 0 {
+			return nil
+		}
+		return writeOwnedAudit(c, tx, after, action, operation, ownedAuditSnapshot(before), ownedAuditSnapshot(after))
+	}
+}
+
+// Resolve existing supplier destinations before taking channel locks. If a
+// concurrent edit or tag reassignment changes the selection, require a retry.
+func platformStatusHook(c *gin.Context, selection *gorm.DB, status int, action, operation string) (model.ChannelChangeHook, error) {
+	audit := recordOwnedPlatformChange(c, action, operation)
+	if status != common.ChannelStatusEnabled {
+		return audit, nil
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	var destinations []model.Channel
+	if err := selection.WithContext(ctx).Model(&model.Channel{}).Select("id", "base_url").Where("owner_user_id <> 0").Find(&destinations).Error; err != nil {
+		return nil, err
+	}
+	validated := make(map[int]string, len(destinations))
+	origins := make(map[string]bool)
+	for _, ch := range destinations {
+		if ch.BaseURL == nil {
+			return nil, common.NewMessage("Invalid base URL")
+		}
+		if !origins[*ch.BaseURL] && service.ValidateOwnedChannelBaseURL(ctx, *ch.BaseURL) != nil {
+			return nil, common.NewMessage("Invalid base URL")
+		}
+		origins[*ch.BaseURL] = true
+		validated[ch.Id] = *ch.BaseURL
+	}
+	return func(tx *gorm.DB, before, after *model.Channel) error {
+		if after.OwnerUserID != 0 && (after.BaseURL == nil || validated[after.Id] == "" || *after.BaseURL != validated[after.Id]) {
+			return common.NewMessage("Invalid base URL")
+		}
+		return audit(tx, before, after)
+	}, nil
+}
+
 func DisableTagChannels(c *gin.Context) {
 	channelTag := ChannelTag{}
 	err := c.ShouldBindJSON(&channelTag)
@@ -1067,13 +1117,12 @@ func DisableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	channels, err := model.GetChannelsByTag(channelTag.Tag, false, false)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	ids := channelIDsFromChannels(channels)
-	err = model.DisableChannelByTag(channelTag.Tag)
+	var ids []int
+	audit := recordOwnedPlatformChange(c, "channel.tag_disable", "platform_tag_disable")
+	err = model.DisableChannelByTag(channelTag.Tag, func(tx *gorm.DB, before, after *model.Channel) error {
+		ids = append(ids, after.Id)
+		return audit(tx, before, after)
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1097,7 +1146,10 @@ func EnableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.EnableChannelByTag(channelTag.Tag)
+	hook, err := platformStatusHook(c, model.DB.Where("tag = ?", channelTag.Tag), common.ChannelStatusEnabled, "channel.tag_enable", "platform_tag_enable")
+	if err == nil {
+		err = model.EnableChannelByTag(channelTag.Tag, hook)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1145,7 +1197,7 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
-	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
+	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1173,12 +1225,7 @@ func DeleteChannelBatch(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("id in (?) AND type = ?", channelBatch.Ids, constant.ChannelTypeTaskPlugin).Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
+	deletedCount, revoked, err := deleteManagedChannels(c, channelBatch.Ids, "batch_delete")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1290,10 +1337,24 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	// Keep the existing save behavior for platform-only channels. On an owned
-	// channel, apply mode changes to the fresh key state with its lock held.
+	if isOwned {
+		if err := updatePlatformOwnedChannel(c, &channel, originChannel, requestData); err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		model.InitChannelCache()
+		if proxyChanged {
+			service.InvalidateProxyClient(originProxy)
+		}
+		markAuditLogged(c)
+		channel.Key = ""
+		clearChannelInfo(&channel.Channel)
+		common.ApiSuccess(c, channel)
+		return
+	}
+	// Persist mode, credentials and routing together below, using the locked record.
 	setMode := channel.MultiKeyMode != nil && *channel.MultiKeyMode != ""
-	if !isOwned && setMode {
+	if setMode {
 		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
 	}
 
@@ -1424,49 +1485,57 @@ func UpdateChannel(c *gin.Context) {
 	// A new key is made from the key stored when the channel's key lock is
 	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore, keyAfter string
-	if keyChanged || (isOwned && setMode) {
-		stored, err := updateEditedChannelKeys(channel.Id, isOwned, func(stored *model.Channel) error {
-			if keyChanged {
-				multiKey := channel.ChannelInfo.IsMultiKey
-				if isOwned {
-					multiKey = stored.ChannelInfo.IsMultiKey
-				}
-				next, err := nextKey(stored.Key, multiKey)
-				if err != nil {
-					return err
-				}
-				if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
-					return err
-				}
-				keyBefore = stored.Key
-				if isOwned && next != stored.Key {
-					updated := model.Channel{Type: keptType, Key: next}
-					if multiKey || supportsOwnedChannelAPIKeys(&updated) {
-						setOwnedChannelKeys(stored, stored.GetKeys(), updated.GetKeys())
-					}
-				}
-				stored.Key = next
-			}
-			if isOwned && setMode {
-				stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
-			}
-			return nil
-		})
-		if err != nil {
-			common.ApiError(c, err)
-			return
+	err = model.OwnedChannelTransaction(c.Request.Context(), 0, channel.Id, func(tx *gorm.DB, stored *model.Channel) error {
+		if stored.OwnerUserID != 0 {
+			return gorm.ErrRecordNotFound
 		}
-		keyAfter = stored.Key
-	}
-	if isOwned {
-		err = channel.UpdateOwnedRouting()
-	} else {
-		err = channel.Update()
-	}
+		if channelHasSensitiveChanges(&channel, stored, requestData) && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+			return common.NewMessage("Unauthorized, insufficient privileges")
+		}
+		if keyChanged {
+			next, err := nextKey(stored.Key, stored.ChannelInfo.IsMultiKey)
+			if err != nil {
+				return err
+			}
+			if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
+				return err
+			}
+			keyBefore, keyAfter = stored.Key, next
+			stored.Key = next
+			stored.Keys = nil
+		}
+		if setMode {
+			stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
+		}
+		if stored.ChannelInfo.IsMultiKey {
+			stored.ChannelInfo.MultiKeySize = len(stored.GetKeys())
+			for index := range stored.ChannelInfo.MultiKeyStatusList {
+				if index >= stored.ChannelInfo.MultiKeySize {
+					delete(stored.ChannelInfo.MultiKeyStatusList, index)
+				}
+			}
+		}
+		if err := tx.Model(stored).Omit("id", "key", "channel_info", "owner_user_id", "status", "platform_blocked").Updates(&channel.Channel).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(stored).Select("key", "channel_info").Updates(stored).Error; err != nil {
+			return err
+		}
+		var current model.Channel
+		if err := tx.First(&current, stored.Id).Error; err != nil {
+			return err
+		}
+		if err := current.UpdateAbilities(tx); err != nil {
+			return err
+		}
+		channel.Channel = current
+		return nil
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	model.BumpSyncTopic(model.SyncTopicChannels)
 	model.InitChannelCache()
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
@@ -1510,15 +1579,6 @@ func UpdateChannel(c *gin.Context) {
 	return
 }
 
-func updateEditedChannelKeys(channelID int, owned bool, update func(*model.Channel) error) (*model.Channel, error) {
-	if owned {
-		lock := model.GetChannelPollingLock(channelID)
-		lock.Lock()
-		defer lock.Unlock()
-	}
-	return model.UpdateChannelLocked(channelID, update)
-}
-
 func UpdateChannelStatus(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -1530,12 +1590,19 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
-	if changed {
-		model.InitChannelCache()
-		if req.Status != common.ChannelStatusEnabled {
-			closeActiveChannelWebSockets([]int{id})
-		}
+	hook, err := platformStatusHook(c, model.DB.Where("id = ?", id), req.Status, "channel.status_update", "platform_status")
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	ids, err := model.SetPlatformChannelStatuses([]int{id}, req.Status, "manual operation", hook)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	changed := len(ids) > 0
+	if changed && req.Status != common.ChannelStatusEnabled {
+		closeActiveChannelWebSockets(ids)
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
 		"id":      id,
@@ -1555,21 +1622,19 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changedCount := 0
-	var disabledIDs []int
-	for _, id := range req.Ids {
-		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
-			changedCount++
-			if req.Status != common.ChannelStatusEnabled {
-				disabledIDs = append(disabledIDs, id)
-			}
-		}
+	hook, err := platformStatusHook(c, model.DB.Where("id IN ?", req.Ids), req.Status, "channel.status_update_batch", "platform_status_batch")
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
-	if changedCount > 0 {
-		model.InitChannelCache()
+	changed, err := model.SetPlatformChannelStatuses(req.Ids, req.Status, "manual batch operation", hook)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
-	if len(disabledIDs) > 0 {
-		closeActiveChannelWebSockets(disabledIDs)
+	changedCount := len(changed)
+	if changedCount > 0 && req.Status != common.ChannelStatusEnabled {
+		closeActiveChannelWebSockets(changed)
 	}
 	recordManageAudit(c, "channel.status_update_batch", map[string]any{
 		"count":  changedCount,
@@ -1681,7 +1746,7 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 // on the key lines an administrator typed in: those of key that storedKey
 // does not hold.
 func checkPluginChannelKeys(c *gin.Context, channel *model.Channel, key, storedKey string) error {
-	if channel == nil || channel.Type != constant.ChannelTypeTaskPlugin {
+	if channel == nil || channel.OwnerUserID != 0 || channel.Type != constant.ChannelTypeTaskPlugin {
 		return nil
 	}
 	plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
@@ -1786,7 +1851,7 @@ func BatchSetChannelTag(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag)
+	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag, recordOwnedPlatformChange(c, "channel.tag_batch_set", "platform_tag_set"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1867,6 +1932,10 @@ func CopyChannel(c *gin.Context) {
 	if err != nil {
 		common.SysError(common.LogText("failed to get channel by id: %s", err.Error()))
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
+		return
+	}
+	if origin.OwnerUserID != 0 {
+		common.ApiErrorT(c, "Cannot copy a supplier channel into a platform channel")
 		return
 	}
 	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
@@ -1951,11 +2020,29 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 
+	if request.Action != "get_key_status" {
+		var ownership model.Channel
+		if err := model.DB.WithContext(c.Request.Context()).Select("id", "owner_user_id").Take(&ownership, request.ChannelId).Error; err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		if ownership.OwnerUserID != 0 {
+			managePlatformSupplierKeys(c, request)
+			return
+		}
+	}
+
 	// Key status shares channel_info with the polling cursor and
 	// UpdateChannelStatus; read and write it under the same lock.
 	lock := model.GetChannelPollingLock(request.ChannelId)
 	lock.Lock()
-	defer lock.Unlock()
+	refresh := false
+	defer func() {
+		lock.Unlock()
+		if refresh {
+			model.InitChannelCache()
+		}
+	}()
 
 	channel, err := model.GetChannelById(request.ChannelId, true)
 	if err != nil {
@@ -2034,7 +2121,10 @@ func ManageMultiKeys(c *gin.Context) {
 
 			// Create key preview (first 10 chars); a plugin credential shows its label.
 			keyPreview := key
-			if preview, ok := service.PluginCredentialPreview(key); ok {
+			if channel.OwnerUserID != 0 {
+				keyPreview = ownedKeyHint(key)
+				reason = ""
+			} else if preview, ok := service.PluginCredentialPreview(key); ok {
 				keyPreview = preview
 			} else if len(key) > 10 {
 				keyPreview = key[:10] + "..."
@@ -2130,7 +2220,7 @@ func ManageMultiKeys(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		model.InitChannelCache()
+		refresh = true
 		if shouldCloseWebSocket {
 			closeActiveChannelWebSockets([]int{channel.Id})
 		}
@@ -2162,7 +2252,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
+		refresh = true
 		common.ApiSuccessT(c, "Key enabled", nil)
 		return
 
@@ -2182,7 +2272,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
+		refresh = true
 		common.ApiSuccessT(c, "Enabled {{count}} keys", nil, map[string]any{"count": enabledCount})
 		return
 
@@ -2225,7 +2315,7 @@ func ManageMultiKeys(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		model.InitChannelCache()
+		refresh = true
 		if shouldCloseWebSocket {
 			closeActiveChannelWebSockets([]int{channel.Id})
 		}
@@ -2301,7 +2391,7 @@ func ManageMultiKeys(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		model.InitChannelCache()
+		refresh = true
 		service.RevokeRemovedChannelCredentials(stored, keyBefore, stored.Key)
 		if shouldCloseWebSocket {
 			closeActiveChannelWebSockets([]int{channel.Id})
@@ -2372,7 +2462,7 @@ func ManageMultiKeys(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		model.InitChannelCache()
+		refresh = true
 		service.RevokeRemovedChannelCredentials(stored, keyBefore, stored.Key)
 		if shouldCloseWebSocket {
 			closeActiveChannelWebSockets([]int{channel.Id})
@@ -2424,7 +2514,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	// 检查是否是 Ollama 渠道
-	if channel.Type != constant.ChannelTypeOllama {
+	if channel.Type != constant.ChannelTypeOllama || channel.OwnerUserID != 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
@@ -2487,7 +2577,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	// 检查是否是 Ollama 渠道
-	if channel.Type != constant.ChannelTypeOllama {
+	if channel.Type != constant.ChannelTypeOllama || channel.OwnerUserID != 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
@@ -2569,7 +2659,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	// 检查是否是 Ollama 渠道
-	if channel.Type != constant.ChannelTypeOllama {
+	if channel.Type != constant.ChannelTypeOllama || channel.OwnerUserID != 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
@@ -2618,7 +2708,7 @@ func OllamaVersion(c *gin.Context) {
 		return
 	}
 
-	if channel.Type != constant.ChannelTypeOllama {
+	if channel.Type != constant.ChannelTypeOllama || channel.OwnerUserID != 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",

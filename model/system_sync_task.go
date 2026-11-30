@@ -50,6 +50,11 @@ func BumpSyncTopic(topic string) {
 	}
 }
 
+// BumpChannelSyncInTx couples routing-cache invalidation to the channel write.
+func BumpChannelSyncInTx(tx *gorm.DB) error {
+	return bumpSyncTopic(tx, SyncTopicChannels)
+}
+
 // bumpSyncTopic adds the sync task on tx, inside the transaction of a write:
 // the write and its task commit or fail together. It first locks the newest
 // task of the topic, so concurrent writers add their tasks in commit order. A

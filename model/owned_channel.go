@@ -1,0 +1,136 @@
+package model
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+// OwnedChannelTransaction serializes supplier actions with account suspension and
+// database writers. Lock the owner before the channel, including when creating
+// the first channel, so the per-owner limit also holds across web nodes.
+func OwnedChannelTransaction(ctx context.Context, ownerID, channelID int, change func(*gorm.DB, *Channel) error) error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) && ownerID > 0 {
+		ownerLock := sqliteChannelKeyLock(-ownerID)
+		ownerLock.Lock()
+		defer ownerLock.Unlock()
+	}
+	if channelID > 0 {
+		polling := GetChannelPollingLock(channelID)
+		polling.Lock()
+		defer polling.Unlock()
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			lock := sqliteChannelKeyLock(channelID)
+			lock.Lock()
+			defer lock.Unlock()
+		}
+	}
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if ownerID > 0 {
+			var owner User
+			if err := lockForUpdate(tx).Select("id", "role", "status").Take(&owner, ownerID).Error; err != nil {
+				return err
+			}
+			if owner.Role != common.RoleChannelAdminUser || owner.Status != common.UserStatusEnabled {
+				return gorm.ErrRecordNotFound
+			}
+		}
+		channel := Channel{OwnerUserID: ownerID}
+		if channelID > 0 {
+			q := lockForUpdate(tx)
+			if ownerID > 0 {
+				q = q.Where("owner_user_id = ?", ownerID)
+			}
+			if err := q.Take(&channel, channelID).Error; err != nil {
+				return err
+			}
+		}
+		return change(tx, &channel)
+	})
+}
+
+// WriteChannelAudit records the authoritative event in the channel transaction.
+// An independent log store must synchronously accept a receipt BEFORE that
+// transaction commits. A receipt describes preparation, not a committed change;
+// a later main database commit failure cannot create a false success event.
+func WriteChannelAudit(tx *gorm.DB, c *gin.Context, entry AuditLog) error {
+	if LOG_DB == nil {
+		return errors.New("audit log database unavailable")
+	}
+	if entry.Username == "" {
+		if err := tx.Model(&User{}).Where("id = ?", entry.UserId).Pluck("username", &entry.Username).Error; err != nil {
+			return err
+		}
+	}
+	entry = prepareAuditLog(c, entry)
+	if err := insertAuditLog(tx, entry, false); err != nil {
+		return err
+	}
+	if LOG_DB == DB {
+		return nil
+	}
+	receipt := entry
+	receipt.EventId = entry.EventId + "-receipt"
+	receipt.Action = "channel.audit_receipt"
+	receipt.Content = "Received proposed channel change; consult the channel audit ledger for commit status"
+	receipt.Other.Op = &AuditOperation{
+		Action: receipt.Action,
+		Params: AuditFields{"id": entry.ChannelID, "proposed_action": entry.Action, "proposed_event_id": entry.EventId},
+	}
+	// A failed independent store must not hold the account/channel row locks
+	// for the entire lifetime of a slow client connection.
+	ctx, cancel := context.WithTimeout(tx.Statement.Context, 5*time.Second)
+	defer cancel()
+	return insertAuditLog(LOG_DB.WithContext(ctx), receipt, common.UsingLogDatabase(common.DatabaseTypeClickHouse))
+}
+
+// The v1 prototype let GORM fill "default" at creation. Its schema cannot
+// distinguish that default from a platform assignment. Before introducing
+// platform_blocked (the v2 schema boundary), remove only this ambiguous group,
+// atomically with its routing rows. A retry before AutoMigrate sees empty groups;
+// once the v2 column exists a later intentional "default" assignment is preserved.
+func migrateUnassignedOwnedChannels(db *gorm.DB) error {
+	migrator := db.Migrator()
+	if !migrator.HasColumn(&Channel{}, "owner_user_id") || migrator.HasColumn(&Channel{}, "platform_blocked") {
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		var rows []Channel
+		err := lockForUpdate(tx).Model(&Channel{}).Select("id", commonGroupCol).
+			Where("owner_user_id <> 0 AND ("+commonGroupCol+" IN ? OR weight IS NULL OR weight = 0)", []string{"", "default"}).
+			Order("id").Find(&rows).Error
+		if err != nil {
+			return err
+		}
+		for batch := range slices.Chunk(rows, 200) {
+			var unassigned, unweighted []int
+			for _, row := range batch {
+				if row.Group == "" || row.Group == "default" {
+					unassigned = append(unassigned, row.Id)
+				} else {
+					unweighted = append(unweighted, row.Id)
+				}
+			}
+			if len(unassigned) != 0 {
+				if err := tx.Where("channel_id IN ?", unassigned).Delete(&Ability{}).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&Channel{}).Where("id IN ?", unassigned).UpdateColumn("group", "").Error; err != nil {
+					return err
+				}
+			}
+			if len(unweighted) != 0 {
+				if err := tx.Model(&Ability{}).Where("channel_id IN ?", unweighted).UpdateColumn("enabled", false).Error; err != nil {
+					return err
+				}
+			}
+		}
+		owners := tx.Model(&Channel{}).Select("id").Where("owner_user_id <> 0")
+		return tx.Where("channel_id IN (?) AND (TRIM(model) = '' OR TRIM("+commonGroupCol+") = '')", owners).Delete(&Ability{}).Error
+	})
+}

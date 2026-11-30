@@ -83,6 +83,7 @@ var channelOperationalFields = map[string]struct{}{
 // channel edit endpoint must ignore even if a client sends them.
 var channelReadOnlyFields = map[string]struct{}{
 	"owner_user_id":        {},
+	"platform_blocked":     {},
 	"created_time":         {},
 	"test_time":            {},
 	"response_time":        {},
@@ -94,6 +95,7 @@ var channelReadOnlyFields = map[string]struct{}{
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
 	channel.OwnerUserID = 0
+	channel.PlatformBlocked = false
 	if _, ok := requestData["created_time"]; ok {
 		channel.CreatedTime = 0
 	}

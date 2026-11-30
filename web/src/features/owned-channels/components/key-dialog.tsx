@@ -76,7 +76,11 @@ export function KeyDialog(props: KeyDialogProps) {
   const [pending, setPending] = useState<PendingKeyUpdate | null>(null)
   const update = useMutation({
     mutationFn: (operation: KeyUpdate) =>
-      updateOwnedChannelKeys(channelId, operation),
+      updateOwnedChannelKeys(channelId, {
+        ...operation,
+        expected_base_url: props.channel.base_url,
+        expected_type: props.channel.type,
+      }),
     gcTime: 0,
     meta: { errorToast: false },
     onError: (error) => handleServerError(error),

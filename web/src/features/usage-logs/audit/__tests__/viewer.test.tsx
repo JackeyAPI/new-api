@@ -557,6 +557,53 @@ it('administrator scope uses the admin endpoint and exposes the username filter'
   )
 })
 
+it.each([100, 10])(
+  'requests committed channel history by ID only for Root (viewer role %i)',
+  async (role) => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+    useAuthStore.getState().auth.setUser({
+      id: 2,
+      username: 'operator',
+      role,
+      permissions: { admin_permissions: { audit: { read: true } } },
+    })
+    const client = new QueryClient()
+    const queryChannel = vi.fn()
+    render(
+      <QueryClientProvider client={client}>
+        <AuditLogs channelId={42} onChannelIdChange={queryChannel} />
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(get).toHaveBeenCalled())
+    if (role === 100) {
+      expect(get).toHaveBeenLastCalledWith('/api/audit', {
+        params: expect.objectContaining({ channel_id: 42, p: 1 }),
+      })
+      fireEvent.change(screen.getByRole('spinbutton', { name: 'Channel ID' }), {
+        target: { value: '17' },
+      })
+      expect(queryChannel).toHaveBeenCalledWith(17)
+      await userEvent.click(screen.getByRole('tab', { name: 'Only Mine' }))
+      await waitFor(() =>
+        expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+          params: expect.not.objectContaining({
+            channel_id: expect.anything(),
+          }),
+        })
+      )
+    } else {
+      expect(get).toHaveBeenLastCalledWith('/api/audit', {
+        params: expect.not.objectContaining({ channel_id: expect.anything() }),
+      })
+    }
+    expect(
+      screen.queryByRole('spinbutton', { name: 'Channel ID' })
+    ).not.toBeInTheDocument()
+  }
+)
+
 it('changing rows per page resets pagination and sends the selected page size', async () => {
   const get = vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, data: { items: [], total: 80 } },

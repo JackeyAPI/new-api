@@ -55,7 +55,7 @@ func TestTokenUpdateSynchronouslyNarrowsPreheatedAutoGroupsCache(t *testing.T) {
 		CrossGroupRetry: true,
 		AutoGroups:      `["default","vip"]`,
 	}
-	require.NoError(t, token.Insert())
+	require.NoError(t, DB.Create(&token).Error)
 	require.NoError(t, cacheSetTokenForTest(token))
 
 	preheated, err := cacheGetTokenByKey(token.Key)

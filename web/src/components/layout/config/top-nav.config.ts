@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type TopNavLink } from '../types'
+import { Radio, ShieldCheck, User, Wallet } from 'lucide-react'
+
+import { ROLE } from '@/lib/roles'
+
+import type { TopNavLink } from '../types'
 
 /**
  * Default top navigation links
@@ -28,3 +32,27 @@ import { type TopNavLink } from '../types'
  * If you need fallback links, add them here.
  */
 export const defaultTopNavLinks: TopNavLink[] = []
+
+const securityLink = {
+  title: 'Security & Access',
+  href: '/security',
+  icon: ShieldCheck,
+} as const
+
+export const channelAdminNavLinks = [
+  { title: 'My Channels', href: '/my-channels', icon: Radio },
+  securityLink,
+] as const
+
+export function accountNavLinks(
+  role: number | undefined,
+  security: boolean,
+  wallet: boolean
+) {
+  if (role === ROLE.CHANNEL_ADMIN) return channelAdminNavLinks
+  return [
+    { title: 'Profile', href: '/profile', icon: User },
+    ...(security ? [securityLink] : []),
+    ...(wallet ? [{ title: 'Wallet', href: '/wallet', icon: Wallet }] : []),
+  ]
+}

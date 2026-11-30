@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,11 +22,13 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const (
@@ -330,13 +333,25 @@ func FetchUpstreamRatios(c *gin.Context) {
 				return
 			}
 
-			// OpenRouter requires Bearer token auth
-			if isOpenRouter && chItem.ID != 0 {
-				dbCh, err := model.GetChannelById(chItem.ID, true)
-				if err != nil {
-					ch <- upstreamResult{Name: uniqueName, Err: "failed to get channel key: " + err.Error()}
+			requestClient := client
+			var dbCh *model.Channel
+			if chItem.ID > 0 {
+				dbCh, err = model.GetChannelById(chItem.ID, isOpenRouter)
+				if err != nil && (isOpenRouter || !errors.Is(err, gorm.ErrRecordNotFound)) {
+					ch <- upstreamResult{Name: uniqueName, Err: "failed to get upstream channel"}
 					return
 				}
+				if dbCh != nil && dbCh.OwnerUserID != 0 {
+					settings := dbCh.GetSetting()
+					requestClient, err = service.GetHttpClientWithProxySettings(settings.Proxy, settings)
+					if err != nil {
+						ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
+						return
+					}
+				}
+			}
+			// OpenRouter requires Bearer token auth.
+			if isOpenRouter && dbCh != nil {
 				key, _, apiErr := dbCh.GetNextEnabledKey()
 				if apiErr != nil {
 					ch <- upstreamResult{Name: uniqueName, Err: "failed to get enabled channel key: " + apiErr.Error()}
@@ -356,7 +371,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 			var resp *http.Response
 			var lastErr error
 			for attempt := range 3 {
-				resp, lastErr = client.Do(httpReq)
+				resp, lastErr = requestClient.Do(httpReq)
 				if lastErr == nil {
 					break
 				}

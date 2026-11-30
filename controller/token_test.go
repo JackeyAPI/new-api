@@ -613,6 +613,8 @@ func TestTokenAllowUserQuotaQueryOnCreateAndUpdate(t *testing.T) {
 			}
 			var recorder *httptest.ResponseRecorder
 			if tc.stored == nil {
+				require.NoError(t, db.AutoMigrate(&model.User{}))
+				require.NoError(t, db.Create(&model.User{Id: 1, Username: "token-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}).Error)
 				var ctx *gin.Context
 				ctx, recorder = newAuthenticatedContext(t, http.MethodPost, tc.target, body, 1)
 				AddToken(ctx)

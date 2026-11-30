@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { X, User, Wallet, LogOut, ShieldCheck } from 'lucide-react'
+import { X, LogOut } from 'lucide-react'
 import { AnimatePresence, motion, type Variants } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 
@@ -28,8 +28,10 @@ import { Skeleton } from '@/components/ui/skeleton'
 import useDialogState from '@/hooks/use-dialog'
 import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
 import { useUserDisplay } from '@/hooks/use-user-display'
+import { ROLE } from '@/lib/roles'
 import type { AuthUser } from '@/stores/auth-store'
 
+import { accountNavLinks } from '../config/top-nav.config'
 import { MOBILE_DRAWER_ANIMATION, MOBILE_DRAWER_CONFIG } from '../constants'
 import type { TopNavLink } from '../types'
 
@@ -115,34 +117,17 @@ function MobileUserProfile({ user, onNavigate }: MobileUserProfileProps) {
         </div>
 
         {/* Navigation links - same style as top nav */}
-        <Link
-          to='/profile'
-          onClick={onNavigate}
-          className='text-primary/60 hover:text-primary/80 border-border flex items-center gap-2.5 border-b p-2.5 transition-colors'
-        >
-          <User className='size-4' />
-          {t('Profile')}
-        </Link>
-
-        {isSecurityVisible && (
+        {accountNavLinks(user.role, isSecurityVisible, true).map((link) => (
           <Link
-            to='/security'
+            key={link.href}
+            to={link.href}
             onClick={onNavigate}
             className='text-primary/60 hover:text-primary/80 border-border flex items-center gap-2.5 border-b p-2.5 transition-colors'
           >
-            <ShieldCheck className='size-4' />
-            {t('Security & Access')}
+            <link.icon className='size-4' />
+            {t(link.title)}
           </Link>
-        )}
-
-        <Link
-          to='/wallet'
-          onClick={onNavigate}
-          className='text-primary/60 hover:text-primary/80 border-border flex items-center gap-2.5 border-b p-2.5 transition-colors'
-        >
-          <Wallet className='size-4' />
-          {t('Wallet')}
-        </Link>
+        ))}
 
         {/* Sign out - consistent style */}
         <Button
@@ -214,6 +199,7 @@ export function MobileDrawer({
   user,
 }: MobileDrawerProps) {
   const { t } = useTranslation()
+  const isChannelAdmin = user?.role === ROLE.CHANNEL_ADMIN
   return (
     <AnimatePresence>
       {isOpen && (
@@ -243,7 +229,7 @@ export function MobileDrawer({
               {/* Header with logo and close button */}
               <div className='flex items-center justify-between'>
                 <BrandLogo
-                  homeUrl={homeUrl}
+                  homeUrl={isChannelAdmin ? '/my-channels' : homeUrl}
                   displayLogo={displayLogo}
                   displaySiteName={displaySiteName}
                   loading={loading}
@@ -262,36 +248,40 @@ export function MobileDrawer({
               </div>
 
               {/* Navigation links */}
-              <motion.div
-                className='border-border mb-4 flex flex-col rounded-md border text-sm'
-                variants={{ hidden: { opacity: 0 }, visible: { opacity: 1 } }}
-              >
-                {loading ? (
-                  <div className='flex flex-col gap-1 p-2'>
-                    {Array.from({ length: 4 }, (_, i) => (
-                      <Skeleton key={i} className='h-8 w-full' />
-                    ))}
-                  </div>
-                ) : (
-                  <AnimatePresence>
-                    {mobileLinksList.map((link) => (
-                      <motion.div
-                        key={link.href}
-                        className='border-border border-b p-2.5 last:border-b-0'
-                        variants={MOBILE_DRAWER_ANIMATION.menuItem as Variants}
-                      >
-                        <Link
-                          to={link.href}
-                          className='text-primary/60 hover:text-primary/80 transition-colors'
-                          onClick={onClose}
+              {!isChannelAdmin && (
+                <motion.div
+                  className='border-border mb-4 flex flex-col rounded-md border text-sm'
+                  variants={{ hidden: { opacity: 0 }, visible: { opacity: 1 } }}
+                >
+                  {loading ? (
+                    <div className='flex flex-col gap-1 p-2'>
+                      {Array.from({ length: 4 }, (_, i) => (
+                        <Skeleton key={i} className='h-8 w-full' />
+                      ))}
+                    </div>
+                  ) : (
+                    <AnimatePresence>
+                      {mobileLinksList.map((link) => (
+                        <motion.div
+                          key={link.href}
+                          className='border-border border-b p-2.5 last:border-b-0'
+                          variants={
+                            MOBILE_DRAWER_ANIMATION.menuItem as Variants
+                          }
                         >
-                          {link.title}
-                        </Link>
-                      </motion.div>
-                    ))}
-                  </AnimatePresence>
-                )}
-              </motion.div>
+                          <Link
+                            to={link.href}
+                            className='text-primary/60 hover:text-primary/80 transition-colors'
+                            onClick={onClose}
+                          >
+                            {link.title}
+                          </Link>
+                        </motion.div>
+                      ))}
+                    </AnimatePresence>
+                  )}
+                </motion.div>
+              )}
 
               {/* User profile section */}
               {showAuthButtons &&

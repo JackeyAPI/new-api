@@ -17,27 +17,74 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { getAccessTokenScopes } from '@/features/security/api'
 import dayjs from '@/lib/dayjs'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   DetailRow,
   DetailSection,
 } from '../../components/dialogs/log-detail-layout'
 import type { AuditLog } from '../api'
-import { auditFieldLabel, buildAuditDetails } from '../lib/audit-details'
+import {
+  auditFieldLabel,
+  buildAuditDetails,
+  isAuditDetailObject,
+} from '../lib/audit-details'
 import { AuditDetailFields } from './audit-detail-fields'
 import { AuditDetailValue } from './audit-detail-value'
+
+function channelAuditStatus(value: unknown, t: TFunction) {
+  if (value === 1) return t('Enabled')
+  if (value === 2) return t('Disabled')
+  if (value === 3) return t('Auto Disabled')
+  return typeof value === 'number' ? String(value) : t('Not recorded')
+}
+
+function ChannelSnapshotValue(props: { field: string; value: unknown }) {
+  const { t } = useTranslation()
+  const { field, value } = props
+  if (value === undefined) return t('Not recorded')
+  if (value === null || value === '') return t('None')
+  if (field === 'keys' && Array.isArray(value)) {
+    if (!value.length) return t('None')
+    const hints = value.map((key) =>
+      isAuditDetailObject(key) && typeof key.hint === 'string'
+        ? `${key.hint} (${channelAuditStatus(key.status, t)})`
+        : t('Not recorded')
+    )
+    return <span className='whitespace-pre-line'>{hints.join('\n')}</span>
+  }
+  if (field === 'status') return channelAuditStatus(value, t)
+  if (typeof value === 'boolean') return value ? t('Yes') : t('No')
+  if (typeof value === 'string' || typeof value === 'number') {
+    return String(value)
+  }
+  return t('Not recorded')
+}
 
 export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
   const scopes = useQuery({
     queryKey: ['access-token-scopes'],
     queryFn: getAccessTokenScopes,
@@ -48,6 +95,7 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
     staleTime: Infinity,
   })
   const detail = buildAuditDetails(props.entry, t, {
+    hideRootInfo: !isRoot,
     scopeResources: scopes.data?.resources,
   })
   const identifiers = [
@@ -116,6 +164,46 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
           }
         >
           <AuditDetailFields fields={detail.operation.fields} />
+        </DetailSection>
+      )}
+      {detail.channelSnapshot.keys.length > 0 && (
+        <DetailSection label={t('Channel configuration')}>
+          <Table
+            aria-label={t('Channel configuration')}
+            className='table-fixed text-xs'
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('Field')}</TableHead>
+                <TableHead>{t('Previous value')}</TableHead>
+                <TableHead>{t('New value')}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody className='[&>tr]:h-auto'>
+              {detail.channelSnapshot.keys.map((field) => (
+                <TableRow key={field}>
+                  <TableHead
+                    scope='row'
+                    className='h-auto py-2 whitespace-normal'
+                  >
+                    {auditFieldLabel(field, t)}
+                  </TableHead>
+                  <TableCell className='break-all whitespace-normal'>
+                    <ChannelSnapshotValue
+                      field={field}
+                      value={detail.channelSnapshot.before[field]}
+                    />
+                  </TableCell>
+                  <TableCell className='break-all whitespace-normal'>
+                    <ChannelSnapshotValue
+                      field={field}
+                      value={detail.channelSnapshot.after[field]}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </DetailSection>
       )}
       {hasOperation && (

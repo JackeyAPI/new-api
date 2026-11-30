@@ -170,15 +170,20 @@ func GetResponseBody(method, url string, channel *model.Channel, headers http.He
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
 		return nil, fmt.Errorf("status code: %d", res.StatusCode)
 	}
-	body, err := io.ReadAll(res.Body)
+	var bodyReader io.Reader = res.Body
+	if channel.OwnerUserID != 0 {
+		bodyReader = http.MaxBytesReader(nil, res.Body, service.OwnedChannelInventoryLimit)
+	}
+	body, err := io.ReadAll(bodyReader)
+	closeErr := res.Body.Close()
 	if err != nil {
 		return nil, err
 	}
-	err = res.Body.Close()
-	if err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	return body, nil
 }
@@ -349,6 +354,9 @@ func getDeepSeekBalanceUSD(response DeepSeekUsageResponse, usdExchangeRate float
 
 func updateChannelDeepSeekBalance(channel *model.Channel) (float64, error) {
 	url := "https://api.deepseek.com/user/balance"
+	if channel.OwnerUserID != 0 {
+		url = strings.TrimRight(channel.GetBaseURL(), "/") + "/user/balance"
+	}
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
@@ -627,6 +635,9 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 // updateChannelBalance queries a built-in channel type's balance and stores
 // its detail next to the USD balance the query writes.
 func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) {
+	if channel.OwnerUserID != 0 && !channel.SupportsOwnedChannelAPIKeys() {
+		return channelBalanceResult{}, errors.New("unsupported owned channel type")
+	}
 	var result channelBalanceResult
 	var err error
 	if channel.Type == constant.ChannelTypeAdvancedCustom {

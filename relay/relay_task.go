@@ -96,7 +96,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "channel_not_found", http.StatusBadRequest)
 	}
-	if ch.Status != common.ChannelStatusEnabled {
+	if ch.Status != common.ChannelStatusEnabled || !ch.CanUseTaskCredential(originTask) || !service.CanRouteOwnedChannel(c, ch, info.UsingGroup, info.OriginModelName) {
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
@@ -109,9 +109,11 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
 		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, ch.GetSetting())
 		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
 
 		info.ChannelBaseUrl = ch.GetBaseURL()
+		info.ChannelSetting = ch.GetSetting()
 		info.ChannelId = originTask.ChannelId
 		info.ChannelType = ch.Type
 		info.ApiKey = key
@@ -183,7 +185,7 @@ func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "origin_task_channel_disabled", http.StatusBadRequest)
 	}
-	if ch.Status != common.ChannelStatusEnabled {
+	if ch.Status != common.ChannelStatusEnabled || !service.CanRouteOwnedChannel(c, ch, info.UsingGroup, info.OriginModelName) {
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "origin_task_channel_disabled", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
@@ -563,7 +565,7 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	if err != nil {
 		return nil
 	}
-	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
+	if !channelModel.CanUseTaskCredential(task) || (channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini) {
 		return nil
 	}
 

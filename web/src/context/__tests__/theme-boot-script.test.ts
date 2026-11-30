@@ -76,20 +76,33 @@ describe('index.html theme boot script', () => {
     expect(document.documentElement).not.toHaveClass('dark')
   })
 
-  it('follows the system dark mode when no preference is saved', () => {
-    mockSystemDarkMode(true)
+  it('uses the JacKey dark default when no preference is saved', () => {
+    mockSystemDarkMode(false)
 
     runBootScript()
 
     expect(document.documentElement).toHaveClass('dark')
   })
 
-  it('follows the system light mode when the saved value is invalid', () => {
+  it('uses the JacKey dark default when the saved value is invalid', () => {
     mockSystemDarkMode(false)
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'sepia')
 
     runBootScript()
 
-    expect(document.documentElement).toHaveClass('light')
+    expect(document.documentElement).toHaveClass('dark')
   })
+
+  it.each([
+    [true, 'dark'],
+    [false, 'light'],
+  ] as const)(
+    'a saved system preference follows the system appearance (dark=%s)',
+    (dark, expected) => {
+      mockSystemDarkMode(dark)
+      localStorage.setItem(THEME_STORAGE_KEYS.mode, 'system')
+      runBootScript()
+      expect(document.documentElement).toHaveClass(expected)
+    }
+  )
 })

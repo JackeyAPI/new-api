@@ -488,15 +488,23 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		fullRequestURL = targetURL.String()
 	}
 	dialer := *websocket.DefaultDialer
-	if info.ChannelSetting.Proxy != "" {
-		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
-		if proxyErr != nil {
-			return nil, proxyErr
+	if info.ChannelSetting.OwnedBaseURL != nil {
+		guarded, err := service.OwnedChannelWebSocketDialer(fullRequestURL, targetHeader.Get("Host"), info.ChannelSetting)
+		if err != nil {
+			return nil, err
 		}
-		dialer.Proxy = http.ProxyURL(proxyURL)
-	}
-	if info.ChannelSetting.TLSInsecureSkipVerify {
-		dialer.TLSClientConfig = common2.InsecureTLSConfig
+		dialer = *guarded
+	} else {
+		if info.ChannelSetting.Proxy != "" {
+			proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
+			if proxyErr != nil {
+				return nil, proxyErr
+			}
+			dialer.Proxy = http.ProxyURL(proxyURL)
+		}
+		if info.ChannelSetting.TLSInsecureSkipVerify {
+			dialer.TLSClientConfig = common2.InsecureTLSConfig
+		}
 	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
 	if err != nil {

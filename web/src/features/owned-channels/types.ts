@@ -22,12 +22,15 @@ export type OwnedChannel = {
   type: number
   status: number
   models: string
+  base_url: string
+  platform_blocked: boolean
   remark: string
 }
 
 export type OwnedChannelPage<T> = {
   items: T[]
   total: number
+  count_capped?: boolean
   page: number
   page_size: number
 }
@@ -37,7 +40,9 @@ export type ChannelConsumption = {
   model_name: string
   prompt_tokens: number
   completion_tokens: number
-  quota: number
+  cache_read_tokens: number | null
+  cache_creation_tokens: number | null
+  upstream_request_id: string | null
 }
 
 export type ConsumptionFilters = {
@@ -64,3 +69,10 @@ export type KeyUpdate =
   | { action: 'append' | 'replace'; keys: string }
   | { action: 'enable' | 'disable' | 'delete'; key_id: string }
   | { action: 'strategy'; strategy: KeyStrategy }
+
+export type OwnedChannelConfig = Pick<
+  OwnedChannel,
+  'name' | 'type' | 'remark' | 'base_url' | 'models'
+> & {
+  keys?: string
+}

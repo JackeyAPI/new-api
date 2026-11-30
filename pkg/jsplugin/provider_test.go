@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -924,6 +925,9 @@ const transformMeta = `export const meta = {` + providerMeta + `, configSchema: 
 }}};`
 
 func TestCallTransformResults(t *testing.T) {
+	previousLimit := constant.PluginMemoryLimitMB
+	constant.PluginMemoryLimitMB = 8
+	t.Cleanup(func() { constant.PluginMemoryLimitMB = previousLimit })
 	plugin, err := CompilePlugin(transformMeta+`
 export function ingress(ctx, req) {
   if (req.body.throw) throw new Error("matched " + req.body.text);

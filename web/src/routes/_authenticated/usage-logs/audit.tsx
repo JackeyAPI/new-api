@@ -17,9 +17,26 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute } from '@tanstack/react-router'
+import z from 'zod'
 
 import { AuditLogs } from '@/features/usage-logs/audit'
 
 export const Route = createFileRoute('/_authenticated/usage-logs/audit')({
-  component: AuditLogs,
+  validateSearch: z.object({
+    channel_id: z.number().int().positive().optional().catch(undefined),
+  }),
+  component: ChannelAuditRoute,
 })
+
+function ChannelAuditRoute() {
+  const { channel_id } = Route.useSearch()
+  const navigate = Route.useNavigate()
+  return (
+    <AuditLogs
+      channelId={channel_id}
+      onChannelIdChange={(channelId) =>
+        void navigate({ search: { channel_id: channelId }, replace: true })
+      }
+    />
+  )
+}

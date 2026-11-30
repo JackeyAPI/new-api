@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -314,4 +318,96 @@ func TestProtectedFetchRoundTripperReusesTransportPerProxy(t *testing.T) {
 	require.NotSame(t, direct, proxied)
 	require.True(t, direct.ForceAttemptHTTP2)
 	require.False(t, direct.DisableKeepAlives)
+}
+
+func TestOwnedChannelOutbound(t *testing.T) {
+	ctx := t.Context()
+	configureSSRFTestFetchSetting(t)
+	system_setting.GetFetchSetting().EnableSSRFProtection = false
+	for _, base := range []string{"http://8.8.8.8", "https://user:secret@8.8.8.8", "https://8.8.8.8/?key=secret",
+		"https://127.0.0.1", "https://10.0.0.1", "https://172.16.0.1", "https://192.168.0.1",
+		"https://169.254.1.1", "https://[::1]", "https://[fd00::1]", "https://[fe80::1]"} {
+		assert.Error(t, ValidateOwnedChannelBaseURL(ctx, base))
+	}
+	require.NoError(t, ValidateOwnedChannelBaseURL(ctx, "https://8.8.8.8:8443/v1"))
+
+	base := "https://127.0.0.1/v1"
+	channel := model.Channel{OwnerUserID: 7, Type: constant.ChannelTypeOpenAI, BaseURL: &base}
+	settings := channel.GetSetting()
+	client, err := GetHttpClientWithProxySettings("", settings)
+	require.NoError(t, err)
+	for _, target := range []string{"https://127.0.0.1/v1/models", "http://127.0.0.1/v1/models", "https://other.example/v1/models"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		require.NoError(t, err)
+		_, err = client.Do(req)
+		require.Error(t, err)
+	}
+	req, err := http.NewRequest(http.MethodGet, base, nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, client.CheckRedirect(req, []*http.Request{req}), http.ErrUseLastResponse)
+
+	_, err = OwnedChannelWebSocketDialer("ws://127.0.0.1/realtime", "", settings)
+	require.Error(t, err)
+	ws, err := OwnedChannelWebSocketDialer("wss://127.0.0.1/realtime", "", settings)
+	require.NoError(t, err)
+	_, err = ws.NetDialContext(ctx, "tcp", "127.0.0.1:443")
+	require.Error(t, err)
+
+	channel.OwnerUserID = 0
+	assert.Nil(t, channel.GetSetting().OwnedBaseURL)
+}
+
+func TestOwnedChannelOutboundPinsEachDial(t *testing.T) {
+	resolver := staticSSRFResolver{"upstream.example": {{IP: net.ParseIP("8.8.8.8")}}}
+	var addresses []string
+	dial := ownedPublicDialer(resolver, func(ctx context.Context, network, address string) (net.Conn, error) {
+		addresses = append(addresses, address)
+		return testConn(t), nil
+	})
+	conn, err := dial(t.Context(), "tcp", "upstream.example:443")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	resolver["upstream.example"] = append(resolver["upstream.example"], net.IPAddr{IP: net.ParseIP("192.168.1.1")})
+	_, err = dial(t.Context(), "tcp", "upstream.example:443")
+	require.Error(t, err)
+	assert.Equal(t, []string{"8.8.8.8:443"}, addresses)
+}
+
+func TestOwnedChannelOutboundProxyReceivesOnlyValidatedIP(t *testing.T) {
+	destinations := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		destinations <- r.Method + " " + r.Host
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	proxyURL := mustParseURL(t, server.URL)
+	dial, err := ownedDialerForProxy(proxyURL)
+	require.NoError(t, err)
+	_, err = dial(t.Context(), "tcp", "127.0.0.1:443")
+	require.Error(t, err)
+	assert.Empty(t, destinations)
+	_, err = dial(t.Context(), "tcp", "8.8.8.8:443")
+	require.Error(t, err)
+	assert.Equal(t, "CONNECT 8.8.8.8:443", <-destinations)
+}
+
+func TestOwnedChannelTaskCredentialStaysWithSubmitDestination(t *testing.T) {
+	base := "https://upstream.example/v1"
+	channel := model.Channel{OwnerUserID: 5, Type: constant.ChannelTypeNewAPI, BaseURL: &base, Status: common.ChannelStatusEnabled}
+	task := &model.Task{PrivateData: model.TaskPrivateData{OwnedChannelType: channel.Type, OwnedChannelOrigin: "upstream.example:443"}}
+	stored, err := task.PrivateData.Value()
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	var restored model.TaskPrivateData
+	require.NoError(t, restored.Scan(stored))
+	require.Equal(t, task.PrivateData, restored)
+	require.True(t, channel.CanUseTaskCredential(task))
+	base = "https://another.example/"
+	assert.False(t, channel.CanUseTaskCredential(task))
+	base = "https://upstream.example/"
+	channel.Type = constant.ChannelTypeGemini
+	assert.False(t, channel.CanUseTaskCredential(task))
+	channel.Type = constant.ChannelTypeNewAPI
+	channel.Status = common.ChannelStatusManuallyDisabled
+	assert.False(t, channel.CanUseTaskCredential(task))
 }

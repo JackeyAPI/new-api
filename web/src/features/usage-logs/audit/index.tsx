@@ -33,7 +33,10 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { AuditLogViewer } from './components/audit-log-viewer'
 
-export function AuditLogs() {
+export function AuditLogs(props: {
+  channelId?: number
+  onChannelIdChange?: (channelId?: number) => void
+}) {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
   const queryClient = useQueryClient()
@@ -116,6 +119,8 @@ export function AuditLogs() {
             <AuditLogViewer
               key={`${userId}:${effectiveScope}`}
               scope={effectiveScope}
+              channelId={props.channelId}
+              onChannelIdChange={props.onChannelIdChange}
               onAccessDenied={handleAccessDenied}
             />
           </div>

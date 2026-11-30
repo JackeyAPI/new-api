@@ -55,6 +55,7 @@ export function AuditLogFilterBar(props: {
   filters: AuditFilters
   onChange: (patch: Partial<AuditFilters>) => void
   scope: 'all' | 'self'
+  canFilterChannel?: boolean
   accessOnly?: boolean
   tokenScope: string
   defaultTokenScope: string
@@ -91,6 +92,28 @@ export function AuditLogFilterBar(props: {
   )
   const mainFilters = (
     <>
+      {props.canFilterChannel && (
+        <LogsFilterField>
+          <LogsFilterInput
+            type='number'
+            min={1}
+            step={1}
+            aria-label={t('Channel ID')}
+            placeholder={t('Channel ID')}
+            value={props.filters.channel_id ?? ''}
+            onChange={({ target }) => {
+              if (target.value === '') {
+                props.onChange({ channel_id: undefined })
+              } else if (
+                Number.isSafeInteger(target.valueAsNumber) &&
+                target.valueAsNumber > 0
+              ) {
+                props.onChange({ channel_id: target.valueAsNumber })
+              }
+            }}
+          />
+        </LogsFilterField>
+      )}
       <AuditFilterSelect
         label={t('Result')}
         value={props.filters.success ?? 'all'}
@@ -193,6 +216,7 @@ export function AuditLogFilterBar(props: {
     [
       props.filters.success,
       props.filters.category,
+      props.filters.channel_id,
       props.tokenScope !== props.defaultTokenScope,
     ].filter(Boolean).length
   const hasFilters =

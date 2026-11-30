@@ -75,6 +75,7 @@ export type AuditDetailField = {
 }
 
 export type AuditDetailOptions = {
+  hideRootInfo?: boolean
   // Labels for stored access token scopes; omitted until they have loaded.
   scopeResources?: PermissionResourceDef[]
 }
@@ -167,6 +168,22 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Type')
     case 'base_url':
       return t('Base URL')
+    case 'remark':
+      return t('Remark')
+    case 'priority':
+      return t('Priority')
+    case 'weight':
+      return t('Weight')
+    case 'platform_blocked':
+      return t('Blocked by platform')
+    case 'keys':
+      return t('API Keys')
+    case 'key_count':
+      return t('Key count')
+    case 'strategy':
+      return t('Multi-Key Strategy')
+    case 'owner_user_id':
+      return t('Channel owner ID')
     case 'quota':
       return t('Quota')
     case 'admin_info':
@@ -396,7 +413,8 @@ export function buildAuditDetails(
   t: TFunction,
   options: AuditDetailOptions = {}
 ) {
-  const metadata = isAuditDetailObject(entry.other) ? entry.other : {}
+  const metadata = isAuditDetailObject(entry.other) ? { ...entry.other } : {}
+  if (options.hideRootInfo) delete metadata.root_info
   const metadataUnavailable =
     entry.other != null && !isAuditDetailObject(entry.other)
   const op = isAuditDetailObject(metadata.op) ? metadata.op : {}
@@ -594,6 +612,31 @@ export function buildAuditDetails(
   }
 
   const extra = { ...metadata }
+  const channelAudit =
+    entry.channel_id && isAuditDetailObject(metadata.root_info)
+      ? metadata.root_info
+      : undefined
+  const before = isAuditDetailObject(channelAudit?.before)
+    ? channelAudit.before
+    : {}
+  const after = isAuditDetailObject(channelAudit?.after)
+    ? channelAudit.after
+    : {}
+  const snapshotKeys = Object.keys({ ...before, ...after })
+  if (snapshotKeys.length && channelAudit) {
+    const rootExtra = { ...channelAudit }
+    delete rootExtra.before
+    delete rootExtra.after
+    delete extra.root_info
+    if (rootExtra.owner_user_id !== undefined) {
+      fields.push({
+        label: t('Channel owner ID'),
+        value: rootExtra.owner_user_id,
+      })
+      delete rootExtra.owner_user_id
+    }
+    if (Object.keys(rootExtra).length) extra.root_info = rootExtra
+  }
   delete extra.op
   delete extra.admin_info
   delete extra.audit_info
@@ -627,6 +670,7 @@ export function buildAuditDetails(
     authentication,
     fields,
     extra,
+    channelSnapshot: { before, after, keys: snapshotKeys },
     metadataUnavailable,
   }
 }

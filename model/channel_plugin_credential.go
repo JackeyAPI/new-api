@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -322,7 +321,7 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 				if group2model2channels == nil {
 					group2model2channels = make(map[string]map[string][]int)
 				}
-				for group := range strings.SplitSeq(cached.Group, ",") {
+				for _, group := range cached.GetGroups() {
 					if group2model2channels[group] == nil {
 						group2model2channels[group] = make(map[string][]int)
 					}

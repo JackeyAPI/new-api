@@ -33,17 +33,25 @@ import {
   FieldLabel,
 } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea'
+import { CHANNEL_TYPES } from '@/features/channels/constants'
 import { handleServerError } from '@/lib/handle-server-error'
 
-import { createOwnedChannel } from '../api'
+import { createOwnedChannel, saveOwnedChannel } from '../api'
+import type { OwnedChannel } from '../types'
 
 const createSchema = z.object({
   name: z.string().trim().min(1),
-  keys: z.string().trim().min(1),
+  keys: z.string().trim(),
+  base_url: z.string().trim().url().startsWith('https://'),
+  remark: z.string(),
+  models: z.string(),
+  type: z.number(),
 })
 
 type CreateChannelDialogProps = {
+  channel?: OwnedChannel
   onClose: () => void
 }
 
@@ -53,15 +61,29 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
   const queryClient = useQueryClient()
   const form = useForm<z.infer<typeof createSchema>>({
     resolver: zodResolver(createSchema),
-    defaultValues: { name: '', keys: '' },
+    defaultValues: {
+      name: props.channel?.name ?? '',
+      keys: '',
+      type: props.channel?.type ?? 1,
+      base_url: props.channel?.base_url ?? '',
+      models: props.channel?.models ?? '',
+      remark: props.channel?.remark ?? '',
+    },
   })
   const create = useMutation({
-    mutationFn: createOwnedChannel,
+    mutationFn: (values: z.infer<typeof createSchema>) => {
+      const payload = { ...values, keys: values.keys || undefined }
+      return props.channel
+        ? saveOwnedChannel(props.channel.id, payload)
+        : createOwnedChannel(payload)
+    },
     gcTime: 0,
     meta: { errorToast: false },
     onError: (error) => handleServerError(error),
     onSuccess: () => {
-      toast.success(t('Channel created successfully'))
+      toast.success(
+        t(props.channel ? 'Saved successfully' : 'Channel created successfully')
+      )
       void queryClient.invalidateQueries({ queryKey: ['owned-channels'] })
       props.onClose()
     },
@@ -77,9 +99,9 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
       onOpenChange={(open) => {
         if (!open && !create.isPending) props.onClose()
       }}
-      title={t('Create Channel')}
+      title={t(props.channel ? 'Edit Channel' : 'Create Channel')}
       description={t(
-        'A platform administrator will configure and enable this channel.'
+        'An enabled channel receives traffic only after the platform assigns a routing group and sets a weight greater than zero.'
       )}
       footer={
         <>
@@ -91,7 +113,7 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
             {t('Cancel')}
           </Button>
           <Button type='submit' form={formId} disabled={create.isPending}>
-            {t('Create')}
+            {t(props.channel ? 'Save' : 'Create')}
           </Button>
         </>
       }
@@ -99,7 +121,19 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
       <form
         id={formId}
         className='space-y-4'
-        onSubmit={form.handleSubmit((values) => create.mutate(values))}
+        onSubmit={form.handleSubmit((values) => {
+          const destinationChanged =
+            props.channel &&
+            (props.channel.type !== values.type ||
+              !URL.canParse(props.channel.base_url) ||
+              new URL(props.channel.base_url).origin !==
+                new URL(values.base_url).origin)
+          if ((!props.channel || destinationChanged) && !values.keys) {
+            form.setError('keys', { message: t('API key is required') })
+            return
+          }
+          create.mutate(values)
+        })}
       >
         <Field data-invalid={Boolean(form.formState.errors.name)}>
           <FieldLabel htmlFor={`${formId}-name`}>{t('Name')}</FieldLabel>
@@ -115,6 +149,48 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
             <FieldError>{t('Enter a name')}</FieldError>
           )}
         </Field>
+        <Field>
+          <FieldLabel htmlFor={`${formId}-type`}>
+            {t('Channel Type')}
+          </FieldLabel>
+          <NativeSelect
+            id={`${formId}-type`}
+            {...form.register('type', { valueAsNumber: true })}
+          >
+            {([1, 14, 24, 43, 59, 60] as const).map((type) => (
+              <NativeSelectOption key={type} value={type}>
+                {CHANNEL_TYPES[type]}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${formId}-url`}>{t('Base URL')}</FieldLabel>
+          <Input
+            id={`${formId}-url`}
+            {...form.register('base_url')}
+            type='url'
+            autoComplete='off'
+            required
+          />
+          {form.formState.errors.base_url && (
+            <FieldError>{t('Invalid base URL')}</FieldError>
+          )}
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${formId}-models`}>{t('Models')}</FieldLabel>
+          <Input
+            id={`${formId}-models`}
+            {...form.register('models')}
+            placeholder={t(
+              'Comma-separated model names, e.g., gpt-4,gpt-3.5-turbo'
+            )}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${formId}-remark`}>{t('Remark')}</FieldLabel>
+          <Textarea id={`${formId}-remark`} {...form.register('remark')} />
+        </Field>
         <Field data-invalid={Boolean(form.formState.errors.keys)}>
           <FieldLabel htmlFor={`${formId}-keys`}>{t('API Key')}</FieldLabel>
           <Textarea
@@ -126,7 +202,7 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
             aria-invalid={Boolean(form.formState.errors.keys)}
             aria-describedby={`${formId}-key-hint`}
             disabled={create.isPending}
-            required
+            required={!props.channel}
           />
           <FieldDescription id={`${formId}-key-hint`}>
             {t('One API key per line')}

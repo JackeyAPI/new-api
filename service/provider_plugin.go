@@ -48,7 +48,7 @@ var (
 // PluginOfChannel returns the plugin a task plugin channel is bound to. Its
 // credential hooks serve the channel whatever parts the plugin has.
 func PluginOfChannel(channel *model.Channel) (*jsplugin.LoadedPlugin, bool) {
-	if channel == nil || channel.Type != constant.ChannelTypeTaskPlugin {
+	if channel == nil || channel.OwnerUserID != 0 || channel.Type != constant.ChannelTypeTaskPlugin {
 		return nil, false
 	}
 	return jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
@@ -705,7 +705,7 @@ func DropPluginCredentials(channel *model.Channel) {
 // task plugin channels, in the background.
 func RevokeDeletedChannelCredentials(channels []*model.Channel) {
 	for _, channel := range channels {
-		if channel == nil || channel.Type != constant.ChannelTypeTaskPlugin {
+		if channel == nil || channel.OwnerUserID != 0 || channel.Type != constant.ChannelTypeTaskPlugin {
 			continue
 		}
 		RevokePluginCredentials(channel.GetSetting().TaskPluginKey, channel.GetBaseURL(), channel.GetSetting().Proxy, channel.Id, channel.GetOtherSettings().PluginConfig, pluginCredentialKeyLines(channel))
@@ -716,7 +716,7 @@ func RevokeDeletedChannelCredentials(channels []*model.Channel) {
 // plugin channel's key before an edit that its key after it no longer holds.
 // stored gives the plugin, base URL and proxy the credentials were used with.
 func RevokeRemovedChannelCredentials(stored *model.Channel, before, after string) {
-	if stored.Type != constant.ChannelTypeTaskPlugin {
+	if stored.OwnerUserID != 0 || stored.Type != constant.ChannelTypeTaskPlugin {
 		return
 	}
 	RevokePluginCredentials(stored.GetSetting().TaskPluginKey, stored.GetBaseURL(), stored.GetSetting().Proxy, stored.Id, stored.GetOtherSettings().PluginConfig, RemovedPluginCredentialLines(before, after))

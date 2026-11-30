@@ -280,6 +280,23 @@ func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []strin
 	return channelTypes, []string{expected}
 }
 
+// CanRouteOwnedChannel checks the caller's group even for pinned requests;
+// a valid pin may refer to a channel whose platform assignment was removed.
+func CanRouteOwnedChannel(c *gin.Context, ch *model.Channel, group, modelName string) bool {
+	if ch.OwnerUserID == 0 {
+		return true
+	}
+	if group == "auto" {
+		for _, assigned := range GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup)) {
+			if ch.OwnedRouteMatches(assigned, modelName) {
+				return true
+			}
+		}
+		return false
+	}
+	return ch.OwnedRouteMatches(group, modelName)
+}
+
 // ChannelSelectError explains why SelectChannelForRequest found no channel.
 // Callers render it for their transport: the HTTP distributor localizes
 // MessageID with its own helpers and the Responses WebSocket relay wraps it in
@@ -318,7 +335,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
-		if channel.Status != common.ChannelStatusEnabled {
+		if channel.Status != common.ChannelStatusEnabled || !CanRouteOwnedChannel(c, channel, retry.TokenGroup, modelName) {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {

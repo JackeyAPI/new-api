@@ -65,9 +65,12 @@ func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
 		}
 		c.Next()
 	})
+	ownedChannels.Use(middleware.OwnedChannelWriteBodyLimit())
 	ownedChannels.GET("/", controller.GetOwnedChannels)
 	ownedChannels.POST("/", middleware.UserCriticalRateLimit("owned-channel-create"), controller.CreateOwnedChannel)
-	ownedChannels.GET("/:id/consumption", controller.GetOwnedChannelConsumption)
+	ownedChannels.PATCH("/:id", middleware.UserCriticalRateLimit("owned-channel-config"), controller.UpdateOwnedChannel)
+	ownedChannels.POST("/:id/status", middleware.UserCriticalRateLimit("owned-channel-status"), controller.SetOwnedChannelStatus)
+	ownedChannels.GET("/:id/consumption", middleware.OwnedChannelConsumptionRateLimit(), controller.GetOwnedChannelConsumption)
 	ownedChannels.GET("/:id/keys", controller.GetOwnedChannelKeys)
 	ownedChannels.PATCH("/:id/keys", middleware.UserCriticalRateLimit("owned-channel-key"), controller.UpdateOwnedChannelKeys)
 	ownedChannels.POST("/:id/pause", middleware.UserCriticalRateLimit("owned-channel-key"), controller.PauseOwnedChannel)

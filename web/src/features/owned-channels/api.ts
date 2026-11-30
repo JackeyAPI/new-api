@@ -30,6 +30,7 @@ import type {
   ConsumptionFilters,
   KeyUpdate,
   OwnedChannel,
+  OwnedChannelConfig,
   OwnedChannelPage,
   OwnedKeyList,
 } from './types'
@@ -48,18 +49,15 @@ function pageParams(pagination: PaginationState) {
   return { p: pagination.pageIndex + 1, page_size: pagination.pageSize }
 }
 
-export async function getOwnedChannels(pagination: PaginationState) {
+export async function getOwnedChannels(pagination: PaginationState, name = '') {
   const response = await api.get<ApiResponse<OwnedChannelPage<OwnedChannel>>>(
     `${channelPath}/`,
-    { params: pageParams(pagination) }
+    { params: { ...pageParams(pagination), ...(name ? { name } : {}) } }
   )
   return body(response.data)
 }
 
-export async function createOwnedChannel(values: {
-  name: string
-  keys: string
-}) {
+export async function createOwnedChannel(values: OwnedChannelConfig) {
   const response = await api.post<ApiResponse>(`${channelPath}/`, values)
   requireServerSuccess(response.data)
 }
@@ -86,7 +84,7 @@ export async function getOwnedChannelKeys(channelId: number) {
 
 export async function updateOwnedChannelKeys(
   channelId: number,
-  update: KeyUpdate
+  update: KeyUpdate & { expected_base_url: string; expected_type: number }
 ) {
   const response = await api.patch<ApiResponse>(
     `${channelPath}/${channelId}/keys`,
@@ -95,9 +93,18 @@ export async function updateOwnedChannelKeys(
   requireServerSuccess(response.data)
 }
 
-export async function pauseOwnedChannel(channelId: number) {
+export async function saveOwnedChannel(id: number, values: OwnedChannelConfig) {
+  const response = await api.patch<ApiResponse>(`${channelPath}/${id}`, values)
+  requireServerSuccess(response.data)
+}
+
+export async function setOwnedChannelStatus(values: {
+  id: number
+  status: number
+}) {
   const response = await api.post<ApiResponse>(
-    `${channelPath}/${channelId}/pause`
+    `${channelPath}/${values.id}/status`,
+    { status: values.status }
   )
   requireServerSuccess(response.data)
 }

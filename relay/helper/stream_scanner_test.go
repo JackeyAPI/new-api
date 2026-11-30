@@ -97,7 +97,6 @@ func TestStreamScannerHandler_RequestKeepAliveHandoff(t *testing.T) {
 }
 
 func init() {
-	gin.SetMode(gin.TestMode)
 	if constant.StreamingTimeout == 0 {
 		constant.StreamingTimeout = 30
 	}

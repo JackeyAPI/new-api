@@ -40,6 +40,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { channelAdminNavLinks } from '@/components/layout/config/top-nav.config'
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -56,6 +57,21 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     (state) => state.auth.user?.role === ROLE.CHANNEL_ADMIN
   )
 
+  if (isChannelAdmin) {
+    return {
+      navGroups: [
+        {
+          id: 'general',
+          title: t('General'),
+          items: channelAdminNavLinks.map((link) => ({
+            title: t(link.title),
+            url: link.href,
+            icon: link.icon,
+          })),
+        },
+      ],
+    }
+  }
   return {
     navGroups: [
       {
@@ -93,9 +109,6 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/keys',
             icon: Key,
           },
-          ...(isChannelAdmin
-            ? [{ title: t('My Channels'), url: '/my-channels', icon: Radio }]
-            : []),
           {
             title: t('Usage Logs'),
             url: '/usage-logs/common',

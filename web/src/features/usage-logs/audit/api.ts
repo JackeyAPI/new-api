@@ -23,6 +23,7 @@ import { api } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
 
 export interface AuditLog {
+  channel_id?: number
   event_id: string
   user_id: number
   username: string
@@ -43,6 +44,7 @@ export interface AuditLog {
   other: Record<string, unknown> | null
 }
 export interface AuditFilters {
+  channel_id?: number
   p: number
   page_size: number
   start_timestamp?: number

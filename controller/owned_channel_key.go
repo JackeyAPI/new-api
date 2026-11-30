@@ -13,15 +13,18 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 type ownedChannelKeyRequest struct {
-	Action   string                `json:"action"`
-	Keys     string                `json:"keys"`
-	KeyID    string                `json:"key_id"`
-	Strategy constant.MultiKeyMode `json:"strategy"`
+	ExpectedBaseURL *string               `json:"expected_base_url"`
+	ExpectedType    *int                  `json:"expected_type"`
+	Action          string                `json:"action"`
+	Keys            string                `json:"keys"`
+	KeyID           string                `json:"key_id"`
+	Strategy        constant.MultiKeyMode `json:"strategy"`
 }
 
 type ownedChannelKey struct {
@@ -41,7 +44,7 @@ func ownedChannelKeyID(channelID int, key string) string {
 }
 
 func parseOwnedChannelKeys(input string) ([]string, error) {
-	if len(input) > maxOwnedChannelKeys*4097 {
+	if len(input) > maxOwnedChannelKeys*513 {
 		return nil, common.NewMessage("Invalid parameters")
 	}
 	keys := make([]string, 0)
@@ -51,7 +54,7 @@ func parseOwnedChannelKeys(input string) ([]string, error) {
 		if key == "" {
 			continue
 		}
-		if len(key) > 4096 || strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) >= 0 ||
+		if len(key) > 512 || strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) >= 0 ||
 			strings.HasPrefix(key, "{") || strings.HasPrefix(key, "[") {
 			return nil, common.NewMessage("Invalid parameters")
 		}
@@ -70,12 +73,7 @@ func parseOwnedChannelKeys(input string) ([]string, error) {
 }
 
 func supportsOwnedChannelAPIKeys(channel *model.Channel) bool {
-	switch channel.Type {
-	case constant.ChannelTypeOpenAI, constant.ChannelTypeAnthropic, constant.ChannelTypeGemini,
-		constant.ChannelTypeDeepSeek, constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI:
-		return true
-	}
-	return false
+	return channel.SupportsOwnedChannelAPIKeys()
 }
 
 func GetOwnedChannelKeys(c *gin.Context) {
@@ -95,10 +93,7 @@ func GetOwnedChannelKeys(c *gin.Context) {
 	keys := channel.GetKeys()
 	result := make([]ownedChannelKey, 0, len(keys))
 	for index, key := range keys {
-		hint := "••••"
-		if len(key) > 8 {
-			hint += key[len(key)-4:]
-		}
+		hint := ownedKeyHint(key)
 		status := common.ChannelStatusEnabled
 		if savedStatus, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists {
 			status = savedStatus
@@ -116,12 +111,16 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 		return
 	}
 	var request ownedChannelKeyRequest
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+	if err := common.DecodeJsonBody(c.Request.Body, &request); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	var submitted []string
 	if request.Action == "append" || request.Action == "replace" {
+		if request.ExpectedType == nil || request.ExpectedBaseURL == nil || channelOrigin(*request.ExpectedBaseURL) == "" {
+			common.ApiErrorT(c, "Channel destination changed; reload and retry")
+			return
+		}
 		var err error
 		submitted, err = parseOwnedChannelKeys(request.Keys)
 		if err != nil {
@@ -130,36 +129,33 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 		}
 	}
 
-	pollingLock := model.GetChannelPollingLock(id)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-	changedStatus := false
-	channel, err := model.UpdateChannelLocked(id, func(channel *model.Channel) error {
-		if channel.OwnerUserID != c.GetInt("id") {
-			return gorm.ErrRecordNotFound
+	result, err := mutateOwnedChannel(c, id, "channel.multi_key_manage", request.Action, func(channel *model.Channel) error {
+		if (request.ExpectedType != nil && *request.ExpectedType != channel.Type) || (request.ExpectedBaseURL != nil && channelOrigin(*request.ExpectedBaseURL) != channelOrigin(channel.GetBaseURL())) {
+			return common.NewMessage("Channel destination changed; reload and retry")
 		}
 		if !supportsOwnedChannelAPIKeys(channel) {
 			return common.NewMessage("This channel type does not support self-service key management")
 		}
-		oldStatus := channel.Status
 		if err := updateOwnedChannelKeys(channel, request, submitted); err != nil {
 			return err
 		}
 		disableMultiKeyChannelIfUnavailable(channel)
 		restoreMultiKeyChannelIfAvailable(channel)
-		changedStatus = oldStatus != channel.Status
 		return nil
 	})
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	if changedStatus && channel.Status != common.ChannelStatusEnabled {
-		closeActiveChannelWebSockets([]int{id})
+	finishOwnedChannelMutation(c, result)
+
+}
+
+func ownedKeyHint(key string) string {
+	if len(key) > 8 {
+		return "••••" + key[len(key)-4:]
 	}
-	recordManageAudit(c, "channel.multi_key_manage", map[string]any{"id": id, "action": request.Action})
-	common.ApiSuccess(c, nil)
+	return "••••"
 }
 
 func updateOwnedChannelKeys(channel *model.Channel, request ownedChannelKeyRequest, submitted []string) error {
@@ -272,4 +268,68 @@ func writeOwnedChannelMutationError(c *gin.Context, err error) {
 		return
 	}
 	common.ApiErrorT(c, "Failed to update channel")
+}
+
+func managePlatformSupplierKeys(c *gin.Context, request MultiKeyManageRequest) {
+	if multiKeyActionRequiresSensitiveWrite(request.Action) && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		return
+	}
+	result, err := mutateSupplierChannel(c, 0, request.ChannelId, "channel.multi_key_manage", request.Action, func(channel *model.Channel) error {
+		if !channel.ChannelInfo.IsMultiKey {
+			return common.NewMessage("This channel is not in multi-key mode")
+		}
+		if err := applyPlatformSupplierKeyAction(channel, request); err != nil {
+			return err
+		}
+		disableMultiKeyChannelIfUnavailable(channel)
+		restoreMultiKeyChannelIfAvailable(channel)
+		return nil
+	})
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	finishOwnedChannelMutation(c, result)
+}
+
+func applyPlatformSupplierKeyAction(channel *model.Channel, request MultiKeyManageRequest) error {
+	keys := channel.GetKeys()
+	info := &channel.ChannelInfo
+	switch request.Action {
+	case "enable_key", "disable_key", "delete_key":
+		if request.KeyIndex == nil || *request.KeyIndex < 0 || *request.KeyIndex >= len(keys) {
+			return common.NewMessage("Key index out of range")
+		}
+		action := strings.TrimSuffix(request.Action, "_key")
+		return updateOwnedChannelKeys(channel, ownedChannelKeyRequest{Action: action, KeyID: ownedChannelKeyID(channel.Id, keys[*request.KeyIndex])}, nil)
+	case "enable_all_keys":
+		info.MultiKeyStatusList, info.MultiKeyDisabledReason, info.MultiKeyDisabledTime = nil, nil, nil
+	case "disable_all_keys":
+		if info.MultiKeyStatusList == nil {
+			info.MultiKeyStatusList = make(map[int]int)
+		}
+		for i := range keys {
+			if status := info.MultiKeyStatusList[i]; status == 0 || status == common.ChannelStatusEnabled {
+				info.MultiKeyStatusList[i] = common.ChannelStatusManuallyDisabled
+			}
+		}
+	case "delete_disabled_keys":
+		remaining := make([]string, 0, len(keys))
+		for i, key := range keys {
+			if info.MultiKeyStatusList[i] != common.ChannelStatusAutoDisabled {
+				remaining = append(remaining, key)
+			}
+		}
+		if len(remaining) == 0 {
+			return common.NewMessage("Cannot delete the last key")
+		}
+		if len(remaining) == len(keys) {
+			return common.NewMessage("No auto-disabled keys to delete")
+		}
+		setOwnedChannelKeys(channel, keys, remaining)
+	default:
+		return common.NewMessage("Unsupported operation")
+	}
+	return nil
 }

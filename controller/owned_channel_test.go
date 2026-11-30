@@ -57,9 +57,12 @@ func TestOwnedChannelUpgrade(t *testing.T) {
 
 func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.SystemTask{}, &model.AuditLog{}))
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
 	const ownerID, otherOwnerID = 71, 72
+	for _, id := range []int{ownerID, otherOwnerID} {
+		require.NoError(t, db.Create(&model.User{Id: id, AffCode: strconv.Itoa(id), Username: "owner" + strconv.Itoa(id), Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+	}
 	other := model.Channel{
 		Name: "other channel", OwnerUserID: otherOwnerID, Type: constant.ChannelTypeOpenAI,
 		Key: "other-private-key", Status: common.ChannelStatusManuallyDisabled,
@@ -89,7 +92,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 		return recorder
 	}
 
-	created := perform(http.MethodPost, "/", ownerID, `{"name":"owned", "keys":"owner-secret-first", "owner_user_id":72, "status":1, "base_url":"https://example.com"}`)
+	created := perform(http.MethodPost, "/", ownerID, `{"name":"owned", "keys":"owner-secret-first", "owner_user_id":72, "status":1, "base_url":"https://1.1.1.1"}`)
 	assert.Equal(t, http.StatusOK, created.Code)
 	var createResponse struct {
 		Success bool
@@ -103,9 +106,9 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	assert.Equal(t, ownerID, stored.OwnerUserID)
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
 	assert.Empty(t, stored.Models)
-	if stored.BaseURL != nil {
-		assert.Empty(t, *stored.BaseURL)
-	}
+	require.NotNil(t, stored.BaseURL)
+	assert.Equal(t, "https://1.1.1.1", *stored.BaseURL)
+	assert.Empty(t, stored.Group)
 	assert.NotContains(t, created.Body.String(), "owner-secret-first")
 
 	list := perform(http.MethodGet, "/", ownerID, "")
@@ -143,8 +146,8 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 		require.Contains(t, response.Body.String(), `"success":true`, response.Body.String())
 		return response
 	}
-	patchKeys(`{"action":"append","keys":"owner-secret-second"}`)
-	patchKeys(`{"action":"append","keys":"owner-secret-second"}`)
+	patchKeys(`{"action":"append","keys":"owner-secret-second","expected_base_url":"https://1.1.1.1","expected_type":1}`)
+	patchKeys(`{"action":"append","keys":"owner-secret-second","expected_base_url":"https://1.1.1.1","expected_type":1}`)
 	keys := perform(http.MethodGet, path+"/keys", ownerID, "")
 	var keyResponse struct {
 		Success bool
@@ -163,6 +166,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	assert.Equal(t, "owner-secret-second", stored.Key)
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status, "rotating keys must not enable an unconfigured channel")
 
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", id).Update("models", "configured").Error)
 	require.True(t, model.UpdateChannelStatus(id, "", common.ChannelStatusEnabled, "manual operation"))
 	pause := perform(http.MethodPost, path+"/pause", ownerID, "")
 	assert.Contains(t, pause.Body.String(), `"success":true`)

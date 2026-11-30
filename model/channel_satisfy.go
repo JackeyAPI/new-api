@@ -7,6 +7,22 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
+// Owned channels enter service only after an operator assigns a positive
+// routing weight. Platform channels retain their historical weight semantics.
+func (channel *Channel) routingEnabled() bool {
+	return channel.Status == common.ChannelStatusEnabled && !channel.PlatformBlocked && (channel.OwnerUserID == 0 || channel.Weight != nil && *channel.Weight > 0)
+}
+
+// OwnedRouteMatches checks the actual configuration of an owned channel in
+// addition to any cached pin or old ability row.
+func (channel *Channel) OwnedRouteMatches(group, model string) bool {
+	if !channel.routingEnabled() || !slices.Contains(channel.GetGroups(), group) {
+		return false
+	}
+	models := channel.GetModels()
+	return slices.Contains(models, model) || slices.Contains(models, ratio_setting.RoutingMatchModelName(model))
+}
+
 func IsChannelEnabledForGroupModel(group string, modelName string, channelID int) bool {
 	if group == "" || modelName == "" || channelID <= 0 {
 		return false
@@ -45,22 +61,18 @@ func IsChannelEnabledForAnyGroupModel(groups []string, modelName string, channel
 }
 
 func isChannelEnabledForGroupModelDB(group string, modelName string, channelID int) bool {
-	var count int64
-	err := DB.Model(&Ability{}).
-		Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, modelName, channelID, true).
-		Count(&count).Error
-	if err == nil && count > 0 {
-		return true
+	names := []string{modelName}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		names = append(names, normalized)
 	}
-	normalized := ratio_setting.RoutingMatchModelName(modelName)
-	if normalized == "" || normalized == modelName {
-		return false
-	}
-	count = 0
-	err = DB.Model(&Ability{}).
-		Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, normalized, channelID, true).
-		Count(&count).Error
-	return err == nil && count > 0
+	// Affinity and existing WebSocket sessions must not trust a leftover ability
+	// for an owned channel whose assignment or status has since changed.
+	var channel Channel
+	ability := DB.Model(&Ability{}).Select("channel_id").
+		Where("channel_id = ? AND "+commonGroupCol+" = ? AND model IN ? AND enabled = ?", channelID, group, names, true)
+	row := DB.Model(&Channel{}).Select("owner_user_id", "group", "models", "status", "platform_blocked", "weight").
+		Where("id IN (?)", ability).Limit(1).Scan(&channel)
+	return row.Error == nil && row.RowsAffected == 1 && (channel.OwnerUserID == 0 || channel.OwnedRouteMatches(group, modelName))
 }
 
 func isChannelIDInList(list []int, channelID int) bool {

@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -25,12 +24,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
-	"github.com/fxamacker/cbor/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -76,7 +75,7 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 	var version string
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database: %s %s", dialect, version)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}))
 	require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}))
 	model.DB, model.LOG_DB = db, logDB
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -572,56 +571,9 @@ func authorizeSecurityEnrollment(t *testing.T, identity service.AuthIdentity) *m
 	return authorization
 }
 
-// securityPasskeyResponse acts as a software authenticator at the browser boundary.
-// The handlers still validate the real WebAuthn challenge, origin and signature.
 func securityPasskeyResponse(t *testing.T, key *ecdsa.PrivateKey, challenge string, registration bool, counter uint32, userVerified ...bool) json.RawMessage {
 	t.Helper()
-	ceremony := "webauthn.get"
-	if registration {
-		ceremony = "webauthn.create"
-	}
-	clientData, err := common.Marshal(map[string]any{"type": ceremony, "challenge": challenge, "origin": "https://example.com"})
-	require.NoError(t, err)
-	credentialID := sha256.Sum256(elliptic.Marshal(key.Curve, key.X, key.Y))
-	rpIDHash := sha256.Sum256([]byte("example.com"))
-	authData := append([]byte{}, rpIDHash[:]...)
-	response := map[string]any{"clientDataJSON": base64.RawURLEncoding.EncodeToString(clientData)}
-	if registration {
-		flags := byte(0x45) // user present, user verified, attested credential
-		if len(userVerified) > 0 && !userVerified[0] {
-			flags = 0x41
-		}
-		authData = append(authData, flags)
-		authData = append(authData, make([]byte, 4+16)...)
-		authData = binary.BigEndian.AppendUint16(authData, uint16(len(credentialID)))
-		authData = append(authData, credentialID[:]...)
-		publicKey, err := cbor.Marshal(map[int]any{
-			1: 2, 3: -7, -1: 1, -2: key.X.FillBytes(make([]byte, 32)), -3: key.Y.FillBytes(make([]byte, 32)),
-		})
-		require.NoError(t, err)
-		authData = append(authData, publicKey...)
-		attestation, err := cbor.Marshal(map[string]any{"fmt": "none", "authData": authData, "attStmt": map[string]any{}})
-		require.NoError(t, err)
-		response["attestationObject"] = base64.RawURLEncoding.EncodeToString(attestation)
-	} else {
-		flags := byte(0x05) // user present and verified
-		if len(userVerified) > 0 && !userVerified[0] {
-			flags = 0x01
-		}
-		authData = append(authData, flags)
-		authData = binary.BigEndian.AppendUint32(authData, counter)
-		clientHash := sha256.Sum256(clientData)
-		signedData := append(append([]byte{}, authData...), clientHash[:]...)
-		signedHash := sha256.Sum256(signedData)
-		signature, err := ecdsa.SignASN1(rand.Reader, key, signedHash[:])
-		require.NoError(t, err)
-		response["authenticatorData"] = base64.RawURLEncoding.EncodeToString(authData)
-		response["signature"] = base64.RawURLEncoding.EncodeToString(signature)
-	}
-	id := base64.RawURLEncoding.EncodeToString(credentialID[:])
-	credential, err := common.Marshal(map[string]any{"id": id, "rawId": id, "type": "public-key", "response": response})
-	require.NoError(t, err)
-	return credential
+	return testutil.PasskeyResponse(t, key, challenge, registration, counter, userVerified...)
 }
 
 func TestSecurityEnrollmentRejectsMissingProofBeforeCreatingCredentials(t *testing.T) {

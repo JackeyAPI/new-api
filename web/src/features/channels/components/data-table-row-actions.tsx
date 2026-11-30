@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import {
   MoreHorizontal,
@@ -33,6 +34,7 @@ import {
   Trash2,
   RefreshCw,
   Loader2,
+  History,
 } from 'lucide-react'
 import { useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -57,6 +59,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -268,6 +271,22 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <span className='sr-only'>{t('Open menu')}</span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
+          {currentUser?.role === ROLE.SUPER_ADMIN &&
+            !!channel.owner_user_id && (
+              <DropdownMenuItem
+                render={
+                  <Link
+                    to='/usage-logs/audit'
+                    search={{ channel_id: channel.id }}
+                  />
+                }
+              >
+                {t('Audit Logs')}
+                <DropdownMenuShortcut>
+                  <History size={16} />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
           {layout === 'card' && (
             <DropdownMenuItem onClick={handleEdit}>
               {t('Edit')}

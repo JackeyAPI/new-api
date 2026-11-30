@@ -1,6 +1,7 @@
 package operation_setting
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,7 +34,7 @@ func GetLogSetting() *LogSetting {
 }
 
 func (s *LogSetting) MaxRangeSeconds() int64 {
-	return int64(max(s.MaxRangeDays, 1)) * 24 * 60 * 60
+	return min(int64(max(s.MaxRangeDays, 1)), math.MaxInt64/86400) * 86400
 }
 
 func ValidateLogMaxRangeDays(value string) error {

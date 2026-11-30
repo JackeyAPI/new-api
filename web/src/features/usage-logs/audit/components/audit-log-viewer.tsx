@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -37,16 +38,27 @@ export function AuditLogViewer(props: {
   scope: 'all' | 'self'
   accessOnly?: boolean
   currentTokenRef?: string
+  channelId?: number
+  onChannelIdChange?: (channelId?: number) => void
   // The token scope the viewer opens with and returns to on reset.
   defaultTokenScope?: 'all' | 'current'
   onAccessDenied?: () => Promise<void>
 }) {
   const { t } = useTranslation()
-  const userId = useAuthStore((state) => state.auth.user?.id)
+  const user = useAuthStore((state) => state.auth.user)
+  const userId = user?.id
   const [filters, setFilters] = useState<AuditFilters>({ p: 1, page_size: 20 })
   const defaultTokenScope = props.defaultTokenScope ?? 'all'
   const [tokenScope, setTokenScope] = useState<string>(defaultTokenScope)
   const params = { ...filters }
+  const canFilterChannel =
+    user?.role === ROLE.SUPER_ADMIN &&
+    props.scope === 'all' &&
+    !props.accessOnly
+  if (canFilterChannel && props.onChannelIdChange) {
+    params.channel_id = props.channelId
+  }
+  if (!canFilterChannel) delete params.channel_id
   if (props.accessOnly) params.category = 'access_token'
   if (tokenScope === 'current') params.token_ref = props.currentTokenRef
   if (tokenScope === 'historical') {
@@ -61,7 +73,7 @@ export function AuditLogViewer(props: {
     filters.end_timestamp !== undefined &&
     filters.start_timestamp > filters.end_timestamp
   const query = useQuery({
-    queryKey: ['audit', userId, props.scope, params],
+    queryKey: ['audit', userId, props.scope, user?.role, params],
     queryFn: async () =>
       requireServerSuccess(await getAuditLogs(props.scope, params)),
     enabled: canQuery && !invalidRange,
@@ -105,8 +117,12 @@ export function AuditLogViewer(props: {
     manualFiltering: true,
     manualPagination: true,
   })
-  const update = (patch: Partial<AuditFilters>) =>
+  const update = (patch: Partial<AuditFilters>) => {
+    if (canFilterChannel && 'channel_id' in patch) {
+      props.onChannelIdChange?.(patch.channel_id)
+    }
     setFilters((previous) => ({ ...previous, ...patch, p: 1 }))
+  }
 
   return (
     <div className='flex h-full min-h-0 flex-col'>
@@ -128,7 +144,8 @@ export function AuditLogViewer(props: {
           <div className='shrink-0 space-y-2'>
             <AuditLogFilterBar
               table={table}
-              filters={filters}
+              filters={{ ...filters, channel_id: params.channel_id }}
+              canFilterChannel={canFilterChannel}
               onChange={update}
               scope={props.scope}
               accessOnly={props.accessOnly}
@@ -144,6 +161,7 @@ export function AuditLogViewer(props: {
                 if (!invalidRange && canQuery) void query.refetch()
               }}
               onReset={() => {
+                if (canFilterChannel) props.onChannelIdChange?.(undefined)
                 setTokenScope(defaultTokenScope)
                 setFilters({ p: 1, page_size: filters.page_size })
               }}

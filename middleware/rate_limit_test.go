@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -289,4 +291,38 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "1", webCount)
 	})
+}
+
+func TestOwnedChannelEndpointLimits(t *testing.T) {
+	useRateLimitMiniRedis(t)
+	t.Setenv("OWNED_CHANNEL_LOG_READS_PER_MINUTE", "1")
+	owners := map[string]int{"A": 101, "B": 102}
+	r := gin.New()
+	r.Use(OwnedChannelWriteBodyLimit())
+	r.PATCH("/config", func(c *gin.Context) {
+		n, err := io.Copy(io.Discard, c.Request.Body)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1<<20, n)
+		c.Status(http.StatusNoContent)
+	})
+	r.GET("/:owner", func(c *gin.Context) { c.Set("id", owners[c.Param("owner")]) }, OwnedChannelConsumptionRateLimit(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct {
+		size    int
+		chunked bool
+		status  int
+	}{
+		{1 << 20, false, http.StatusNoContent}, {(1 << 20) + 1, false, http.StatusRequestEntityTooLarge},
+		{1 << 20, true, http.StatusNoContent}, {(1 << 20) + 1, true, http.StatusRequestEntityTooLarge},
+	} {
+		req := httptest.NewRequest(http.MethodPatch, "/config", bytes.NewReader(make([]byte, tc.size)))
+		if tc.chunked {
+			req.ContentLength = -1
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, tc.status, w.Code)
+	}
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(r, "/A", "192.0.2.1:80").Code)
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(r, "/A", "192.0.2.2:80").Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(r, "/B", "192.0.2.1:80").Code)
 }

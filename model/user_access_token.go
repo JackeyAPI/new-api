@@ -24,11 +24,12 @@ const (
 )
 
 var (
-	ErrAccessTokenNotFound      = errors.New("access token not found")
-	ErrAccessTokenLimit         = errors.New("access token limit reached")
-	ErrAccessTokenExpired       = errors.New("access token has expired")
-	ErrLegacyAccessTokenRetired = errors.New("legacy access token has been retired")
-	errLegacyRetireAtReadOnly   = errors.New("LegacyAccessTokenRetireAt is managed by the server")
+	ErrAccessTokenAccountForbidden = errors.New("account cannot issue access tokens")
+	ErrAccessTokenNotFound         = errors.New("access token not found")
+	ErrAccessTokenLimit            = errors.New("access token limit reached")
+	ErrAccessTokenExpired          = errors.New("access token has expired")
+	ErrLegacyAccessTokenRetired    = errors.New("legacy access token has been retired")
+	errLegacyRetireAtReadOnly      = errors.New("LegacyAccessTokenRetireAt is managed by the server")
 )
 
 // legacyAccessTokenRetireAt caches the deployment-wide deadline loaded at
@@ -123,8 +124,11 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var user User
-		if err := lockForUpdate(tx).Select("id").First(&user, userID).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "role", "status").First(&user, userID).Error; err != nil {
 			return err
+		}
+		if user.Role == common.RoleChannelAdminUser || user.Status != common.UserStatusEnabled {
+			return ErrAccessTokenAccountForbidden
 		}
 		var count int64
 		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {

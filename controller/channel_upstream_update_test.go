@@ -3,9 +3,11 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -610,4 +612,32 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
+}
+
+func TestOwnedChannelDiscoveryProtectsRoutingAndConcurrentEdits(t *testing.T) {
+	db, _ := ownedConfigFixture(t)
+	base := "https://8.8.8.8"
+	entry := model.Channel{Name: "inventory", Group: "partners", OwnerUserID: 21, Weight: common.GetPointer(uint(1)), Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "old", BaseURL: &base, Key: "fixture-only"}
+	require.NoError(t, entry.Insert())
+	var snapshot model.Channel
+	require.NoError(t, db.Select(channelUpstreamModelUpdateSelectFields).First(&snapshot, entry.Id).Error)
+	require.Equal(t, entry.OwnerUserID, snapshot.OwnerUserID)
+	snapshot.Models = "current"
+	require.NoError(t, updateChannelUpstreamModelSettings(&snapshot, snapshot.GetOtherSettings(), true, "old"))
+	var abilities []model.Ability
+	require.NoError(t, db.Where("channel_id = ?", entry.Id).Find(&abilities).Error)
+	require.Len(t, abilities, 1)
+	assert.Equal(t, "current", abilities[0].Model)
+	assert.True(t, abilities[0].Enabled)
+	snapshot.Models = "stale"
+	assert.Error(t, updateChannelUpstreamModelSettings(&snapshot, snapshot.GetOtherSettings(), true, "old"))
+	require.NoError(t, db.First(&snapshot, entry.Id).Error)
+	var names []string
+	for i := range 101 {
+		names = append(names, fmt.Sprintf("model-%d", i))
+	}
+	snapshot.Models = strings.Join(names, ",")
+	assert.Error(t, updateChannelUpstreamModelSettings(&snapshot, snapshot.GetOtherSettings(), true, "current"))
+	require.NoError(t, db.First(&snapshot, entry.Id).Error)
+	assert.Equal(t, "current", snapshot.Models)
 }

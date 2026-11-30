@@ -66,6 +66,10 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
+	if user.Role == common.RoleChannelAdminUser && (useAccessToken || !channelAdminSessionRoute(c)) {
+		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
 	var lookup *accessTokenLookup
 	if useAccessToken {
 		lookup = requestAccessTokenLookup(c)
@@ -93,6 +97,22 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Next()
 
 	finishAdminAudit(c, auditWriter)
+}
+
+// Channel administrators have a dashboard session for their channels and account security.
+func channelAdminSessionRoute(c *gin.Context) bool {
+	path := c.FullPath()
+	if strings.HasPrefix(path, "/api/owned-channel/") {
+		return true
+	}
+	switch path {
+	case "/api/user/self":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut
+	case "/api/verify", "/api/verify/methods", "/api/user/sessions", "/api/user/passkey":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/user/sessions/") ||
+		strings.HasPrefix(path, "/api/user/2fa/") || strings.HasPrefix(path, "/api/user/passkey/")
 }
 
 func TryUserAuth() func(c *gin.Context) {
@@ -230,6 +250,9 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 	}
 	if lookup.user == nil {
 		return nil, service.AuthIdentity{}, dashboardCredentialUnmatched, nil
+	}
+	if lookup.user.Role == common.RoleChannelAdminUser {
+		return nil, service.AuthIdentity{}, dashboardCredentialPAT, service.ErrAuthTokenInvalid
 	}
 	return lookup.user, service.AuthIdentity{UserID: lookup.user.Id, UserAuthVersion: lookup.user.AuthVersion}, dashboardCredentialPAT, nil
 }
@@ -443,6 +466,10 @@ func TokenOrUserAuth() func(c *gin.Context) {
 				writeDashboardAuthError(c, err)
 				return
 			}
+			if user.Role == common.RoleChannelAdminUser || user.Status != common.UserStatusEnabled {
+				abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+				return
+			}
 			setDashboardAuthContext(c, user, identity, false)
 			c.Next()
 			return
@@ -512,7 +539,12 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
-		if userCache.Status != common.UserStatusEnabled {
+		if userCache.RelayTokenRevoked(token) {
+			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
+			c.Abort()
+			return
+		}
+		if userCache.Status != common.UserStatusEnabled || userCache.Role == common.RoleChannelAdminUser {
 			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
 			c.Abort()
 			return
@@ -611,7 +643,11 @@ func TokenAuth() func(c *gin.Context) {
 				common.TranslateMessage(c, i18n.MsgDatabaseError))
 			return
 		}
-		userEnabled := userCache.Status == common.UserStatusEnabled
+		if userCache.RelayTokenRevoked(token) {
+			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+			return
+		}
+		userEnabled := userCache.Status == common.UserStatusEnabled && userCache.Role != common.RoleChannelAdminUser
 		if !userEnabled {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return

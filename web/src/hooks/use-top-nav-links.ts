@@ -19,9 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { channelAdminNavLinks } from '@/components/layout/config/top-nav.config'
 import { useStatus } from '@/hooks/use-status'
 import { resolveDocsLink } from '@/lib/constants'
 import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export type TopNavLink = {
@@ -55,6 +57,12 @@ export function useTopNavLinks(): TopNavLink[] {
     )
   }, [status])
 
+  if (auth.user?.role === ROLE.CHANNEL_ADMIN) {
+    return channelAdminNavLinks.map((link) => ({
+      title: t(link.title),
+      href: link.href,
+    }))
+  }
   // Documentation link (may be external)
   const docsLink = resolveDocsLink(status?.docs_link as string | undefined)
 

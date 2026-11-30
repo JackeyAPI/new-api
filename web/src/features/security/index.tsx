@@ -31,6 +31,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { TitledCard } from '@/components/ui/titled-card'
 import { useProfile } from '@/features/profile/hooks/use-profile'
+import { ROLE } from '@/lib/roles'
 
 import { AccessTokensCard } from './components/access-tokens-card'
 import { AccountActionCard } from './components/account-action-card'
@@ -88,31 +89,35 @@ export function Security() {
               hasPassword={profile.has_password}
               onUpdate={refreshProfile}
             />
-            <TitledCard
-              title={t('Account Bindings')}
-              icon={<Link2 className='size-4' />}
-              headerClassName='px-3 py-2.5 !pb-2.5 sm:px-4 sm:py-2.5 sm:!pb-2.5'
-              contentClassName='p-3 sm:p-3'
-              titleClassName='text-sm sm:text-sm'
-              iconClassName='size-7 sm:size-7'
-              disableHoverEffect
-            >
-              <AccountBindings profile={profile} onUpdate={refreshProfile} />
-            </TitledCard>
+            {profile.role !== ROLE.CHANNEL_ADMIN && (
+              <TitledCard
+                title={t('Account Bindings')}
+                icon={<Link2 className='size-4' />}
+                headerClassName='px-3 py-2.5 !pb-2.5 sm:px-4 sm:py-2.5 sm:!pb-2.5'
+                contentClassName='p-3 sm:p-3'
+                titleClassName='text-sm sm:text-sm'
+                iconClassName='size-7 sm:size-7'
+                disableHoverEffect
+              >
+                <AccountBindings profile={profile} onUpdate={refreshProfile} />
+              </TitledCard>
+            )}
           </section>
           <section aria-labelledby='security-access' className='space-y-4'>
             <h3 id='security-access' className='text-sm font-semibold'>
               {t('Sessions & Access')}
             </h3>
             <LoginSessionsCard />
-            <AccessTokensCard />
+            {profile.role !== ROLE.CHANNEL_ADMIN && <AccessTokensCard />}
           </section>
-          <section aria-labelledby='security-account' className='space-y-4'>
-            <h3 id='security-account' className='text-sm font-semibold'>
-              {t('Account Actions')}
-            </h3>
-            <AccountActionCard action='delete' username={profile.username} />
-          </section>
+          {profile.role !== ROLE.CHANNEL_ADMIN && (
+            <section aria-labelledby='security-account' className='space-y-4'>
+              <h3 id='security-account' className='text-sm font-semibold'>
+                {t('Account Actions')}
+              </h3>
+              <AccountActionCard action='delete' username={profile.username} />
+            </section>
+          )}
         </div>
         <aside
           aria-labelledby='security-verification'
@@ -125,12 +130,14 @@ export function Security() {
             <PasskeyCard loading={loading} />
             <TwoFACard loading={loading} />
           </div>
-          <section aria-labelledby='security-privacy' className='space-y-4'>
-            <h3 id='security-privacy' className='text-sm font-semibold'>
-              {t('Privacy')}
-            </h3>
-            <PrivacyCard profile={profile} onUpdate={refreshProfile} />
-          </section>
+          {profile.role !== ROLE.CHANNEL_ADMIN && (
+            <section aria-labelledby='security-privacy' className='space-y-4'>
+              <h3 id='security-privacy' className='text-sm font-semibold'>
+                {t('Privacy')}
+              </h3>
+              <PrivacyCard profile={profile} onUpdate={refreshProfile} />
+            </section>
+          )}
         </aside>
       </div>
     )

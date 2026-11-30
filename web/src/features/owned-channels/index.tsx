@@ -27,11 +27,12 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { TruncatedCell } from '@/components/data-table'
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { CHANNEL_STATUS } from '@/features/channels/constants'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getOwnedChannels, pauseOwnedChannel } from './api'
+import { getOwnedChannels, setOwnedChannelStatus } from './api'
 import { ConsumptionDialog } from './components/consumption-dialog'
 import { CreateChannelDialog } from './components/create-channel-dialog'
 import { KeyDialog } from './components/key-dialog'
@@ -41,7 +42,10 @@ import type { OwnedChannel } from './types'
 
 type ActiveDialog =
   | { type: 'create' }
-  | { type: 'keys' | 'consumption' | 'pause'; channel: OwnedChannel }
+  | {
+      type: 'keys' | 'consumption' | 'pause' | 'enable' | 'edit'
+      channel: OwnedChannel
+    }
 
 export function OwnedChannels() {
   const { t } = useTranslation()
@@ -51,18 +55,20 @@ export function OwnedChannels() {
     pageSize: 20,
   })
   const [dialog, setDialog] = useState<ActiveDialog | null>(null)
+  const [search, setSearch] = useState('')
+  const [name, setName] = useState('')
   const queryClient = useQueryClient()
   const query = useQuery({
-    queryKey: ['owned-channels', userId, pagination],
-    queryFn: () => getOwnedChannels(pagination),
+    queryKey: ['owned-channels', userId, pagination, name],
+    queryFn: () => getOwnedChannels(pagination, name),
   })
   const pause = useMutation({
-    mutationFn: pauseOwnedChannel,
+    mutationFn: setOwnedChannelStatus,
     meta: { errorToast: false },
     onError: (error) => handleServerError(error),
     onSuccess: () => {
       setDialog(null)
-      toast.success(t('Channel disabled successfully'))
+      toast.success(t('Saved successfully'))
       void queryClient.invalidateQueries({
         queryKey: ['owned-channels', userId],
       })
@@ -95,6 +101,13 @@ export function OwnedChannels() {
               <Button
                 size='sm'
                 variant='outline'
+                onClick={() => setDialog({ type: 'edit', channel })}
+              >
+                {t('Edit')}
+              </Button>
+              <Button
+                size='sm'
+                variant='outline'
                 onClick={() => setDialog({ type: 'keys', channel })}
               >
                 <Key aria-hidden='true' />
@@ -108,13 +121,24 @@ export function OwnedChannels() {
                 <FileText aria-hidden='true' />
                 {t('Usage Logs')}
               </Button>
-              {channel.status === CHANNEL_STATUS.ENABLED && (
+              {channel.status === CHANNEL_STATUS.ENABLED ? (
                 <Button
                   size='sm'
                   variant='ghost'
                   onClick={() => setDialog({ type: 'pause', channel })}
                 >
                   {t('Pause Channel')}
+                </Button>
+              ) : (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={channel.platform_blocked}
+                  onClick={() => setDialog({ type: 'enable', channel })}
+                >
+                  {t(
+                    channel.platform_blocked ? 'Blocked by platform' : 'Enable'
+                  )}
                 </Button>
               )}
             </div>
@@ -136,6 +160,25 @@ export function OwnedChannels() {
           </Button>
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
+          <form
+            className='mb-4 flex items-center gap-2'
+            onSubmit={(event) => {
+              event.preventDefault()
+              setName(search.trim())
+              setPagination((prev) => ({ ...prev, pageIndex: 0 }))
+            }}
+          >
+            <Input
+              className='max-w-xs'
+              aria-label={t('Name')}
+              placeholder={t('Name')}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            <Button type='submit' variant='outline'>
+              {t('Search')}
+            </Button>
+          </form>
           <ResultsTable
             columns={columns}
             data={query.data?.items ?? []}
@@ -152,8 +195,11 @@ export function OwnedChannels() {
         </SectionPageLayout.Content>
       </SectionPageLayout>
 
-      {dialog?.type === 'create' && (
-        <CreateChannelDialog onClose={() => setDialog(null)} />
+      {(dialog?.type === 'create' || dialog?.type === 'edit') && (
+        <CreateChannelDialog
+          channel={dialog.type === 'edit' ? dialog.channel : undefined}
+          onClose={() => setDialog(null)}
+        />
       )}
       {dialog?.type === 'keys' && (
         <KeyDialog channel={dialog.channel} onClose={() => setDialog(null)} />
@@ -164,20 +210,25 @@ export function OwnedChannels() {
           onClose={() => setDialog(null)}
         />
       )}
-      {dialog?.type === 'pause' && (
+      {(dialog?.type === 'pause' || dialog?.type === 'enable') && (
         <ConfirmDialog
           open
           onOpenChange={(open) => {
             if (!open && !pause.isPending) setDialog(null)
           }}
-          title={t('Pause Channel')}
-          desc={t(
-            'Pausing stops new requests to this channel. A platform administrator can enable it again.'
+          title={t(
+            dialog.type === 'pause' ? 'Pause Channel' : 'Enable Channel'
           )}
-          confirmText={t('Disable')}
-          destructive
+          desc={dialog.channel.name}
+          confirmText={t(dialog.type === 'pause' ? 'Disable' : 'Enable')}
+          destructive={dialog.type === 'pause'}
           isLoading={pause.isPending}
-          handleConfirm={() => pause.mutate(dialog.channel.id)}
+          handleConfirm={() =>
+            pause.mutate({
+              id: dialog.channel.id,
+              status: dialog.type === 'pause' ? 2 : 1,
+            })
+          }
         />
       )}
     </>

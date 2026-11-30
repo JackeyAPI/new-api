@@ -111,21 +111,23 @@ type User struct {
 	CreatedAt            int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 	LastLoginAt          int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion          int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
+	RevokedRelayTokenID  int                        `json:"-" gorm:"not null;default:0"`
 	AdminPermissions     map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
 }
 
 func (user *User) ToBaseUser() *UserBase {
 	cache := &UserBase{
-		Id:          user.Id,
-		Group:       user.Group,
-		Quota:       user.Quota,
-		Status:      user.Status,
-		Role:        user.Role,
-		Username:    user.Username,
-		Setting:     user.Setting,
-		Email:       user.Email,
-		AuthVersion: user.AuthVersion,
-		CacheSchema: userCacheSchemaVersion,
+		Id:                  user.Id,
+		Group:               user.Group,
+		Quota:               user.Quota,
+		Status:              user.Status,
+		Role:                user.Role,
+		Username:            user.Username,
+		Setting:             user.Setting,
+		Email:               user.Email,
+		AuthVersion:         user.AuthVersion,
+		CacheSchema:         userCacheSchemaVersion,
+		RevokedRelayTokenID: user.RevokedRelayTokenID,
 	}
 	return cache
 }
@@ -786,13 +788,13 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 	}
 }
 
-func (user *User) Update(updatePassword bool) error {
+func (user *User) Update(updatePassword bool, channelHooks ...ChannelChangeHook) error {
 	var previousAuthVersion int64
 	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return user.UpdateWithTx(tx, updatePassword)
+		return user.UpdateWithTx(tx, updatePassword, channelHooks...)
 	}); err != nil {
 		return err
 	}
@@ -806,7 +808,7 @@ func (user *User) Update(updatePassword bool) error {
 	return nil
 }
 
-func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
+func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool, channelHooks ...ChannelChangeHook) error {
 	var err error
 	if updatePassword {
 		user.Password, err = common.HashAccountPassword(user.Password)
@@ -816,7 +818,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	newUser := *user
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
 	// Updates(struct) ignores zero values. Match that behavior when deciding
@@ -826,6 +828,23 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		(newUser.Role != 0 && current.Role != newUser.Role) ||
 		(newUser.Status != 0 && current.Status != newUser.Status) ||
 		(newUser.Group != "" && current.Group != newUser.Group)
+	roleChanged := newUser.Role != 0 && current.Role != newUser.Role
+	if roleChanged && (current.Role == common.RoleChannelAdminUser || newUser.Role == common.RoleChannelAdminUser) {
+		if _, err := DeleteUserAccessTokensWithTx(tx, user.Id); err != nil {
+			return err
+		}
+		if err := tx.Model(&current).Update("access_token", nil).Error; err != nil {
+			return err
+		}
+		if err := revokeUserRelayTokens(tx, &current); err != nil {
+			return err
+		}
+	}
+	if current.Role == common.RoleChannelAdminUser && (roleChanged || newUser.Status == common.UserStatusDisabled) {
+		if err := freezeOwnedChannels(tx, user.Id, channelHooks); err != nil {
+			return err
+		}
+	}
 	if authChanged {
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
@@ -841,6 +860,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		"aff_quota",
 		"aff_history",
 		"auth_version",
+		"revoked_relay_token_id",
 	).Updates(newUser).Error; err != nil {
 		return err
 	}
@@ -970,12 +990,19 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 			if role == common.RoleRootUser {
 				return ErrCannotDeleteRootUser
 			}
+			if role == common.RoleChannelAdminUser {
+				return common.NewMessage("Unauthorized, insufficient privileges")
+			}
 		}
 		var err error
+		if err := ensureUserHasNoChannels(tx, user.Id); err != nil {
+			return err
+		}
 		nextAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
 			return err
 		}
+
 		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
 		if err != nil {
 			return err
@@ -1002,10 +1029,14 @@ func (user *User) HardDelete() (int64, error) {
 	var revokedAccessTokens int64
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
+		if err := ensureUserHasNoChannels(tx, user.Id); err != nil {
+			return err
+		}
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
 			return err
 		}
+
 		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
 		if err != nil {
 			return err
@@ -1346,21 +1377,16 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
+	} else if err := increaseUserQuota(id, quota); err != nil {
+		return err
+	}
+	if common.RedisEnabled {
 		gopool.Go(func() {
 			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
 				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
 			}
 		})
-		return nil
 	}
-	if err := increaseUserQuota(id, quota); err != nil {
-		return err
-	}
-	gopool.Go(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-		}
-	})
 	return nil
 }
 
@@ -1388,12 +1414,14 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	gopool.Go(func() {
-		err := cacheDecrUserQuota(id, int64(quota))
-		if err != nil {
-			common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
-		}
-	})
+	if common.RedisEnabled {
+		gopool.Go(func() {
+			err := cacheDecrUserQuota(id, int64(quota))
+			if err != nil {
+				common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
+			}
+		})
+	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
 		return nil

@@ -1121,6 +1121,7 @@ func ManageUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
 	}
+	wasChannelAdmin := user.Role == common.RoleChannelAdminUser
 	switch req.Action {
 	case "disable":
 		user.Status = common.UserStatusDisabled
@@ -1190,9 +1191,10 @@ func ManageUser(c *gin.Context) {
 	if authorization == nil {
 		return
 	}
+	channelAudit := recordOwnedPlatformChange(c, "channel.update", "owner_account_"+req.Action)
 	if req.Action == "demote" {
 		if err := model.DB.Transaction(func(tx *gorm.DB) error {
-			if err := user.UpdateWithTx(tx, false); err != nil {
+			if err := user.UpdateWithTx(tx, false, channelAudit); err != nil {
 				return err
 			}
 			return authz.ClearUserAuthorizationInTx(tx, user.Id)
@@ -1214,10 +1216,19 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 	} else {
-		if err := user.Update(false); err != nil {
+		if err := user.Update(false, channelAudit); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+	}
+	if wasChannelAdmin && (req.Action == "disable" || req.Action == "demote" || req.Action == "promote") {
+		model.InitChannelCache()
+		var channelIDs []int
+		if err := model.DB.Model(&model.Channel{}).Where("owner_user_id = ?", user.Id).Pluck("id", &channelIDs).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		closeActiveChannelWebSockets(channelIDs)
 	}
 	// Update/UpdateWithTx has already published the new user hash and revoked
 	// browser sessions exactly once. Only PAT/relay token caches still need an

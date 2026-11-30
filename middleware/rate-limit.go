@@ -205,6 +205,11 @@ func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	)
 }
 
+// OwnedChannelConsumptionRateLimit bounds database reads even when optional dashboard limits are off.
+func OwnedChannelConsumptionRateLimit() gin.HandlerFunc {
+	return userRateLimitFactory(max(1, common.GetEnvOrDefault("OWNED_CHANNEL_LOG_READS_PER_MINUTE", 60)), 60, "owned-channel-consumption")
+}
+
 func DownloadRateLimit() func(c *gin.Context) {
 	return rateLimitFactory(common.DownloadRateLimitNum, common.DownloadRateLimitDuration, "DW")
 }

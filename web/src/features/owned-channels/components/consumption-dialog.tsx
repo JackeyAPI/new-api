@@ -27,11 +27,7 @@ import { Button } from '@/components/ui/button'
 import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { toIntlLocale } from '@/i18n/languages'
-import {
-  formatLogQuota,
-  formatNumber,
-  formatTimestampToDate,
-} from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getOwnedChannelConsumption } from '../api'
@@ -96,9 +92,25 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
         cell: ({ row }) => formatNumber(row.original.completion_tokens, locale),
       },
       {
-        id: 'quota',
-        header: t('Cost'),
-        cell: ({ row }) => formatLogQuota(row.original.quota),
+        accessorKey: 'cache_read_tokens',
+        header: t('Cache Read Tokens'),
+        cell: ({ row }) =>
+          row.original.cache_read_tokens == null
+            ? '—'
+            : formatNumber(row.original.cache_read_tokens, locale),
+      },
+      {
+        accessorKey: 'cache_creation_tokens',
+        header: t('Cache Creation Tokens'),
+        cell: ({ row }) =>
+          row.original.cache_creation_tokens == null
+            ? '—'
+            : formatNumber(row.original.cache_creation_tokens, locale),
+      },
+      {
+        accessorKey: 'upstream_request_id',
+        header: t('Upstream Request ID'),
+        cell: ({ row }) => row.original.upstream_request_id ?? '—',
       },
     ],
     [locale, t]
@@ -179,6 +191,13 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
           </Button>
         </div>
       </form>
+      {consumption.data?.count_capped && (
+        <p role='status'>
+          {t(
+            'Showing the first 10,000 records. Narrow the time range to see more.'
+          )}
+        </p>
+      )}
       <ResultsTable
         data={consumption.data?.items ?? []}
         total={consumption.data?.total ?? 0}

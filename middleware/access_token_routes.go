@@ -215,6 +215,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/owned-channel/":               accessTokenSessionRule,
 	"GET /api/owned-channel/:id/consumption": accessTokenSessionRule,
 	"GET /api/owned-channel/:id/keys":        accessTokenSessionRule,
+	"PATCH /api/owned-channel/:id":           accessTokenSessionRule,
+	"POST /api/owned-channel/:id/status":     accessTokenSessionRule,
 	"PATCH /api/owned-channel/:id/keys":      accessTokenSessionRule,
 	"POST /api/owned-channel/:id/pause":      accessTokenSessionRule,
 
