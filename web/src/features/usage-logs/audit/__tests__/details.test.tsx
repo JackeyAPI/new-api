@@ -81,8 +81,9 @@ afterEach(() => {
 it.each([
   [100, 'root'],
   [10, 'admin'],
+  [5, '渠道管理员'],
   [1, 'user'],
-] as const)('keeps role %i as %s in Chinese', async (role, label) => {
+] as const)('displays role %i as %s in Chinese', async (role, label) => {
   const i18n = createInstance()
   await i18n.init({ lng: 'zh', resources: { zh } })
   const log = {
@@ -423,6 +424,7 @@ it.each([
     ['Enabled', '0 / 3'],
   ],
   ['user.create', { username: 'alice', role: 10 }, ['admin', 'alice']],
+  ['user.create', { username: 'alice', role: 5 }, ['Channel Admin', 'alice']],
 ])(
   'formats known parameters for %s without losing zero or false',
   async (action, params, values) => {

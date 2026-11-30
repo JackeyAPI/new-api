@@ -50,6 +50,7 @@ import type { AdminUserManageAction } from '@/features/auth/secure-verification'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { manageUser, resetUserPasskey, resetUserTwoFA } from '../api'
 import {
@@ -77,6 +78,9 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const user = row.original
+  const viewerIsRoot = useAuthStore(
+    (state) => state.auth.user?.role === USER_ROLE.ROOT
+  )
   const {
     setOpen,
     setCurrentRow,
@@ -188,7 +192,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
 
-  if (isUserDeleted(user)) {
+  if (
+    isUserDeleted(user) ||
+    (user.role === USER_ROLE.CHANNEL_ADMIN && !viewerIsRoot)
+  ) {
     return null
   }
 

@@ -24,10 +24,13 @@ import { useEffect } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
 import { UsersDeleteDialog } from '../users-delete-dialog'
+import { UsersMutateDrawer } from '../users-mutate-drawer'
 import { UsersProvider, useUsers } from '../users-provider'
 
 const target: User = {
@@ -105,7 +108,100 @@ async function completeTwoFactorVerification() {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset()
 })
+
+it('creating a channel administrator requires proof bound to the channel administrator role', async () => {
+  const user = userEvent.setup()
+  const proof = mockVerification('admin.user.create', 'channel-admin-proof')
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === '/api/user/') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'root',
+    role: ROLE.SUPER_ADMIN,
+  })
+  renderInProvider(<UsersMutateDrawer open onOpenChange={() => undefined} />)
+
+  await user.type(screen.getByLabelText('Username'), 'channel-operator')
+  await user.type(screen.getByLabelText('Password'), 'temporary password')
+  await user.click(screen.getByRole('combobox', { name: 'Role' }))
+  await user.click(await screen.findByRole('option', { name: 'Channel Admin' }))
+  await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+  await screen.findByLabelText('Authenticator code or backup code')
+  expect(post).not.toHaveBeenCalledWith(
+    '/api/user/',
+    expect.anything(),
+    expect.anything()
+  )
+  await completeTwoFactorVerification()
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/',
+      expect.objectContaining({ role: ROLE.CHANNEL_ADMIN }),
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'channel-admin-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      scope: 'admin.user.create',
+      context: { role: ROLE.CHANNEL_ADMIN },
+    }),
+    expect.anything()
+  )
+})
+
+it('a site administrator cannot select the channel administrator role', async () => {
+  const user = userEvent.setup()
+  mockVerification('admin.user.create', 'unused-proof')
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'admin',
+    role: ROLE.ADMIN,
+  })
+  renderInProvider(<UsersMutateDrawer open onOpenChange={() => undefined} />)
+
+  await user.click(screen.getByRole('combobox', { name: 'Role' }))
+  await screen.findByRole('option', { name: 'Common User' })
+  expect(
+    screen.queryByRole('option', { name: 'Channel Admin' })
+  ).not.toBeInTheDocument()
+})
+
+it.each([
+  [ROLE.ADMIN, false],
+  [ROLE.SUPER_ADMIN, true],
+] as const)(
+  'shows channel administrator row actions for role %i only when allowed',
+  (role, allowed) => {
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'operator', role })
+    renderInProvider(
+      <DataTableRowActions
+        row={{ original: { ...target, role: ROLE.CHANNEL_ADMIN } } as Row<User>}
+      />
+    )
+
+    if (allowed) {
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Open menu' })).toBeVisible()
+    } else {
+      expect(
+        screen.queryByRole('button', { name: 'Edit' })
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Open menu' })
+      ).not.toBeInTheDocument()
+    }
+  }
+)
 
 it('deleting a user sends the request only with a single-use proof for that user', async () => {
   const proof = mockVerification('admin.user.delete', 'delete-proof')

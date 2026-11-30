@@ -1714,6 +1714,7 @@ export function ChannelMutateDrawer({
     currentRow,
     isEditing,
     isMultiKeyChannel,
+    multiKeyStrategyChanged: form.formState.dirtyFields.multi_key_type === true,
     onSuccess: handleSuccess,
   })
 

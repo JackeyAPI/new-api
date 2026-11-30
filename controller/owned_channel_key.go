@@ -1,0 +1,275 @@
+package controller
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+type ownedChannelKeyRequest struct {
+	Action   string                `json:"action"`
+	Keys     string                `json:"keys"`
+	KeyID    string                `json:"key_id"`
+	Strategy constant.MultiKeyMode `json:"strategy"`
+}
+
+type ownedChannelKey struct {
+	Id     string `json:"id"`
+	Hint   string `json:"hint"`
+	Status int    `json:"status"`
+}
+
+const maxOwnedChannelKeys = 256
+
+func ownedChannelKeyID(channelID int, key string) string {
+	// Use an opaque, stable handle so a concurrent delete/index shift cannot
+	// make a partner disable or delete a different key than the one selected.
+	mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
+	mac.Write([]byte("owned-channel-key:" + strconv.Itoa(channelID) + ":" + key))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func parseOwnedChannelKeys(input string) ([]string, error) {
+	if len(input) > maxOwnedChannelKeys*4097 {
+		return nil, common.NewMessage("Invalid parameters")
+	}
+	keys := make([]string, 0)
+	seen := make(map[string]struct{})
+	for line := range strings.SplitSeq(input, "\n") {
+		key := strings.TrimSpace(line)
+		if key == "" {
+			continue
+		}
+		if len(key) > 4096 || strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) >= 0 ||
+			strings.HasPrefix(key, "{") || strings.HasPrefix(key, "[") {
+			return nil, common.NewMessage("Invalid parameters")
+		}
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+		if len(keys) > maxOwnedChannelKeys {
+			return nil, common.NewMessage("Invalid parameters")
+		}
+	}
+	if len(keys) == 0 {
+		return nil, common.NewMessage("Invalid parameters")
+	}
+	return keys, nil
+}
+
+func supportsOwnedChannelAPIKeys(channel *model.Channel) bool {
+	switch channel.Type {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAnthropic, constant.ChannelTypeGemini,
+		constant.ChannelTypeDeepSeek, constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI:
+		return true
+	}
+	return false
+}
+
+func GetOwnedChannelKeys(c *gin.Context) {
+	id, ok := ownedChannelID(c)
+	if !ok {
+		return
+	}
+	var channel model.Channel
+	if err := model.DB.Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(&channel).Error; err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	if !supportsOwnedChannelAPIKeys(&channel) {
+		common.ApiErrorT(c, "This channel type does not support self-service key management")
+		return
+	}
+	keys := channel.GetKeys()
+	result := make([]ownedChannelKey, 0, len(keys))
+	for index, key := range keys {
+		hint := "••••"
+		if len(key) > 8 {
+			hint += key[len(key)-4:]
+		}
+		status := common.ChannelStatusEnabled
+		if savedStatus, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists {
+			status = savedStatus
+		}
+		result = append(result, ownedChannelKey{Id: ownedChannelKeyID(channel.Id, key), Hint: hint, Status: status})
+	}
+	common.ApiSuccess(c, gin.H{
+		"keys": result, "multi_key": channel.ChannelInfo.IsMultiKey, "strategy": channel.ChannelInfo.MultiKeyMode,
+	})
+}
+
+func UpdateOwnedChannelKeys(c *gin.Context) {
+	id, ok := ownedChannelID(c)
+	if !ok {
+		return
+	}
+	var request ownedChannelKeyRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var submitted []string
+	if request.Action == "append" || request.Action == "replace" {
+		var err error
+		submitted, err = parseOwnedChannelKeys(request.Keys)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+
+	pollingLock := model.GetChannelPollingLock(id)
+	pollingLock.Lock()
+	defer pollingLock.Unlock()
+	changedStatus := false
+	channel, err := model.UpdateChannelLocked(id, func(channel *model.Channel) error {
+		if channel.OwnerUserID != c.GetInt("id") {
+			return gorm.ErrRecordNotFound
+		}
+		if !supportsOwnedChannelAPIKeys(channel) {
+			return common.NewMessage("This channel type does not support self-service key management")
+		}
+		oldStatus := channel.Status
+		if err := updateOwnedChannelKeys(channel, request, submitted); err != nil {
+			return err
+		}
+		disableMultiKeyChannelIfUnavailable(channel)
+		restoreMultiKeyChannelIfAvailable(channel)
+		changedStatus = oldStatus != channel.Status
+		return nil
+	})
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	model.InitChannelCache()
+	if changedStatus && channel.Status != common.ChannelStatusEnabled {
+		closeActiveChannelWebSockets([]int{id})
+	}
+	recordManageAudit(c, "channel.multi_key_manage", map[string]any{"id": id, "action": request.Action})
+	common.ApiSuccess(c, nil)
+}
+
+func updateOwnedChannelKeys(channel *model.Channel, request ownedChannelKeyRequest, submitted []string) error {
+	keys := channel.GetKeys()
+	info := &channel.ChannelInfo
+	switch request.Action {
+	case "append", "replace":
+		next := submitted
+		if request.Action == "append" {
+			next = slices.Clone(keys)
+			for _, key := range submitted {
+				if !slices.Contains(next, key) {
+					next = append(next, key)
+				}
+			}
+		}
+		if len(next) > maxOwnedChannelKeys {
+			return common.NewMessage("Invalid parameters")
+		}
+		setOwnedChannelKeys(channel, keys, next)
+	case "strategy":
+		if !info.IsMultiKey || (request.Strategy != constant.MultiKeyModeRandom && request.Strategy != constant.MultiKeyModePolling) {
+			return common.NewMessage("Invalid parameters")
+		}
+		info.MultiKeyMode = request.Strategy
+	case "enable", "disable", "delete":
+		index := slices.IndexFunc(keys, func(key string) bool {
+			return hmac.Equal([]byte(ownedChannelKeyID(channel.Id, key)), []byte(request.KeyID))
+		})
+		if index < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+		switch request.Action {
+		case "enable":
+			delete(info.MultiKeyStatusList, index)
+			delete(info.MultiKeyDisabledReason, index)
+			delete(info.MultiKeyDisabledTime, index)
+		case "disable":
+			info.IsMultiKey = true
+			info.MultiKeySize = len(keys)
+			if info.MultiKeyMode == "" {
+				info.MultiKeyMode = constant.MultiKeyModeRandom
+			}
+			if info.MultiKeyStatusList == nil {
+				info.MultiKeyStatusList = make(map[int]int)
+			}
+			info.MultiKeyStatusList[index] = common.ChannelStatusManuallyDisabled
+		case "delete":
+			if len(keys) == 1 {
+				return common.NewMessage("Cannot delete the last key")
+			}
+			next := slices.Delete(slices.Clone(keys), index, index+1)
+			setOwnedChannelKeys(channel, keys, next)
+		}
+	default:
+		return common.NewMessage("Invalid parameters")
+	}
+	return nil
+}
+
+func setOwnedChannelKeys(channel *model.Channel, previous, next []string) {
+	info := &channel.ChannelInfo
+	oldIndex := make(map[string]int, len(previous))
+	for index, key := range previous {
+		oldIndex[key] = index
+	}
+	statuses := make(map[int]int)
+	reasons := make(map[int]string)
+	times := make(map[int]int64)
+	for index, key := range next {
+		previousIndex, exists := oldIndex[key]
+		if !exists {
+			continue
+		}
+		if status, ok := info.MultiKeyStatusList[previousIndex]; ok {
+			statuses[index] = status
+		}
+		if reason, ok := info.MultiKeyDisabledReason[previousIndex]; ok {
+			reasons[index] = reason
+		}
+		if disabledAt, ok := info.MultiKeyDisabledTime[previousIndex]; ok {
+			times[index] = disabledAt
+		}
+	}
+	info.IsMultiKey = info.IsMultiKey || len(next) > 1
+	if info.IsMultiKey {
+		info.MultiKeySize = len(next)
+		if info.MultiKeyMode == "" {
+			info.MultiKeyMode = constant.MultiKeyModeRandom
+		}
+	}
+	info.MultiKeyStatusList = statuses
+	info.MultiKeyDisabledTime = times
+	info.MultiKeyDisabledReason = reasons
+	if !slices.Equal(previous, next) {
+		info.MultiKeyPollingIndex = 0
+	}
+	channel.Key = strings.Join(next, "\n")
+	channel.Keys = nil
+}
+
+func writeOwnedChannelMutationError(c *gin.Context, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Channel does not exist"))
+		return
+	}
+	var message *common.Message
+	if errors.As(err, &message) {
+		common.ApiError(c, message)
+		return
+	}
+	common.ApiErrorT(c, "Failed to update channel")
+}

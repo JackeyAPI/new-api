@@ -42,6 +42,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +52,9 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const isChannelAdmin = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.CHANNEL_ADMIN
+  )
 
   return {
     navGroups: [
@@ -89,6 +93,9 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/keys',
             icon: Key,
           },
+          ...(isChannelAdmin
+            ? [{ title: t('My Channels'), url: '/my-channels', icon: Radio }]
+            : []),
           {
             title: t('Usage Logs'),
             url: '/usage-logs/common',

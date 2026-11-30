@@ -153,7 +153,8 @@ func saveManagedKeyStatus(channelID int, change func(stored *model.Channel) erro
 		if err := change(stored); err != nil {
 			return nil, err
 		}
-		statusChanged, enabled = stored.Status != status, stored.Status == common.ChannelStatusEnabled
+		statusChanged = stored.OwnerUserID == 0 && stored.Status != status
+		enabled = stored.Status == common.ChannelStatusEnabled
 		return map[string]any{"status": stored.Status, "channel_info": stored.ChannelInfo}, nil
 	})
 	if err != nil || !written {
@@ -821,6 +822,9 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if addChannelRequest.Channel != nil {
+		addChannelRequest.Channel.OwnerUserID = 0
+	}
 
 	// Binding a plugin needs the same permission on a New API channel as the
 	// type-61 channel dedicated to it.
@@ -1256,6 +1260,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	originProxy := originChannel.GetSetting().Proxy
+	isOwned := originChannel.OwnerUserID != 0
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
 	if settingProvided {
@@ -1285,19 +1290,20 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	// If the request explicitly specifies a new MultiKeyMode, apply it on top of the original info.
-	if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
+	// Keep the existing save behavior for platform-only channels. On an owned
+	// channel, apply mode changes to the fresh key state with its lock held.
+	setMode := channel.MultiKeyMode != nil && *channel.MultiKeyMode != ""
+	if !isOwned && setMode {
 		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
 	}
 
 	// nextKey is the key the edit sets on a stored key: a submitted key replaces
 	// it, and an empty one keeps it.
-	nextKey := func(stored string) (string, error) { return channel.Key, nil }
-	// 处理多key模式下的密钥追加/覆盖逻辑
-	if channel.KeyMode != nil && *channel.KeyMode == "append" && channel.ChannelInfo.IsMultiKey {
+	nextKey := func(stored string, multiKey bool) (string, error) { return channel.Key, nil }
+	if channel.KeyMode != nil && *channel.KeyMode == "append" {
 		// 追加模式：将新密钥添加到现有密钥列表
-		nextKey = func(stored string) (string, error) {
-			if stored == "" {
+		nextKey = func(stored string, multiKey bool) (string, error) {
+			if stored == "" || !multiKey {
 				return channel.Key, nil
 			}
 			var newKeys []string
@@ -1367,7 +1373,7 @@ func UpdateChannel(c *gin.Context) {
 			return strings.Join(allKeys, "\n"), nil
 		}
 	}
-	requestedKey, err := nextKey(originChannel.Key)
+	requestedKey, err := nextKey(originChannel.Key, channel.ChannelInfo.IsMultiKey)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1418,16 +1424,32 @@ func UpdateChannel(c *gin.Context) {
 	// A new key is made from the key stored when the channel's key lock is
 	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore, keyAfter string
-	if keyChanged {
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
-			next, err := nextKey(stored.Key)
-			if err != nil {
-				return err
+	if keyChanged || (isOwned && setMode) {
+		stored, err := updateEditedChannelKeys(channel.Id, isOwned, func(stored *model.Channel) error {
+			if keyChanged {
+				multiKey := channel.ChannelInfo.IsMultiKey
+				if isOwned {
+					multiKey = stored.ChannelInfo.IsMultiKey
+				}
+				next, err := nextKey(stored.Key, multiKey)
+				if err != nil {
+					return err
+				}
+				if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
+					return err
+				}
+				keyBefore = stored.Key
+				if isOwned && next != stored.Key {
+					updated := model.Channel{Type: keptType, Key: next}
+					if multiKey || supportsOwnedChannelAPIKeys(&updated) {
+						setOwnedChannelKeys(stored, stored.GetKeys(), updated.GetKeys())
+					}
+				}
+				stored.Key = next
 			}
-			if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
-				return err
+			if isOwned && setMode {
+				stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
 			}
-			keyBefore, stored.Key = stored.Key, next
 			return nil
 		})
 		if err != nil {
@@ -1436,7 +1458,11 @@ func UpdateChannel(c *gin.Context) {
 		}
 		keyAfter = stored.Key
 	}
-	err = channel.Update()
+	if isOwned {
+		err = channel.UpdateOwnedRouting()
+	} else {
+		err = channel.Update()
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1482,6 +1508,15 @@ func UpdateChannel(c *gin.Context) {
 		"data":    channel,
 	})
 	return
+}
+
+func updateEditedChannelKeys(channelID int, owned bool, update func(*model.Channel) error) (*model.Channel, error) {
+	if owned {
+		lock := model.GetChannelPollingLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	return model.UpdateChannelLocked(channelID, update)
 }
 
 func UpdateChannelStatus(c *gin.Context) {
@@ -1843,6 +1878,7 @@ func CopyChannel(c *gin.Context) {
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
 	clone.Id = 0     // let DB auto-generate
+	clone.OwnerUserID = 0
 	clone.CreatedTime = common.GetTimestamp()
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0

@@ -169,8 +169,18 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
-  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+  const isRoot = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
+  const createRoleOptions = [
+    { value: String(ROLE.USER), label: t('Common User') },
+  ]
+  if (isRoot) {
+    createRoleOptions.push({
+      value: String(ROLE.CHANNEL_ADMIN),
+      label: t('Channel Admin'),
+    })
+  }
+  createRoleOptions.push({ value: String(ROLE.ADMIN), label: t('Admin') })
 
   const onSubmit = async (data: UserFormValues) => {
     if (!isUpdate || data.password) {
@@ -190,6 +200,7 @@ export function UsersMutateDrawer({
         currentRow?.id,
         permissionCatalog
       )
+      const targetRole = payload.role ?? ROLE.USER
       if (
         isUpdate &&
         payload.admin_permissions &&
@@ -220,10 +231,13 @@ export function UsersMutateDrawer({
           if (!proof) return
           proofToken = proof.proof_token
         }
-      } else if ((payload.role ?? 0) >= ROLE.ADMIN) {
+      } else if (
+        targetRole === ROLE.CHANNEL_ADMIN ||
+        targetRole >= ROLE.ADMIN
+      ) {
         const proof = await requestVerification({
           scope: 'admin.user.create',
-          context: { role: payload.role ?? ROLE.ADMIN },
+          context: { role: targetRole },
           title: t('Verify to create administrator'),
           description: t(
             'Confirm your identity before creating an administrator account.'
@@ -336,10 +350,7 @@ export function UsersMutateDrawer({
                       <FormItem>
                         <FormLabel>{t('Role')}</FormLabel>
                         <Select
-                          items={[
-                            { value: '1', label: t('Common User') },
-                            { value: '10', label: t('Admin') },
-                          ]}
+                          items={createRoleOptions}
                           onValueChange={(value) =>
                             value !== null &&
                             field.onChange(Number.parseInt(value))
@@ -353,10 +364,14 @@ export function UsersMutateDrawer({
                           </FormControl>
                           <SelectContent alignItemWithTrigger={false}>
                             <SelectGroup>
-                              <SelectItem value='1'>
-                                {t('Common User')}
-                              </SelectItem>
-                              <SelectItem value='10'>{t('Admin')}</SelectItem>
+                              {createRoleOptions.map((option) => (
+                                <SelectItem
+                                  key={option.value}
+                                  value={option.value}
+                                >
+                                  {option.label}
+                                </SelectItem>
+                              ))}
                             </SelectGroup>
                           </SelectContent>
                         </Select>
@@ -513,7 +528,7 @@ export function UsersMutateDrawer({
                 </SideDrawerSection>
               )}
 
-              {canEditAdminPermissions &&
+              {isRoot &&
                 targetIsAdmin &&
                 permissionCatalog.resources.length > 0 && (
                   <SideDrawerSection>

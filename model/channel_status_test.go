@@ -64,6 +64,83 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
 }
 
+func TestOwnedRoutingUpdatePreservesCurrentCredentialsAndStatus(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	common.MemoryCacheEnabled = false
+	old := Channel{
+		OwnerUserID: 71, Name: "before", Key: "first", Models: "old-model",
+		Group: "default", Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, DB.Create(&old).Error)
+	require.NoError(t, old.AddAbilities(nil))
+
+	_, err := UpdateChannelLocked(old.Id, func(current *Channel) error {
+		current.Key = "first\nsecond"
+		current.ChannelInfo = ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling,
+			MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled},
+		}
+		current.Status = common.ChannelStatusManuallyDisabled
+		current.SetOtherInfo(map[string]any{"status_reason": "manual operation"})
+		return nil
+	})
+	require.NoError(t, err)
+
+	old.Name = "after"
+	old.Models = "new-model"
+	old.OwnerUserID = 999
+	require.NoError(t, old.UpdateOwnedRouting())
+
+	assert.Equal(t, 71, old.OwnerUserID)
+	assert.Equal(t, "after", old.Name)
+	assert.Equal(t, "first\nsecond", old.Key)
+	assert.True(t, old.ChannelInfo.IsMultiKey)
+	assert.Equal(t, constant.MultiKeyModePolling, old.ChannelInfo.MultiKeyMode)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, old.ChannelInfo.MultiKeyStatusList[0])
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, old.Status)
+	assert.Equal(t, "manual operation", old.GetOtherInfo()["status_reason"])
+	var abilities []Ability
+	require.NoError(t, DB.Where("channel_id = ?", old.Id).Find(&abilities).Error)
+	require.Len(t, abilities, 1)
+	assert.Equal(t, "new-model", abilities[0].Model)
+	assert.False(t, abilities[0].Enabled)
+}
+
+func TestOwnedChannelStatusKeepsManualPauseAndAtomicallyUpdatesRouting(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	common.MemoryCacheEnabled = false
+	channel := Channel{
+		OwnerUserID: 71, Name: "owned", Key: "first", Models: "model",
+		Group: "default", Status: common.ChannelStatusManuallyDisabled,
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	assert.False(t, UpdateChannelStatus(channel.Id, "", common.ChannelStatusEnabled, ""))
+	require.NoError(t, DB.First(&channel, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, channel.Status)
+
+	const callback = "test:owner_ability_update_error"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*Ability); ok {
+			_ = tx.AddError(fmt.Errorf("ability update failed"))
+		}
+	}))
+	require.False(t, UpdateChannelStatus(channel.Id, "", common.ChannelStatusEnabled, "manual operation"))
+	require.NoError(t, DB.Callback().Update().Remove(callback))
+	require.NoError(t, DB.First(&channel, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, channel.Status)
+	var ability Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).First(&ability).Error)
+	assert.False(t, ability.Enabled)
+
+	require.True(t, UpdateChannelStatus(channel.Id, "", common.ChannelStatusEnabled, "manual operation"))
+	require.NoError(t, DB.First(&channel, channel.Id).Error)
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).First(&ability).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, channel.Status)
+	assert.True(t, ability.Enabled)
+}
+
 // writeAfterNextChannelRead stands for another node: right after the next
 // read of the channel, before the writer under test writes, it stores the
 // columns write returns for the channel it reads.

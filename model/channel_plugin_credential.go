@@ -49,12 +49,11 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // never writes it. So the key update reads is the stored one, never a copy a
 // refresh has replaced since.
 // update receives the stored channel and may change its Key, Status,
-// OtherInfo and ChannelInfo; the changed ones are written together. The
-// stored channel afterwards is returned, a new key is published to this
-// node's channel cache, and a new status to the channel's abilities.
+// OtherInfo and ChannelInfo. The changed fields and any associated ability
+// status are committed together. The stored channel is then returned and a
+// new key is published to this node's channel cache.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
 	var channel Channel
-	var keyChanged, statusChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
 	changes := func() (map[string]any, error) {
 		key, status, otherInfo := channel.Key, channel.Status, channel.OtherInfo
@@ -68,10 +67,10 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		channel.Keys = nil
 		updates := map[string]any{}
 		if channel.Key != key {
-			updates["key"], keyChanged = channel.Key, true
+			updates["key"] = channel.Key
 		}
 		if channel.Status != status {
-			updates["status"], statusChanged = channel.Status, true
+			updates["status"] = channel.Status
 		}
 		if channel.OtherInfo != otherInfo {
 			updates["other_info"] = channel.OtherInfo
@@ -83,54 +82,61 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		}
 		return updates, nil
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+	sqlite := common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	var storedKey string
+	var updates map[string]any
+	if sqlite {
 		lock := sqliteChannelKeyLock(channelID)
 		lock.Lock()
 		defer lock.Unlock()
 		if err := DB.Where("id = ?", channelID).First(&channel).Error; err != nil {
 			return nil, err
 		}
-		stored := channel.Key
-		updates, err := changes()
+		storedKey = channel.Key
+		var err error
+		updates, err = changes()
 		if err != nil {
 			return nil, err
 		}
-		if len(updates) > 0 {
-			result := DB.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
-			if result.Error != nil {
-				return nil, result.Error
-			}
-			if result.RowsAffected != 1 {
-				return nil, ErrChannelKeyChanged
-			}
-			written = true
+		if len(updates) == 0 {
+			return &channel, nil
 		}
-	} else {
-		err := DB.Transaction(func(tx *gorm.DB) error {
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		query := tx.Model(&Channel{}).Where("id = ?", channelID)
+		if sqlite {
+			query = query.Where(map[string]any{"key": storedKey})
+		} else {
 			if err := lockForUpdate(tx).Where("id = ?", channelID).First(&channel).Error; err != nil {
 				return err
 			}
-			updates, err := changes()
+			var err error
+			updates, err = changes()
 			if err != nil || len(updates) == 0 {
 				return err
 			}
-			written = true
-			return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
-		})
-		if err != nil {
-			return nil, err
 		}
+		result := query.Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if sqlite && result.RowsAffected != 1 {
+			return ErrChannelKeyChanged
+		}
+		if _, statusChanged := updates["status"]; statusChanged {
+			return tx.Model(&Ability{}).Where("channel_id = ?", channelID).
+				Update("enabled", channel.Status == common.ChannelStatusEnabled).Error
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if written {
+	if len(updates) > 0 {
 		defer BumpSyncTopic(SyncTopicChannels)
 	}
-	if keyChanged {
+	if _, keyChanged := updates["key"]; keyChanged {
 		CacheUpdateChannelKey(channelID, channel.Key)
-	}
-	if statusChanged {
-		if err := UpdateAbilityStatus(channelID, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return nil, err
-		}
 	}
 	return &channel, nil
 }

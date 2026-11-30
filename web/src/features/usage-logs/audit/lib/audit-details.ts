@@ -28,11 +28,16 @@ import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
 import type { LogOtherData } from '../../types'
 import type { AuditLog } from '../api'
 
-const AUDIT_ROLE_NAMES: Record<number, string> = {
+const AUDIT_ROLE_NAMES: Partial<Record<number, string>> = {
   [ROLE.GUEST]: 'guest',
   [ROLE.USER]: 'user',
   [ROLE.ADMIN]: 'admin',
   [ROLE.SUPER_ADMIN]: 'root',
+}
+
+function getAuditRoleName(role: number, t: TFunction): string | undefined {
+  if (role === ROLE.CHANNEL_ADMIN) return t('Channel Admin')
+  return AUDIT_ROLE_NAMES[role]
 }
 
 const TOKEN_AUDIT_OPERATIONS: Record<
@@ -429,11 +434,9 @@ export function buildAuditDetails(
   if (typeof summaryParams.method === 'string') {
     summaryParams.method = loginMethodLabel(summaryParams.method, t)
   }
-  if (
-    typeof summaryParams.role === 'number' &&
-    [0, 1, 10, 100].includes(summaryParams.role)
-  ) {
-    summaryParams.role = AUDIT_ROLE_NAMES[summaryParams.role]
+  if (typeof summaryParams.role === 'number') {
+    summaryParams.role =
+      getAuditRoleName(summaryParams.role, t) ?? summaryParams.role
   }
 
   let fallback = t('Operation audit')
@@ -469,10 +472,10 @@ export function buildAuditDetails(
   if (actorId) {
     actor = actorName ? `${actorName} (ID: ${actorId})` : `ID: ${actorId}`
   }
-  let actorRole = ''
-  if ([1, 10, 100].includes(entry.actor_role)) {
-    actorRole = AUDIT_ROLE_NAMES[entry.actor_role]
-  }
+  const actorRole =
+    entry.actor_role === ROLE.GUEST
+      ? ''
+      : (getAuditRoleName(entry.actor_role, t) ?? '')
   const authMethod =
     entry.auth_method ||
     (typeof admin.auth_method === 'string' ? admin.auth_method : '')
@@ -520,11 +523,8 @@ export function buildAuditDetails(
     else if (params.status === 2) params.status = t('Disabled')
     else if (params.status === 3) params.status = t('Auto Disabled')
   }
-  if (
-    typeof params.role === 'number' &&
-    [0, 1, 10, 100].includes(params.role)
-  ) {
-    params.role = AUDIT_ROLE_NAMES[params.role]
+  if (typeof params.role === 'number') {
+    params.role = getAuditRoleName(params.role, t) ?? params.role
   }
   if (typeof params.method === 'string') {
     params.method = loginMethodLabel(params.method, t)

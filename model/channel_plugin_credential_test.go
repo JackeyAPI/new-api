@@ -143,6 +143,42 @@ func TestUpdateChannelLocked(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestUpdateChannelLockedRollsBackWhenAbilityStatusFails(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := Channel{Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+		Name: "owned", Key: "initial", Models: "m", Group: "default"}
+	require.NoError(t, channel.Insert())
+	InitChannelCache()
+
+	failure := errors.New("ability update failed")
+	callback := DB.Callback().Update()
+	const callbackName = "test:fail_channel_ability_update"
+	require.NoError(t, callback.Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*Ability); ok {
+			_ = tx.AddError(failure)
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, callback.Remove(callbackName)) })
+
+	_, err := UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.Key = "replacement"
+		stored.Status = common.ChannelStatusManuallyDisabled
+		return nil
+	})
+	require.ErrorIs(t, err, failure)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, channel.Key, stored.Key)
+	assert.Equal(t, channel.Status, stored.Status)
+	var ability Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Take(&ability).Error)
+	assert.True(t, ability.Enabled)
+	cached, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	assert.Equal(t, channel.Key, cached.Key)
+}
+
 func TestProviderChannelSelectionFollowsRelayRoutes(t *testing.T) {
 	truncateTables(t)
 	registerModelTestPlugin(t, dualPluginSource, "select-dual")

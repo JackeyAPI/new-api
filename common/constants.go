@@ -199,14 +199,20 @@ const (
 )
 
 const (
-	RoleGuestUser  = 0
-	RoleCommonUser = 1
-	RoleAdminUser  = 10
-	RoleRootUser   = 100
+	RoleGuestUser        = 0
+	RoleCommonUser       = 1
+	RoleChannelAdminUser = 5
+	RoleAdminUser        = 10
+	RoleRootUser         = 100
 )
 
 func IsValidateRole(role int) bool {
-	return role == RoleGuestUser || role == RoleCommonUser || role == RoleAdminUser || role == RoleRootUser
+	switch role {
+	case RoleGuestUser, RoleCommonUser, RoleChannelAdminUser, RoleAdminUser, RoleRootUser:
+		return true
+	default:
+		return false
+	}
 }
 
 var (

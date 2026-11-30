@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"path"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -52,6 +53,24 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	for _, route := range channelPermissionRoutes {
 		handlePermissionRoute(channelRoute, route.method, route.path, route.permission, route.handler)
 	}
+}
+
+func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
+	ownedChannels := apiRouter.Group("/owned-channel", middleware.UserAuth(), middleware.DisableCache())
+	ownedChannels.Use(func(c *gin.Context) {
+		if c.GetInt("role") != common.RoleChannelAdminUser {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+			c.Abort()
+			return
+		}
+		c.Next()
+	})
+	ownedChannels.GET("/", controller.GetOwnedChannels)
+	ownedChannels.POST("/", middleware.UserCriticalRateLimit("owned-channel-create"), controller.CreateOwnedChannel)
+	ownedChannels.GET("/:id/consumption", controller.GetOwnedChannelConsumption)
+	ownedChannels.GET("/:id/keys", controller.GetOwnedChannelKeys)
+	ownedChannels.PATCH("/:id/keys", middleware.UserCriticalRateLimit("owned-channel-key"), controller.UpdateOwnedChannelKeys)
+	ownedChannels.POST("/:id/pause", middleware.UserCriticalRateLimit("owned-channel-key"), controller.PauseOwnedChannel)
 }
 
 var channelPermissionRoutes = []permissionRoute{

@@ -2295,6 +2295,32 @@ test('single-key editing omits the multi-key strategy control and update field',
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('multi_key_mode')
 })
 
+test('editing an owned channel preserves its existing key strategy unless the platform changes it', async () => {
+  editingChannel = {
+    ...editingChannel,
+    owner_user_id: 7,
+    channel_info: {
+      ...editingChannel.channel_info,
+      is_multi_key: true,
+      multi_key_size: 2,
+      multi_key_mode: 'polling',
+    },
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  expect(
+    screen.getByRole('combobox', { name: 'Multi-Key Strategy' })
+  ).toHaveTextContent('Polling')
+
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('multi_key_mode')
+})
+
 test.each(['append', 'replace'])(
   'multi-key editing submits the selected %s mode with new keys',
   async (mode) => {

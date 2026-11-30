@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -217,7 +219,7 @@ func TestCreateUserRejectsNonStandardRole(t *testing.T) {
 		role         int
 		operatorRole int
 	}{
-		{"between common and admin", 5, common.RoleAdminUser},
+		{"between common and channel admin", 4, common.RoleAdminUser},
 		{"negative", -1, common.RoleAdminUser},
 		{"between admin and root", 99, common.RoleRootUser},
 	} {
@@ -235,6 +237,71 @@ func TestCreateUserRejectsNonStandardRole(t *testing.T) {
 			assert.Zero(t, count)
 		})
 	}
+}
+
+func TestChannelAdminAccountRequiresRootAndBoundProof(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	require.NoError(t, authz.Init(db))
+	role := common.RoleChannelAdminUser
+	operation := service.VerificationOperation{
+		Scope:   service.VerificationScopeAdminUserCreate,
+		Context: []byte(fmt.Sprintf(`{"role":%d}`, role)),
+	}
+	identity, proof := manageUserProof(t, db, operation)
+	rootToken, _, err := service.IssueAccessToken(identity)
+	require.NoError(t, err)
+	admin := model.User{Username: "channel-provision-admin", Password: "stored-hash", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1}
+	require.NoError(t, db.Create(&admin).Error)
+	adminIdentity, adminToken := createAccessTokenTestSession(t, admin.Id, "channel-provision-admin-session")
+	adminProof := issueSecurityEnrollmentProof(t, adminIdentity, operation, service.VerificationMethodPassword)
+
+	router := gin.New()
+	router.POST("/api/user/", middleware.AdminAuth(), CreateUser)
+	router.PUT("/api/user/", middleware.AdminAuth(), UpdateUser)
+	router.GET("/api/user/", middleware.AdminAuth(), GetAllUsers)
+	router.GET("/api/user/self", middleware.UserAuth(), GetSelf)
+	body := fmt.Sprintf(`{"username":"channel-owner","password":"channel-owner-password","role":%d}`, role)
+
+	response := accessTokenRequest(router, http.MethodPost, "/api/user/", adminToken, adminProof, body)
+	result := decodeSecurityEnrollmentResponse(t, response)
+	assert.False(t, result.Success)
+	assert.Equal(t, "Unauthorized, insufficient privileges", result.Message)
+
+	response = accessTokenRequest(router, http.MethodPost, "/api/user/", rootToken, "", body)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Equal(t, "SECURITY_PROOF_REQUIRED", decodeSecurityEnrollmentResponse(t, response).Code)
+
+	differentRole := fmt.Sprintf(`{"username":"channel-owner","password":"channel-owner-password","role":%d}`, common.RoleAdminUser)
+	response = accessTokenRequest(router, http.MethodPost, "/api/user/", rootToken, proof, differentRole)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Equal(t, "SECURITY_PROOF_CONTEXT_MISMATCH", decodeSecurityEnrollmentResponse(t, response).Code)
+
+	var count int64
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "channel-owner").Count(&count).Error)
+	assert.Zero(t, count)
+
+	response = accessTokenRequest(router, http.MethodPost, "/api/user/", rootToken, proof, body)
+	require.True(t, decodeSecurityEnrollmentResponse(t, response).Success, response.Body.String())
+	var owner model.User
+	require.NoError(t, db.Where("username = ?", "channel-owner").First(&owner).Error)
+	assert.Equal(t, role, owner.Role)
+
+	response = accessTokenRequest(router, http.MethodPost, "/api/user/", rootToken, proof, body)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Equal(t, "SECURITY_PROOF_CONSUMED", decodeSecurityEnrollmentResponse(t, response).Code)
+
+	_, accessToken := createAccessTokenTestSession(t, owner.Id, "channel-owner-session")
+	response = accessTokenRequest(router, http.MethodGet, "/api/user/self", accessToken, "", "")
+	assert.True(t, decodeSecurityEnrollmentResponse(t, response).Success)
+	response = accessTokenRequest(router, http.MethodGet, "/api/user/", accessToken, "", "")
+	assert.Equal(t, http.StatusForbidden, response.Code)
+
+	update := fmt.Sprintf(`{"id":%d,"username":"channel-owner","password":"replacement-password"}`, owner.Id)
+	response = accessTokenRequest(router, http.MethodPut, "/api/user/", adminToken, "", update)
+	result = decodeSecurityEnrollmentResponse(t, response)
+	assert.False(t, result.Success)
+	assert.Empty(t, result.Code, "administrator must be rejected before requesting a step-up proof")
 }
 
 func TestAdminUserProofIsBoundToTargetAndActionAndConsumedOnce(t *testing.T) {
