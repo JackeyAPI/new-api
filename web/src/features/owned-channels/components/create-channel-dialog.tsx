@@ -151,7 +151,7 @@ export function CreateChannelDialog(props: CreateChannelDialogProps) {
         </Field>
         <Field>
           <FieldLabel htmlFor={`${formId}-type`}>
-            {t('Channel Type')}
+            {t('Channel type')}
           </FieldLabel>
           <NativeSelect
             id={`${formId}-type`}

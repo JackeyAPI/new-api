@@ -302,7 +302,7 @@ test.each([
       target: { value: url },
     })
     await userEvent.selectOptions(
-      dialog.getByRole('combobox', { name: 'Channel Type' }),
+      dialog.getByRole('combobox', { name: 'Channel type' }),
       String(type)
     )
     await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
