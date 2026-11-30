@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -28,9 +29,11 @@ type ownedChannelKeyRequest struct {
 }
 
 type ownedChannelKey struct {
-	Id     string `json:"id"`
-	Hint   string `json:"hint"`
-	Status int    `json:"status"`
+	DisableReason string `json:"disable_reason,omitempty"`
+	DisabledAt    int64  `json:"disabled_at,omitempty"`
+	Id            string `json:"id"`
+	Hint          string `json:"hint"`
+	Status        int    `json:"status"`
 }
 
 const maxOwnedChannelKeys = 256
@@ -98,7 +101,14 @@ func GetOwnedChannelKeys(c *gin.Context) {
 		if savedStatus, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists {
 			status = savedStatus
 		}
-		result = append(result, ownedChannelKey{Id: ownedChannelKeyID(channel.Id, key), Hint: hint, Status: status})
+		entry := ownedChannelKey{Id: ownedChannelKeyID(channel.Id, key), Hint: hint, Status: status}
+		if status != common.ChannelStatusEnabled {
+			entry.DisabledAt = channel.ChannelInfo.MultiKeyDisabledTime[index]
+			if status == common.ChannelStatusAutoDisabled {
+				entry.DisableReason = safeOwnedDisableReason(channel.ChannelInfo.MultiKeyDisabledReason[index])
+			}
+		}
+		result = append(result, entry)
 	}
 	common.ApiSuccess(c, gin.H{
 		"keys": result, "multi_key": channel.ChannelInfo.IsMultiKey, "strategy": channel.ChannelInfo.MultiKeyMode,
@@ -129,8 +139,43 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 		}
 	}
 
+	var preview *model.Channel
+	if request.Action == "append" || request.Action == "replace" || request.Action == "enable" {
+		preview = new(model.Channel)
+		if err := model.DB.WithContext(c.Request.Context()).Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(preview).Error; err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		if (request.ExpectedType != nil && *request.ExpectedType != preview.Type) || (request.ExpectedBaseURL != nil && *request.ExpectedBaseURL != preview.GetBaseURL()) {
+			common.ApiErrorT(c, "Channel destination changed; reload and retry")
+			return
+		}
+		candidates := submitted
+		if request.Action == "enable" {
+			for _, key := range preview.GetKeys() {
+				if ownedChannelKeyID(id, key) == request.KeyID {
+					candidates = []string{key}
+					break
+				}
+			}
+			if len(candidates) == 0 {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+		}
+		if !middleware.AllowOwnedChannelProbe(c) {
+			return
+		}
+		if err := verifyOwnedChannel(c.Request.Context(), preview, candidates); err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+	}
 	result, err := mutateOwnedChannel(c, id, "channel.multi_key_manage", request.Action, func(channel *model.Channel) error {
-		if (request.ExpectedType != nil && *request.ExpectedType != channel.Type) || (request.ExpectedBaseURL != nil && channelOrigin(*request.ExpectedBaseURL) != channelOrigin(channel.GetBaseURL())) {
+		if preview != nil && !ownedVerificationMatches(preview, channel) {
+			return common.NewMessage("Channel destination changed; reload and retry")
+		}
+		if (request.ExpectedType != nil && *request.ExpectedType != channel.Type) || (request.ExpectedBaseURL != nil && *request.ExpectedBaseURL != channel.GetBaseURL()) {
 			return common.NewMessage("Channel destination changed; reload and retry")
 		}
 		if !supportsOwnedChannelAPIKeys(channel) {
@@ -201,6 +246,13 @@ func updateOwnedChannelKeys(channel *model.Channel, request ownedChannelKeyReque
 			}
 			if info.MultiKeyStatusList == nil {
 				info.MultiKeyStatusList = make(map[int]int)
+			}
+			if info.MultiKeyStatusList[index] != common.ChannelStatusManuallyDisabled {
+				if info.MultiKeyDisabledTime == nil {
+					info.MultiKeyDisabledTime = map[int]int64{}
+				}
+				info.MultiKeyDisabledTime[index] = common.GetTimestamp()
+				delete(info.MultiKeyDisabledReason, index)
 			}
 			info.MultiKeyStatusList[index] = common.ChannelStatusManuallyDisabled
 		case "delete":
@@ -275,7 +327,33 @@ func managePlatformSupplierKeys(c *gin.Context, request MultiKeyManageRequest) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
+	var preview *model.Channel
+	if request.Action == "enable_key" || request.Action == "enable_all_keys" {
+		preview = new(model.Channel)
+		if err := model.DB.WithContext(c.Request.Context()).Where("id = ? AND owner_user_id <> 0", request.ChannelId).Take(preview).Error; err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		keys := preview.GetKeys()
+		if request.Action == "enable_key" {
+			if request.KeyIndex == nil || *request.KeyIndex < 0 || *request.KeyIndex >= len(keys) {
+				common.ApiErrorT(c, "Key index out of range")
+				return
+			}
+			keys = []string{keys[*request.KeyIndex]}
+		}
+		if !middleware.AllowOwnedChannelProbe(c) {
+			return
+		}
+		if err := verifyOwnedChannel(c.Request.Context(), preview, keys); err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+	}
 	result, err := mutateSupplierChannel(c, 0, request.ChannelId, "channel.multi_key_manage", request.Action, func(channel *model.Channel) error {
+		if preview != nil && !ownedVerificationMatches(preview, channel) {
+			return common.NewMessage("Channel destination changed; reload and retry")
+		}
 		if !channel.ChannelInfo.IsMultiKey {
 			return common.NewMessage("This channel is not in multi-key mode")
 		}

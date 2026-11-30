@@ -97,3 +97,13 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+channel.owned_change: "Channel #{{.ID}} changed"
+channel.owned_capacity_lost: "Critical: channel #{{.ID}} lost the last route"
+channel.owned_error_spike: "Critical: channel #{{.ID}} errors increased after a change"
+channel.owned_notice_detail: "Channel #{{.ID}} · {{.Details}}"
+channel.owned_op_paused: "Supplier paused service"
+channel.owned_op_resumed: "Supplier resumed service"
+channel.owned_op_keys_replaced: "Replaced channel keys"
+channel.owned_op_platform_edit: "Platform approved a routing or upstream change"
+channel.owned_op_admitted: "Platform admitted this channel"
+channel.owned_op_auto_disabled: "Automatic channel suspension"

@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { StatementDialog } from '@/features/owned-channels/components/statement-dialog'
+
 import { CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG } from '../constants'
 import { useChannels } from './channels-provider'
 import { BalanceQueryDialog } from './dialogs/balance-query-dialog'
@@ -35,6 +37,13 @@ export function ChannelsDialogs() {
 
   return (
     <>
+      {open === 'supplier-statement' && currentRow && (
+        <StatementDialog
+          platform
+          channel={currentRow}
+          onClose={() => setOpen(null)}
+        />
+      )}
       {open === 'inference-status' &&
         currentRow &&
         [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(currentRow.type) && (

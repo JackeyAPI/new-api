@@ -23,6 +23,58 @@ import {
   CHANNEL_STATUS,
   CHANNEL_STATUS_CONFIG,
 } from '@/features/channels/constants'
+import { formatTimestamp } from '@/lib/format'
+
+import type { OwnedChannel, DisableReason } from '../types'
+
+const states = {
+  pending: ['Awaiting platform routing', 'neutral'],
+  ready: ['Eligible for traffic', 'success'],
+  paused: ['Paused by supplier', 'warning'],
+  automatic: ['Automatically disabled', 'danger'],
+  blocked: ['Blocked by platform', 'danger'],
+} as const
+
+const reasons = {
+  authorization: 'Check key permissions and model access.',
+  rate_limit: 'Upstream rate limit. Check concurrency and retry later.',
+  billing: 'Check the upstream billing account.',
+  no_keys: 'Enable a working key to restore capacity.',
+  upstream: 'Upstream service error. Test again before resuming.',
+  unknown: 'Run a connectivity test or contact the platform.',
+} as const
+
+export function DisableDetails({
+  reason,
+  at,
+}: {
+  reason?: DisableReason
+  at?: number
+}) {
+  const { t } = useTranslation()
+  if (!reason && !at) return null
+  return (
+    <div className='text-muted-foreground text-xs'>
+      {reason && t(reasons[reason])} {at ? formatTimestamp(at) : ''}
+    </div>
+  )
+}
+
+export function ServiceStatus({ channel }: { channel: OwnedChannel }) {
+  const { t } = useTranslation()
+  const [label, variant] = states[channel.service_state] ?? states.pending
+  return (
+    <div className='space-y-1'>
+      <StatusBadge variant={variant} label={t(label)} />
+      {channel.service_state !== 'ready' && (
+        <DisableDetails
+          reason={channel.disable_reason}
+          at={channel.status_at}
+        />
+      )}
+    </div>
+  )
+}
 
 export function OwnedChannelStatus(props: { status: number }) {
   const { t } = useTranslation()

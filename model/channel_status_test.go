@@ -68,7 +68,7 @@ func TestOwnedRoutingUpdatePreservesCurrentCredentialsAndStatus(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	common.MemoryCacheEnabled = false
 	old := Channel{
-		OwnerUserID: 71, Weight: common.GetPointer(uint(1)), Name: "before", Key: "first", Models: "old-model",
+		OwnerUserID: 71, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "before", Key: "first", Models: "old-model",
 		Group: "default", Status: common.ChannelStatusEnabled,
 	}
 	require.NoError(t, DB.Create(&old).Error)
@@ -110,7 +110,7 @@ func TestOwnedChannelStatusKeepsManualPauseAndAtomicallyUpdatesRouting(t *testin
 	useScheduledChannelDatabase(t)
 	common.MemoryCacheEnabled = false
 	channel := Channel{
-		OwnerUserID: 71, Weight: common.GetPointer(uint(1)), Name: "owned", Key: "first", Models: "model",
+		OwnerUserID: 71, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "owned", Key: "first", Models: "model",
 		Group: "default", Status: common.ChannelStatusManuallyDisabled,
 	}
 	require.NoError(t, DB.Create(&channel).Error)

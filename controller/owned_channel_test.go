@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -85,7 +86,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	perform := func(method, path string, userID int, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		recorder := httptest.NewRecorder()
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req := httptest.NewRequestWithContext(context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(probeTestSuccess)), method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Test-User-ID", strconv.Itoa(userID))
 		router.ServeHTTP(recorder, req)
@@ -146,6 +147,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 		require.Contains(t, response.Body.String(), `"success":true`, response.Body.String())
 		return response
 	}
+	require.NoError(t, db.Model(&stored).Update("models", "configured").Error)
 	patchKeys(`{"action":"append","keys":"owner-secret-second","expected_base_url":"https://1.1.1.1","expected_type":1}`)
 	patchKeys(`{"action":"append","keys":"owner-secret-second","expected_base_url":"https://1.1.1.1","expected_type":1}`)
 	keys := perform(http.MethodGet, path+"/keys", ownerID, "")

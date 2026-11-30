@@ -101,7 +101,8 @@ export function getLogCsvRow(
 export function toCsvLine(cells: string[]): string {
   const quoted = cells.map((cell) => {
     const text =
-      /^[=+\-@\t\r]/.test(cell) && !/^-?\d+(\.\d+)?$/.test(cell)
+      (/^[\s\uFEFF]*[=+\-@＝＋－＠]/u.test(cell) || /^[\t\r\n]/.test(cell)) &&
+      !/^-?\d+(\.\d+)?$/.test(cell)
         ? `'${cell}`
         : cell
     return `"${text.replaceAll('"', '""')}"`

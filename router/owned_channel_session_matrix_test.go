@@ -1,11 +1,13 @@
 package router
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -24,6 +27,12 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/require"
 )
+
+type matrixProbeTransport struct{}
+
+func (matrixProbeTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`))}, nil
+}
 
 type matrixSession struct {
 	name, token string
@@ -45,6 +54,7 @@ type sessionMatrix struct {
 func (m sessionMatrix) call(s *matrixSession, method, path, body, proof string, status int, success bool) json.RawMessage {
 	m.t.Helper()
 	req := httptest.NewRequest(method, "https://example.com"+path, strings.NewReader(body))
+	req = req.WithContext(context.WithValue(req.Context(), controller.OwnedProbeTransportKey{}, matrixProbeTransport{}))
 	req.Header.Set("Origin", "https://example.com")
 	req.Header.Set("Content-Type", "application/json")
 	if s.token != "" {
@@ -193,7 +203,8 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		search := m.call(s, "GET", "/api/owned-channel/?name="+scenario.theirs, "", "", 200, true)
 		require.Contains(t, string(search), `"total":0`)
 		require.Contains(t, string(m.call(s, "GET", "/api/owned-channel/?name="+scenario.mine, "", "", 200, true)), scenario.mine)
-		for _, op := range []struct{ method, suffix, body string }{{"GET", "/keys", ""}, {"GET", "/consumption", ""}, {"PATCH", "", "{\"name\":\"cross\"}"}, {"POST", "/status", `{"status":1}`}, {"POST", "/pause", "{}"}, {"PATCH", "/keys", `{"action":"replace","keys":"cross-key","expected_base_url":"https://1.1.1.1","expected_type":1}`}} {
+		m.call(s, "POST", prefix(scenario.own)+"/test", "{}", "", 200, true)
+		for _, op := range []struct{ method, suffix, body string }{{"POST", "/test", "{}"}, {"GET", "/keys", ""}, {"GET", "/consumption", ""}, {"PATCH", "", "{\"name\":\"cross\"}"}, {"POST", "/status", `{"status":1}`}, {"POST", "/pause", "{}"}, {"PATCH", "/keys", `{"action":"replace","keys":"cross-key","expected_base_url":"https://1.1.1.1","expected_type":1}`}} {
 			m.call(s, op.method, prefix(scenario.other)+op.suffix, op.body, "", 404, false)
 		}
 		m.call(s, "GET", "/api/channel/"+strconv.Itoa(scenario.own), "", "", 403, false)
@@ -230,6 +241,23 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		row.Other = `{"cache_tokens":0}`
 		require.NoError(t, model.DB.Create(&row).Error)
 	}
+	statementPath := "/statement?month=" + time.Now().UTC().Format("2006-01")
+	for _, actor := range []struct {
+		s      *matrixSession
+		id     int
+		path   string
+		want   string
+		hidden string
+	}{{a, ca, "/api/owned-channel/", "usage-a-one", "usage-b-only"}, {b, cb, "/api/owned-channel/", "usage-b-only", "usage-a-one"}, {admin, cb, "/api/channel/", "usage-b-only", "usage-a-one"}, {root, ca, "/api/channel/", "usage-a-one", "usage-b-only"}} {
+		value := string(m.call(actor.s, "GET", actor.path+strconv.Itoa(actor.id)+statementPath, "", "", 200, true))
+		require.Contains(t, value, actor.want)
+		for _, hidden := range []string{actor.hidden, "quota", "90219", "end-customer-secret"} {
+			require.NotContains(t, value, hidden)
+		}
+	}
+	m.call(a, "GET", prefix(cb)+statementPath, "", "", 404, false)
+	m.call(b, "GET", prefix(ca)+statementPath, "", "", 404, false)
+	m.call(a, "GET", "/api/channel/"+strconv.Itoa(cb)+statementPath, "", "", 403, false)
 	usage := string(m.call(a, "GET", prefix(ca)+"/consumption", "", "", 200, true))
 	for _, field := range []string{"usage-a-one", "usage-a-two", `"cache_read_tokens":0`, `"cache_creation_tokens":null`} {
 		require.Contains(t, usage, field)
@@ -258,7 +286,17 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","groups":"review-group"}`, "", 200, true)
 	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "billing-model", ca))
 	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "alpha", cb))
-	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","models":"shared-reviewed-model","groups":"review-group","weight":20}`, "", 200, true)
+	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","models":"shared-reviewed-model","groups":"review-group","weight":20}`, "", 200, false)
+	for _, pair := range []struct {
+		id    int
+		owner *matrixSession
+	}{{ca, a}, {cb, b}} {
+		m.call(admin, "PUT", "/api/channel/", fmt.Sprintf(`{"id":%d,"group":"review-group","models":"shared-reviewed-model","weight":20}`, pair.id), "", 200, true)
+		m.call(pair.owner, "PATCH", prefix(pair.id), `{"models":"unreviewed"}`, "", 200, false)
+		m.call(pair.owner, "POST", prefix(pair.id)+"/pause", "{}", "", 200, true)
+		m.call(pair.owner, "PATCH", prefix(pair.id), `{"name":"unlock-after-pause"}`, "", 200, false)
+		m.call(pair.owner, "POST", prefix(pair.id)+"/status", `{"status":1}`, "", 200, true)
+	}
 	require.True(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", ca))
 	require.True(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", cb))
 	m.call(admin, "POST", "/api/channel/tag/disabled", `{"tag":"reviewed"}`, "", 200, true)

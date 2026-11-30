@@ -606,6 +606,9 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 			return errors.New("channel changed during model discovery")
 		}
 		if updateModels {
+			if stored.OwnedApprovedAt != 0 || stored.HasOwnedRouteAssignment() {
+				return common.NewMessage("Verify and save production changes in the individual channel editor")
+			}
 			names, err := model.NormalizeOwnedChannelModels(channel.Models)
 			if err != nil {
 				return err
@@ -648,7 +651,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		return false, 0, fetchErr
 	}
 
-	if allowAutoApply && settings.UpstreamModelUpdateAutoSyncEnabled && len(pendingAddModels) > 0 {
+	if allowAutoApply && channel.OwnerUserID == 0 && settings.UpstreamModelUpdateAutoSyncEnabled && len(pendingAddModels) > 0 {
 		originModels := normalizeModelNames(channel.GetModels())
 		mergedModels := mergeModelNames(originModels, pendingAddModels)
 		if len(mergedModels) > len(originModels) {

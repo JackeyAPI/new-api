@@ -374,7 +374,11 @@ test('creating a channel sends supplier configuration to the owned-channel endpo
 test('replacing all keys in the selected channel requires confirmation', async () => {
   const user = userEvent.setup()
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/owned-channel/') return page([channel])
+    if (url === '/api/owned-channel/') {
+      return page([
+        { ...channel, owned_approved_at: 123, service_state: 'ready' },
+      ])
+    }
     return {
       data: {
         success: true,
@@ -388,6 +392,13 @@ test('replacing all keys in the selected channel requires confirmation', async (
   })
   const patch = vi
     .spyOn(api, 'patch')
+    .mockResolvedValueOnce({
+      data: {
+        success: false,
+        message_key: 'Invalid parameters',
+        message: 'Invalid parameters',
+      },
+    })
     .mockResolvedValue({ data: { success: true } })
   renderChannels()
 
@@ -405,17 +416,31 @@ test('replacing all keys in the selected channel requires confirmation', async (
     manager.getByRole('textbox', { name: 'API Key' }),
     'replacement-credential'
   )
-  await user.click(manager.getByRole('button', { name: 'Save' }))
+  await user.click(manager.getByRole('button', { name: 'Verify and replace' }))
   const confirm = within(await screen.findByRole('alertdialog'))
+  expect(
+    confirm.getByText(/new requests on this live channel/i)
+  ).toBeInTheDocument()
   expect(patch).not.toHaveBeenCalled()
-  await user.click(confirm.getByRole('button', { name: 'Replace' }))
+  await user.click(confirm.getByRole('button', { name: 'Verify and replace' }))
 
+  expect(await manager.findByText('Invalid parameters')).toBeInTheDocument()
+  expect(manager.getByText('••••AAAA')).toBeInTheDocument()
+  const draft = manager.getByRole('textbox', { name: 'API Key' })
+  expect(draft).toHaveValue('replacement-credential')
+  await user.type(draft, '-corrected')
+  await user.click(manager.getByRole('button', { name: 'Verify and replace' }))
+  await user.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Verify and replace',
+    })
+  )
   await waitFor(() =>
     expect(patch).toHaveBeenCalledWith('/api/owned-channel/27/keys', {
       expected_base_url: channel.base_url,
       expected_type: channel.type,
       action: 'replace',
-      keys: 'replacement-credential',
+      keys: 'replacement-credential-corrected',
     })
   )
   await waitFor(() =>
@@ -450,10 +475,70 @@ test('usage filters query the selected channel and display its isolated usage co
     logs.getByRole('textbox', { name: 'Model Name' }),
     'relay-model'
   )
+  await user.type(
+    logs.getByRole('textbox', { name: 'Upstream Request ID' }),
+    'Exact_ID%'
+  )
   await user.click(logs.getByRole('button', { name: 'Apply Filters' }))
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith('/api/owned-channel/27/consumption', {
-      params: expect.objectContaining({ model_name: 'relay-model', p: 1 }),
+      params: expect.objectContaining({
+        model_name: 'relay-model',
+        upstream_request_id: 'Exact_ID%',
+        p: 1,
+      }),
     })
   )
+})
+
+test('approved suppliers can test or rotate credentials while configuration stays locked after a pause', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page([
+      {
+        ...channel,
+        owned_approved_at: 12,
+        service_state: 'paused',
+        status: 2,
+        activity_available: true,
+        last_call_at: null,
+        model_mapping: { 'example-model': 'supplier-model' },
+      },
+    ])
+  )
+  renderChannels()
+  expect(await screen.findByText('Paused by supplier')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
+  expect(screen.getByText('example-model → supplier-model')).toBeVisible()
+  expect(screen.getByText('No recorded calls')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Manage Keys' })).toBeEnabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Test connection' }))
+  expect(post).not.toHaveBeenCalled()
+  const confirm = within(await screen.findByRole('alertdialog'))
+  await userEvent.click(confirm.getByRole('button', { name: 'Run test' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/test', {})
+  )
+})
+
+test('production pause explains routing impact before changing status', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page([
+      {
+        ...channel,
+        owned_approved_at: 12,
+        service_state: 'ready',
+        activity_available: true,
+        last_call_at: null,
+      },
+    ])
+  )
+  const patch = vi.spyOn(api, 'patch')
+  renderChannels()
+  expect(await screen.findByText('Eligible for traffic')).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: 'Pause Channel' }))
+  expect(await screen.findByText(/Pausing removes this channel/)).toBeVisible()
+  expect(patch).not.toHaveBeenCalled()
 })

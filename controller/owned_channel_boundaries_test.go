@@ -80,7 +80,7 @@ func TestChannelAdminLifecycleAndWallet(t *testing.T) {
 	owner := model.User{Username: "owner-lifecycle", Password: "fixture", Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&owner).Error)
 	assert.ErrorIs(t, model.CreateUserAccessToken(owner.Id, &model.UserAccessToken{TokenHash: "fixture"}, 10), model.ErrAccessTokenAccountForbidden)
-	ch := model.Channel{OwnerUserID: owner.Id, Weight: common.GetPointer(uint(1)), Name: "owned", Models: "m", Group: "demo", Key: "fixture", Status: common.ChannelStatusEnabled}
+	ch := model.Channel{OwnerUserID: owner.Id, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "owned", Models: "m", Group: "demo", Key: "fixture", Status: common.ChannelStatusEnabled}
 	require.NoError(t, db.Create(&ch).Error)
 	require.NoError(t, ch.AddAbilities(db))
 	_, err := model.AdjustUserQuota(owner.Id, common.RoleAdminUser, "add", 1)

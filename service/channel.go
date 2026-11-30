@@ -40,6 +40,9 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 	if success {
 		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
 		if closeWebSockets {
+			if channel != nil && channel.OwnedApprovedAt > 0 && channel.HasOwnedRouteAssignment() {
+				NotifyOwnedRoutingChange(channel.Id, "auto_disabled", channel.Group, channel.Models)
+			}
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
 		params := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reason}

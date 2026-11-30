@@ -50,6 +50,9 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 		controller.GetChannelKey,
 	)
 
+	handlePermissionRoute(channelRoute, http.MethodGet, "/:id/statement", authz.ChannelRead,
+		middleware.OwnedChannelStatementRateLimit(), middleware.DisableCache(), controller.GetPlatformChannelStatement)
+
 	for _, route := range channelPermissionRoutes {
 		handlePermissionRoute(channelRoute, route.method, route.path, route.permission, route.handler)
 	}
@@ -70,7 +73,9 @@ func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
 	ownedChannels.POST("/", middleware.UserCriticalRateLimit("owned-channel-create"), controller.CreateOwnedChannel)
 	ownedChannels.PATCH("/:id", middleware.UserCriticalRateLimit("owned-channel-config"), controller.UpdateOwnedChannel)
 	ownedChannels.POST("/:id/status", middleware.UserCriticalRateLimit("owned-channel-status"), controller.SetOwnedChannelStatus)
+	ownedChannels.GET("/:id/statement", middleware.OwnedChannelStatementRateLimit(), controller.GetOwnedChannelStatement)
 	ownedChannels.GET("/:id/consumption", middleware.OwnedChannelConsumptionRateLimit(), controller.GetOwnedChannelConsumption)
+	ownedChannels.POST("/:id/test", controller.TestOwnedChannelConnectivity)
 	ownedChannels.GET("/:id/keys", controller.GetOwnedChannelKeys)
 	ownedChannels.PATCH("/:id/keys", middleware.UserCriticalRateLimit("owned-channel-key"), controller.UpdateOwnedChannelKeys)
 	ownedChannels.POST("/:id/pause", middleware.UserCriticalRateLimit("owned-channel-key"), controller.PauseOwnedChannel)

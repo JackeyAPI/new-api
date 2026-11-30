@@ -27,7 +27,8 @@ func GetOwnedChannelConsumption(c *gin.Context) {
 	start, startErr := parse("start_timestamp")
 	end, endErr := parse("end_timestamp")
 	name := c.Query("model_name")
-	if startErr != nil || endErr != nil || strings.Contains(name, "%") || len(name) > 512 {
+	upstreamID := c.Query("upstream_request_id")
+	if len(upstreamID) > 128 || startErr != nil || endErr != nil || strings.Contains(name, "%") || len(name) > 512 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -46,7 +47,7 @@ func GetOwnedChannelConsumption(c *gin.Context) {
 	page := ownedChannelPage(c)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	rows, total, capped, err := model.OwnedChannelConsumption(ctx, id, start, end, name, page.GetStartIdx(), page.GetPageSize())
+	rows, total, capped, err := model.FindOwnedChannelConsumption(ctx, id, start, end, name, upstreamID, page.GetStartIdx(), page.GetPageSize())
 	if err != nil {
 		common.ApiErrorT(c, "Failed to query logs")
 		return

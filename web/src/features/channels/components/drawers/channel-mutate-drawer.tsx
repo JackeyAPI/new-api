@@ -571,9 +571,11 @@ export function ChannelMutateDrawer({
     }
     previousProviderPicker.current = showProviderPicker
   }, [open, showProviderPicker])
-  const loadedForm = useRef<{ channelId: number; snapshot: string } | null>(
-    null
-  )
+  const loadedForm = useRef<{
+    channelId: number
+    snapshot: string
+    initial: ChannelFormValues
+  } | null>(null)
 
   const { data: defaultBaseURLs } = useQuery({
     queryKey: channelsQueryKeys.defaultBaseURLs(),
@@ -1154,6 +1156,7 @@ export function ChannelMutateDrawer({
       loadedForm.current = {
         channelId: channelData.data.id,
         snapshot: JSON.stringify(form.getValues()),
+        initial: defaults,
       }
       setProviderTarget(
         defaults.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -1712,6 +1715,7 @@ export function ChannelMutateDrawer({
 
   const channelMutation = useChannelMutateForm({
     currentRow,
+    getInitialForm: () => loadedForm.current?.initial,
     isEditing,
     isMultiKeyChannel,
     multiKeyStrategyChanged: form.formState.dirtyFields.multi_key_type === true,
@@ -3705,7 +3709,9 @@ export function ChannelMutateDrawer({
               render={({ field }) => (
                 <FormItem className='space-y-3'>
                   <div className='space-y-1'>
-                    <FormLabel required>{t('Groups')}</FormLabel>
+                    <FormLabel required={!currentRow?.owner_user_id}>
+                      {t('Groups')}
+                    </FormLabel>
                     <FormDescription>
                       {t(FIELD_DESCRIPTIONS.GROUP)}
                     </FormDescription>
@@ -5234,6 +5240,19 @@ export function ChannelMutateDrawer({
               onSelect={selectProvider}
             />
           )}
+
+          {Boolean(currentRow?.owner_user_id) &&
+            !currentRow?.owned_approved_at &&
+            Boolean(currentGroups?.length) &&
+            Number(formValues.weight) > 0 && (
+              <Alert>
+                <AlertDescription>
+                  {t(
+                    'Saving tests every enabled key against every listed model before admitting this channel. If a test fails, the current configuration stays in effect.'
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
 
           {sensitiveLocked && (
             <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>

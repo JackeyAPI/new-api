@@ -29,6 +29,7 @@ import (
 type Channel struct {
 	Id                 int     `json:"id"`
 	OwnerUserID        int     `json:"owner_user_id" gorm:"not null;default:0;index"`
+	OwnedApprovedAt    int64   `json:"owned_approved_at" gorm:"type:bigint"`
 	PlatformBlocked    bool    `json:"platform_blocked" gorm:"not null;default:false"`
 	Type               int     `json:"type" gorm:"default:0"`
 	Key                string  `json:"key" gorm:"not null"`

@@ -65,7 +65,7 @@ func TestOwnedChannelBlockPropagatesToAnotherNode(t *testing.T) {
 		return
 	}
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.SystemTask{}))
-	channel := model.Channel{Id: 1, OwnerUserID: 72, Weight: common.GetPointer(uint(1)), Key: "test", Status: common.ChannelStatusEnabled, Name: "owned", Models: "test-model", Group: "assigned"}
+	channel := model.Channel{Id: 1, OwnerUserID: 72, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Key: "test", Status: common.ChannelStatusEnabled, Name: "owned", Models: "test-model", Group: "assigned"}
 	require.NoError(t, channel.Insert())
 	groupOnly := model.Channel{Id: 2, OwnerUserID: 72, Key: "test", Status: common.ChannelStatusEnabled, Name: "pending-weight", Models: "test-model", Group: "only-group"}
 	require.NoError(t, groupOnly.Insert())
@@ -92,7 +92,7 @@ func TestOwnedChannelBlockPropagatesToAnotherNode(t *testing.T) {
 func TestOwnedChannelPinRespectsAssignment(t *testing.T) {
 	truncate(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
-	partner := model.Channel{OwnerUserID: 12, Weight: common.GetPointer(uint(1)), Name: "pinned-supplier", Models: "model-name", Key: "test", Status: common.ChannelStatusEnabled, Group: "assigned"}
+	partner := model.Channel{OwnerUserID: 12, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "pinned-supplier", Models: "model-name", Key: "test", Status: common.ChannelStatusEnabled, Group: "assigned"}
 	require.NoError(t, partner.Insert())
 	cache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = false

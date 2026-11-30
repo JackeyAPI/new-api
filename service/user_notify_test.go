@@ -188,4 +188,11 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 			"channel_test 通道测试完成",
 		},
 	}, received)
+	// Capacity loss raises a distinct operator alert. Keep it out of supplier
+	// notifications and verify it reaches the configured local webhook.
+	reportOwnedChange(ownedChangeNotice{id: channel.Id, operation: "paused", groups: "default", models: "no-other-route"})
+	require.Len(t, received, 2)
+	require.Contains(t, received["root-never-chose"][3], "Critical:")
+	require.Contains(t, received["admin-turned-on"][3], "紧急")
+
 }

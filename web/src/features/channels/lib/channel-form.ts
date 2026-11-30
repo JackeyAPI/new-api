@@ -213,7 +213,8 @@ export const channelFormSchema = z
     key: z.string(),
     openai_organization: z.string().optional(),
     models: z.string().min(1, ERROR_MESSAGES.REQUIRED_MODELS),
-    group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
+    group: z.array(z.string()),
+    owner_user_id: z.number().optional(),
     model_mapping: z
       .string()
       .optional()
@@ -306,6 +307,9 @@ export const channelFormSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
+    if (!data.owner_user_id && data.group.length === 0) {
+      addRequiredIssue(ctx, 'group', ERROR_MESSAGES.REQUIRED_GROUP)
+    }
     if (
       [
         3,
@@ -635,7 +639,10 @@ export function transformChannelToFormDefaults(
     key: '', // Never populate key from backend for security
     openai_organization: channel.openai_organization || '',
     models: channel.models || '',
-    group: parseGroups(channel.group || 'default'),
+    group: parseGroups(
+      channel.group || (channel.owner_user_id ? '' : 'default')
+    ),
+    owner_user_id: channel.owner_user_id,
     model_mapping: channel.model_mapping || '',
     priority: channel.priority || 0,
     weight: channel.weight || 0,
@@ -1001,6 +1008,7 @@ export function transformFormDataToUpdatePayload(
   })
 
   // Send explicit empty strings for nullable fields so GORM updates can clear them.
+  if (formData.owner_user_id) payload.group = formatGroups(formData.group)
   payload.base_url = normalizeBaseUrl(formData.base_url) || ''
   payload.openai_organization = formData.openai_organization || ''
   payload.test_model = formData.test_model || ''
@@ -1012,6 +1020,27 @@ export function transformFormDataToUpdatePayload(
   payload.header_override = formData.header_override || ''
 
   return payload
+}
+
+// Compare with the form that the operator actually opened. A zero, empty JSON
+// object or provider default displayed by the editor can differ from the stored
+// representation. Only an intentional edit should reach the supplier row.
+export function supplierChannelPatch(
+  values: ChannelFormValues,
+  initial: ChannelFormValues,
+  id: number
+): Partial<Channel> {
+  const patch = transformFormDataToUpdatePayload(values, id)
+  const baseline = transformFormDataToUpdatePayload(initial, id)
+  for (const field of Object.keys(patch) as (keyof Channel)[]) {
+    if (field !== 'id' && patch[field] === baseline[field]) delete patch[field]
+  }
+  if (patch.key) {
+    // Bind a newly pasted credential to the destination shown in this form.
+    patch.base_url = values.base_url
+    patch.type = values.type
+  }
+  return patch
 }
 
 // ============================================================================

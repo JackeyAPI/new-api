@@ -98,3 +98,13 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
+channel.owned_change: "管道 #{{.ID}} 發生營運變更"
+channel.owned_capacity_lost: "緊急：管道 #{{.ID}} 涉及的路由已無可用管道"
+channel.owned_error_spike: "緊急：管道 #{{.ID}} 變更後錯誤率上升"
+channel.owned_notice_detail: "管道 #{{.ID}} · {{.Details}}"
+channel.owned_op_paused: "管道已暫停服務"
+channel.owned_op_resumed: "管道已恢復服務"
+channel.owned_op_keys_replaced: "已替換管道金鑰"
+channel.owned_op_platform_edit: "平台已確認路由或上游設定變更"
+channel.owned_op_admitted: "平台已核准管道接入"
+channel.owned_op_auto_disabled: "系統自動停用管道"

@@ -102,6 +102,16 @@ const (
 // Channel notices sent to administrators who receive them and to model update
 // watchers
 const (
+	MsgOwnedChange                   = "channel.owned_change"
+	MsgOwnedCapacityLost             = "channel.owned_capacity_lost"
+	MsgOwnedErrorSpike               = "channel.owned_error_spike"
+	MsgOwnedNoticeDetail             = "channel.owned_notice_detail"
+	MsgOwnedPaused                   = "channel.owned_op_paused"
+	MsgOwnedResumed                  = "channel.owned_op_resumed"
+	MsgOwnedKeysReplaced             = "channel.owned_op_keys_replaced"
+	MsgOwnedPlatformEdit             = "channel.owned_op_platform_edit"
+	MsgOwnedAdmitted                 = "channel.owned_op_admitted"
+	MsgOwnedAutoDisabled             = "channel.owned_op_auto_disabled"
 	MsgChannelNotifyDisabledSubject  = "channel.notify_disabled_subject"
 	MsgChannelNotifyDisabledContent  = "channel.notify_disabled_content"
 	MsgChannelNotifyEnabledSubject   = "channel.notify_enabled_subject"

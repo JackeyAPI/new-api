@@ -98,3 +98,13 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+channel.owned_change: "渠道 #{{.ID}} 发生运营变更"
+channel.owned_capacity_lost: "紧急：渠道 #{{.ID}} 涉及的路由已无可用渠道"
+channel.owned_error_spike: "紧急：渠道 #{{.ID}} 变更后错误率上升"
+channel.owned_notice_detail: "渠道 #{{.ID}} · {{.Details}}"
+channel.owned_op_paused: "渠道已暂停服务"
+channel.owned_op_resumed: "渠道已恢复服务"
+channel.owned_op_keys_replaced: "已替换渠道密钥"
+channel.owned_op_platform_edit: "平台已确认路由或上游配置变更"
+channel.owned_op_admitted: "平台已批准渠道接入"
+channel.owned_op_auto_disabled: "系统自动停用渠道"

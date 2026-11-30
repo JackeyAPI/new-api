@@ -233,6 +233,11 @@ func InitDB() (err error) {
 }
 
 func InitLogDB() (err error) {
+	defer func() {
+		if err == nil {
+			err = initStatementReader()
+		}
+	}()
 	logDSN := os.Getenv("LOG_SQL_DSN")
 	if logDSN == "" || logDSN == os.Getenv("SQL_DSN") || (strings.HasPrefix(logDSN, "local") && common.UsingMainDatabase(common.DatabaseTypeSQLite)) {
 		LOG_DB = DB
@@ -383,6 +388,9 @@ func migrateDB() error {
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := migrateOwnedChannelAdmissions(DB); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
@@ -722,6 +730,12 @@ func closeDB(db *gorm.DB) error {
 }
 
 func CloseDB() error {
+	if statementReader != nil {
+		if err := closeDB(statementReader); err != nil {
+			return err
+		}
+		statementReader = nil
+	}
 	if LOG_DB != DB {
 		err := closeDB(LOG_DB)
 		if err != nil {

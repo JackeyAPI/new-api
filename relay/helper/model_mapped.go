@@ -25,37 +25,16 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 			return fmt.Errorf("unmarshal_model_mapping_failed")
 		}
 
-		// 支持链式模型重定向，最终使用链尾的模型
-		currentModel := info.OriginModelName
-		visitedModels := map[string]bool{
-			currentModel: true,
+		currentModel, directSelfMap, err := ResolveChannelModel(modelMap, info.OriginModelName)
+		if err != nil {
+			return err
 		}
-		for {
-			mappedModel, exists := modelMap[currentModel]
-			baseModel := hostreasoning.BaseModelName(currentModel)
-			if (!exists || mappedModel == "") && baseModel != currentModel {
-				mappedModel, exists = modelMap[baseModel]
-			}
-			if exists && mappedModel != "" {
-				// 模型重定向循环检测，避免无限循环
-				if visitedModels[mappedModel] {
-					if mappedModel == currentModel {
-						if currentModel == info.OriginModelName {
-							info.IsModelMapped = false
-							return nil
-						}
-
-						info.IsModelMapped = true
-						break
-					}
-					return errors.New("model_mapping_contains_cycle")
-				}
-				visitedModels[mappedModel] = true
-				currentModel = mappedModel
-				info.IsModelMapped = true
-			} else {
-				break
-			}
+		if directSelfMap {
+			info.IsModelMapped = false
+			return nil
+		}
+		if currentModel != info.OriginModelName {
+			info.IsModelMapped = true
 		}
 		if info.IsModelMapped {
 			info.UpstreamModelName = currentModel
@@ -66,4 +45,28 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		request.SetModelName(info.UpstreamModelName)
 	}
 	return nil
+}
+
+// ResolveChannelModel follows one channel's mapping to the upstream name, including
+// reasoning aliases. A direct self-map preserves the relay's request passthrough.
+func ResolveChannelModel(mapping map[string]string, origin string) (string, bool, error) {
+	current := origin
+	visited := map[string]bool{origin: true}
+	for {
+		target := mapping[current]
+		if target == "" {
+			target = mapping[hostreasoning.BaseModelName(current)]
+		}
+		if target == "" {
+			return current, false, nil
+		}
+		if target == current {
+			return current, current == origin, nil
+		}
+		if visited[target] {
+			return "", false, errors.New("model_mapping_contains_cycle")
+		}
+		visited[target] = true
+		current = target
+	}
 }

@@ -44,7 +44,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getOwnedChannelKeys, updateOwnedChannelKeys } from '../api'
 import type { KeyStrategy, KeyUpdate, OwnedChannel } from '../types'
-import { OwnedChannelStatus } from './status'
+import { DisableDetails, OwnedChannelStatus } from './status'
 
 type KeyDialogProps = {
   channel: OwnedChannel
@@ -53,7 +53,12 @@ type KeyDialogProps = {
 
 type PendingKeyUpdate =
   | { action: 'replace'; keys: string }
-  | { action: 'delete'; key_id: string; hint: string }
+  | {
+      action: 'delete' | 'disable'
+      key_id: string
+      hint: string
+      last: boolean
+    }
 
 const schema = z.object({ keys: z.string().trim().min(1) })
 
@@ -83,7 +88,16 @@ export function KeyDialog(props: KeyDialogProps) {
       }),
     gcTime: 0,
     meta: { errorToast: false },
-    onError: (error) => handleServerError(error),
+    onError: (error, operation) => {
+      if (operation.action === 'append' || operation.action === 'replace') {
+        form.setError('keys', {
+          type: 'verification',
+          message: getServerErrorMessage(error),
+        })
+      } else {
+        handleServerError(error)
+      }
+    },
     onSuccess: async () => {
       toast.success(t('API Key updated successfully'))
       await Promise.all([
@@ -91,23 +105,52 @@ export function KeyDialog(props: KeyDialogProps) {
         queryClient.invalidateQueries({ queryKey: ['owned-channels', userId] }),
       ])
     },
-    onSettled: (_result, _error, operation) => {
+    onSettled: (_result, error, operation) => {
       setPending(null)
       if (operation.action === 'append' || operation.action === 'replace') {
-        form.reset()
+        if (!error) form.reset()
         update.reset()
       }
     },
   })
 
   const keyList = keysQuery.data
+  const enabledCount = keyList?.keys.filter(
+    (key) => key.status === CHANNEL_STATUS.ENABLED
+  ).length
 
   function confirmPending() {
     if (pending?.action === 'replace') {
       update.mutate({ action: 'replace', keys: pending.keys })
-    } else if (pending?.action === 'delete') {
-      update.mutate({ action: 'delete', key_id: pending.key_id })
+    } else if (pending) {
+      update.mutate({ action: pending.action, key_id: pending.key_id })
     }
+  }
+
+  function describeConfirmation(operation: PendingKeyUpdate) {
+    if (operation.action !== 'replace') {
+      return operation.last
+        ? t(
+            'This is the last enabled key. Continuing removes this channel from service.'
+          )
+        : operation.hint
+    }
+    return (
+      <div className='space-y-2'>
+        {props.channel.service_state === 'ready' && (
+          <p className='text-destructive'>
+            {t(
+              'After verification, new requests on this live channel will use the replacement keys.'
+            )}
+          </p>
+        )}
+        <p>
+          {t(
+            'All new keys must pass verification before replacing the current keys. A failed test keeps the current keys in service.'
+          )}
+        </p>
+      </div>
+    )
   }
 
   return (
@@ -149,16 +192,27 @@ export function KeyDialog(props: KeyDialogProps) {
                     >
                       <code className='min-w-0 grow break-all'>{key.hint}</code>
                       <OwnedChannelStatus status={key.status} />
+                      <DisableDetails
+                        reason={key.disable_reason}
+                        at={key.disabled_at}
+                      />
                       <Button
                         variant='outline'
                         size='sm'
                         disabled={update.isPending}
                         aria-label={`${toggleLabel} ${key.hint}`}
                         onClick={() =>
-                          update.mutate({
-                            action: toggleAction,
-                            key_id: key.id,
-                          })
+                          isEnabled && enabledCount === 1
+                            ? setPending({
+                                action: 'disable',
+                                key_id: key.id,
+                                hint: key.hint,
+                                last: true,
+                              })
+                            : update.mutate({
+                                action: toggleAction,
+                                key_id: key.id,
+                              })
                         }
                       >
                         {toggleLabel}
@@ -173,6 +227,7 @@ export function KeyDialog(props: KeyDialogProps) {
                             action: 'delete',
                             key_id: key.id,
                             hint: key.hint,
+                            last: isEnabled && enabledCount === 1,
                           })
                         }
                       >
@@ -259,11 +314,17 @@ export function KeyDialog(props: KeyDialogProps) {
                   {t('One API key per line')}
                 </FieldDescription>
                 {form.formState.errors.keys && (
-                  <FieldError>{t('API key is required')}</FieldError>
+                  <FieldError>
+                    {form.formState.errors.keys.type === 'verification'
+                      ? form.formState.errors.keys.message
+                      : t('API key is required')}
+                  </FieldError>
                 )}
               </Field>
               <Button type='submit' disabled={update.isPending}>
-                {t('Save')}
+                {updateMode === 'replace'
+                  ? t('Verify and replace')
+                  : t('Verify and append')}
               </Button>
             </form>
           </div>
@@ -276,19 +337,23 @@ export function KeyDialog(props: KeyDialogProps) {
           onOpenChange={(open) => {
             if (!open && !update.isPending) setPending(null)
           }}
-          title={
-            pending.action === 'replace'
-              ? t('Replace all existing keys')
-              : t('Delete this key?')
-          }
-          desc={
-            pending.action === 'replace' ? props.channel.name : pending.hint
-          }
+          title={t(
+            {
+              replace: 'Replace all existing keys',
+              delete: 'Delete this key?',
+              disable: 'Disable',
+            }[pending.action]
+          )}
+          desc={describeConfirmation(pending)}
           destructive
           isLoading={update.isPending}
-          confirmText={
-            pending.action === 'replace' ? t('Replace') : t('Delete')
-          }
+          confirmText={t(
+            {
+              replace: 'Verify and replace',
+              delete: 'Delete',
+              disable: 'Disable',
+            }[pending.action]
+          )}
           handleConfirm={confirmPending}
         />
       )}

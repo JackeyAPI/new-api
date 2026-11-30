@@ -29,21 +29,26 @@ import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { CHANNEL_STATUS } from '@/features/channels/constants'
+import { formatTimestamp } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getOwnedChannels, setOwnedChannelStatus } from './api'
+import {
+  getOwnedChannels,
+  setOwnedChannelStatus,
+  testOwnedChannel,
+} from './api'
 import { ConsumptionDialog } from './components/consumption-dialog'
 import { CreateChannelDialog } from './components/create-channel-dialog'
 import { KeyDialog } from './components/key-dialog'
 import { ResultsTable } from './components/results-table'
-import { OwnedChannelStatus } from './components/status'
+import { ServiceStatus } from './components/status'
 import type { OwnedChannel } from './types'
 
 type ActiveDialog =
   | { type: 'create' }
   | {
-      type: 'keys' | 'consumption' | 'pause' | 'enable' | 'edit'
+      type: 'keys' | 'consumption' | 'pause' | 'enable' | 'edit' | 'test'
       channel: OwnedChannel
     }
 
@@ -74,22 +79,72 @@ export function OwnedChannels() {
       })
     },
   })
+  const probe = useMutation({
+    mutationFn: testOwnedChannel,
+    meta: { errorToast: false },
+    onError: (error) => handleServerError(error),
+    onSuccess: () => {
+      setDialog(null)
+      toast.success(t('All enabled keys passed connectivity checks'))
+    },
+  })
   const columns = useMemo<ColumnDef<OwnedChannel>[]>(
     () => [
-      { accessorKey: 'name', header: t('Name') },
+      {
+        accessorKey: 'name',
+        header: t('Name'),
+        cell: ({ row }) => (
+          <div>
+            <span>{row.original.name}</span>
+            {row.original.owned_approved_at > 0 && (
+              <details className='text-muted-foreground text-xs'>
+                <summary className='cursor-pointer'>
+                  {t('Approved configuration')}
+                </summary>
+                <p className='max-w-64 break-all'>{row.original.base_url}</p>
+                {row.original.remark && <p>{row.original.remark}</p>}
+                <p>{t('Contact the platform to change this configuration.')}</p>
+              </details>
+            )}
+          </div>
+        ),
+      },
       {
         id: 'status',
         header: t('Status'),
-        cell: ({ row }) => <OwnedChannelStatus status={row.original.status} />,
+        cell: ({ row }) => <ServiceStatus channel={row.original} />,
       },
       {
         id: 'models',
         header: t('Models'),
         cell: ({ row }) => (
-          <TruncatedCell className='max-w-56' tabIndex={0}>
-            {row.original.models || '—'}
-          </TruncatedCell>
+          <div>
+            <TruncatedCell className='max-w-56' tabIndex={0}>
+              {row.original.models || '—'}
+            </TruncatedCell>
+            {Object.entries(row.original.model_mapping ?? {}).map(
+              ([source, target]) => (
+                <div
+                  key={source}
+                  className='text-muted-foreground max-w-56 text-xs break-all'
+                >
+                  {source} → {target}
+                </div>
+              )
+            )}
+          </div>
         ),
+      },
+      {
+        id: 'lastCall',
+        header: t('Last recorded call'),
+        cell: ({ row }) => {
+          const channel = row.original
+          if (!channel.activity_available) return t('Unavailable')
+          return channel.last_call_at
+            ? formatTimestamp(channel.last_call_at)
+            : t('No recorded calls')
+        },
       },
       {
         id: 'actions',
@@ -98,12 +153,21 @@ export function OwnedChannels() {
           const channel = row.original
           return (
             <div className='flex min-w-40 flex-wrap items-center gap-1.5'>
+              {!(channel.owned_approved_at > 0) && (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  onClick={() => setDialog({ type: 'edit', channel })}
+                >
+                  {t('Edit')}
+                </Button>
+              )}
               <Button
                 size='sm'
                 variant='outline'
-                onClick={() => setDialog({ type: 'edit', channel })}
+                onClick={() => setDialog({ type: 'test', channel })}
               >
-                {t('Edit')}
+                {t('Test connection')}
               </Button>
               <Button
                 size='sm'
@@ -210,6 +274,21 @@ export function OwnedChannels() {
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.type === 'test' && (
+        <ConfirmDialog
+          open
+          title={t('Test connection')}
+          desc={t(
+            'Send a short upstream request for each enabled key and model. Tests are excluded from usage statements.'
+          )}
+          confirmText={t('Run test')}
+          isLoading={probe.isPending}
+          onOpenChange={(open) => {
+            if (!open && !probe.isPending) setDialog(null)
+          }}
+          handleConfirm={() => probe.mutate(dialog.channel.id)}
+        />
+      )}
       {(dialog?.type === 'pause' || dialog?.type === 'enable') && (
         <ConfirmDialog
           open
@@ -219,7 +298,13 @@ export function OwnedChannels() {
           title={t(
             dialog.type === 'pause' ? 'Pause Channel' : 'Enable Channel'
           )}
-          desc={dialog.channel.name}
+          desc={
+            dialog.type === 'pause' && dialog.channel.service_state === 'ready'
+              ? t(
+                  'Pausing removes this channel from routing as gateways synchronize. Active connections may close.'
+                )
+              : dialog.channel.name
+          }
           confirmText={t(dialog.type === 'pause' ? 'Disable' : 'Enable')}
           destructive={dialog.type === 'pause'}
           isLoading={pause.isPending}

@@ -617,7 +617,7 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 func TestOwnedChannelDiscoveryProtectsRoutingAndConcurrentEdits(t *testing.T) {
 	db, _ := ownedConfigFixture(t)
 	base := "https://8.8.8.8"
-	entry := model.Channel{Name: "inventory", Group: "partners", OwnerUserID: 21, Weight: common.GetPointer(uint(1)), Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "old", BaseURL: &base, Key: "fixture-only"}
+	entry := model.Channel{Name: "inventory", Group: "partners", OwnerUserID: 21, Weight: common.GetPointer(uint(0)), Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "old", BaseURL: &base, Key: "fixture-only"}
 	require.NoError(t, entry.Insert())
 	var snapshot model.Channel
 	require.NoError(t, db.Select(channelUpstreamModelUpdateSelectFields).First(&snapshot, entry.Id).Error)
@@ -628,7 +628,10 @@ func TestOwnedChannelDiscoveryProtectsRoutingAndConcurrentEdits(t *testing.T) {
 	require.NoError(t, db.Where("channel_id = ?", entry.Id).Find(&abilities).Error)
 	require.Len(t, abilities, 1)
 	assert.Equal(t, "current", abilities[0].Model)
-	assert.True(t, abilities[0].Enabled)
+	assert.False(t, abilities[0].Enabled)
+	require.NoError(t, db.Model(&entry).Updates(map[string]any{"weight": 1, "owned_approved_at": 123}).Error)
+	snapshot.Models = "unapproved-from-discovery"
+	assert.Error(t, updateChannelUpstreamModelSettings(&snapshot, snapshot.GetOtherSettings(), true, "current"))
 	snapshot.Models = "stale"
 	assert.Error(t, updateChannelUpstreamModelSettings(&snapshot, snapshot.GetOtherSettings(), true, "old"))
 	require.NoError(t, db.First(&snapshot, entry.Id).Error)

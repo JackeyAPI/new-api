@@ -37,6 +37,7 @@ import type {
   OwnedChannel,
 } from '../types'
 import { ResultsTable } from './results-table'
+import { StatementDialog } from './statement-dialog'
 
 type ConsumptionDialogProps = {
   channel: OwnedChannel
@@ -46,6 +47,7 @@ type ConsumptionDialogProps = {
 type FilterForm = {
   start: string
   end: string
+  requestId: string
   model: string
 }
 
@@ -53,6 +55,7 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const id = useId()
+  const [showStatement, setShowStatement] = useState(false)
   const userId = useAuthStore((state) => state.auth.user?.id)
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
@@ -60,7 +63,7 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
   })
   const [filters, setFilters] = useState<ConsumptionFilters>({})
   const form = useForm<FilterForm>({
-    defaultValues: { start: '', end: '', model: '' },
+    defaultValues: { start: '', end: '', model: '', requestId: '' },
   })
   const consumption = useQuery({
     queryKey: [
@@ -70,6 +73,7 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
       pagination,
       filters,
     ],
+    enabled: !showStatement,
     queryFn: () =>
       getOwnedChannelConsumption(props.channel.id, pagination, filters),
   })
@@ -131,8 +135,19 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
       start_timestamp: start,
       end_timestamp: end,
       model_name: values.model.trim() || undefined,
+      upstream_request_id: values.requestId.trim() || undefined,
     })
     setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+  }
+
+  if (showStatement) {
+    return (
+      <StatementDialog
+        channel={props.channel}
+        onBack={() => setShowStatement(false)}
+        onClose={props.onClose}
+      />
+    )
   }
 
   return (
@@ -145,6 +160,15 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
       description={props.channel.name}
       contentClassName='sm:max-w-4xl'
     >
+      <div>
+        <Button
+          size='sm'
+          variant='outline'
+          onClick={() => setShowStatement(true)}
+        >
+          {t('Monthly usage statement')}
+        </Button>
+      </div>
       <form
         className='mb-4 grid gap-3 sm:grid-cols-3'
         onSubmit={form.handleSubmit(applyFilters)}
@@ -172,6 +196,16 @@ export function ConsumptionDialog(props: ConsumptionDialogProps) {
         <Field>
           <FieldLabel htmlFor={`${id}-model`}>{t('Model Name')}</FieldLabel>
           <Input id={`${id}-model`} {...form.register('model')} />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`${id}-request`}>
+            {t('Upstream Request ID')}
+          </FieldLabel>
+          <Input
+            id={`${id}-request`}
+            maxLength={128}
+            {...form.register('requestId')}
+          />
         </Field>
         <div className='flex gap-2 sm:col-span-3'>
           <Button size='sm' type='submit'>

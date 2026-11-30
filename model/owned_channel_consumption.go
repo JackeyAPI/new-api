@@ -22,27 +22,47 @@ type ChannelConsumptionRow struct {
 	UpstreamRequestID   *string `json:"upstream_request_id" gorm:"column:upstream_request_id"`
 }
 
-// Only public cache counters are projected from the extensible log metadata.
+// Project only nonnegative integer counters. A missing, malformed or out-of-range
+// upstream value must never silently become zero in a supplier statement.
 func ownedCacheTokenColumn(key string) string {
 	switch common.LogDatabaseType() {
 	case common.DatabaseTypePostgreSQL:
-		return "(NULLIF(other, '')::jsonb ->> '" + key + "')"
+		raw := "(NULLIF(other, '')::jsonb ->> '" + key + "')"
+		return "CASE WHEN jsonb_typeof(NULLIF(other, '')::jsonb -> '" + key + "') = 'number' AND " + raw + " ~ '^[0-9]{1,19}$' THEN CASE WHEN (" + raw + ")::numeric <= 9223372036854775807 THEN (" + raw + ")::bigint END END"
 	case common.DatabaseTypeMySQL:
-		return "CASE WHEN JSON_VALID(other) THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(other, '$." + key + "')), 'null') END"
+		raw := "JSON_UNQUOTE(JSON_EXTRACT(other, '$." + key + "'))"
+		return "CASE WHEN JSON_VALID(other) THEN CASE WHEN JSON_TYPE(JSON_EXTRACT(other, '$." + key + "')) IN ('INTEGER', 'UNSIGNED INTEGER') AND " + raw + " REGEXP '^[0-9]{1,19}$' AND CAST(" + raw + " AS DECIMAL(20,0)) <= 9223372036854775807 THEN CAST(" + raw + " AS SIGNED) END END"
 	case common.DatabaseTypeClickHouse:
-		return "if(JSONHas(other, '" + key + "') AND JSONType(other, '" + key + "') IN ('Int64','UInt64'), JSONExtractInt(other, '" + key + "'), NULL)"
+		return "if(JSONHas(other, '" + key + "') AND JSONType(other, '" + key + "') IN ('Int64','UInt64') AND JSONExtractInt(other, '" + key + "') >= 0, JSONExtractInt(other, '" + key + "'), NULL)"
 	default:
-		return "CASE WHEN json_valid(other) THEN json_extract(other, '$." + key + "') END"
+		raw := "json_extract(other, '$." + key + "')"
+		return "CASE WHEN json_valid(other) THEN CASE WHEN typeof(" + raw + ") = 'integer' AND " + raw + " >= 0 THEN " + raw + " END END"
 	}
 }
 
+func supplierConsumptionQuery(db *gorm.DB, channelID int, start, end int64) *gorm.DB {
+	return db.Model(&Log{}).Where("channel_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", channelID, LogTypeConsume, start, end).
+		Where(ownedCallFilter)
+}
+
 func OwnedChannelConsumption(ctx context.Context, channelID int, start, end int64, modelName string, offset, limit int) ([]ChannelConsumptionRow, int, bool, error) {
+	return FindOwnedChannelConsumption(ctx, channelID, start, end, modelName, "", offset, limit)
+}
+
+func FindOwnedChannelConsumption(ctx context.Context, channelID int, start, end int64, modelName, upstreamID string, offset, limit int) ([]ChannelConsumptionRow, int, bool, error) {
 	const capRows = 10000
 	rows := make([]ChannelConsumptionRow, 0)
 	db := LOG_DB.WithContext(ctx)
-	query := db.Model(&Log{}).Where("channel_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", channelID, LogTypeConsume, start, end)
+	query := supplierConsumptionQuery(db, channelID, start, end)
 	if modelName != "" {
 		query = query.Where("model_name = ?", modelName)
+	}
+	if upstreamID != "" {
+		query = query.Where("upstream_request_id = ?", upstreamID)
+		// MySQL's indexed comparison may use a case-insensitive collation.
+		if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+			query = query.Where("BINARY upstream_request_id = BINARY ?", upstreamID)
+		}
 	}
 	var count int64
 	if err := db.Table("(?) AS matching_logs", query.Session(&gorm.Session{}).Select("1").Limit(capRows+1)).Count(&count).Error; err != nil {
@@ -88,26 +108,30 @@ func ownedLegacyConsumptionPage(page *gorm.DB, base string) ([]ChannelConsumptio
 	rows := make([]ChannelConsumptionRow, len(legacy))
 	for i, row := range legacy {
 		rows[i] = row.ChannelConsumptionRow
-		var counters struct {
-			Read     json.RawMessage `json:"cache_tokens"`
-			Write    json.RawMessage `json:"cache_write_tokens"`
-			Creation json.RawMessage `json:"cache_creation_tokens"`
-		}
-		if row.Metadata == nil || common.UnmarshalJsonStr(*row.Metadata, &counters) != nil {
-			continue
-		}
-		parse := func(raw json.RawMessage) *int64 {
-			n, err := strconv.ParseInt(string(raw), 10, 64)
-			if err != nil || n < 0 {
-				return nil
-			}
-			return &n
-		}
-		rows[i].CacheReadTokens = parse(counters.Read)
-		rows[i].CacheCreationTokens = parse(counters.Write)
-		if rows[i].CacheCreationTokens == nil {
-			rows[i].CacheCreationTokens = parse(counters.Creation)
-		}
+		rows[i].CacheReadTokens, rows[i].CacheCreationTokens = legacyCacheCounters(row.Metadata)
 	}
 	return rows, nil
+}
+
+func legacyCacheCounters(metadata *string) (*int64, *int64) {
+	var counters struct {
+		Read     json.RawMessage `json:"cache_tokens"`
+		Write    json.RawMessage `json:"cache_write_tokens"`
+		Creation json.RawMessage `json:"cache_creation_tokens"`
+	}
+	if metadata == nil || common.UnmarshalJsonStr(*metadata, &counters) != nil {
+		return nil, nil
+	}
+	parse := func(raw json.RawMessage) *int64 {
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil || n < 0 {
+			return nil
+		}
+		return &n
+	}
+	write := parse(counters.Write)
+	if write == nil {
+		write = parse(counters.Creation)
+	}
+	return parse(counters.Read), write
 }

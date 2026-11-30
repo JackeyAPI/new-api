@@ -32,6 +32,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { createChannel, updateChannel } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
+  supplierChannelPatch,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
   type ChannelFormValues,
@@ -40,6 +41,7 @@ import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
   currentRow?: Channel | null
+  getInitialForm: () => ChannelFormValues | undefined
   isEditing: boolean
   isMultiKeyChannel: boolean
   multiKeyStrategyChanged: boolean
@@ -72,10 +74,10 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       data: ChannelFormValues
     ): Promise<{ messageKey: string; channelId?: number }> => {
       if (props.isEditing && props.currentRow) {
-        const payload = transformFormDataToUpdatePayload(
-          data,
-          props.currentRow.id
-        )
+        const initial = props.getInitialForm()
+        const payload = initial?.owner_user_id
+          ? supplierChannelPatch(data, initial, props.currentRow.id)
+          : transformFormDataToUpdatePayload(data, props.currentRow.id)
         if (!data.key?.trim()) {
           delete payload.key
         }

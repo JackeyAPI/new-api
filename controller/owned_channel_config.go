@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -171,7 +172,39 @@ func UpdateOwnedChannel(c *gin.Context) {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
-	result, err := mutateOwnedChannel(c, id, "channel.update", "edit", func(channel *model.Channel) error { return req.apply(channel, keys) })
+	var preview *model.Channel
+	if len(keys) > 0 {
+		preview = new(model.Channel)
+		if err := model.DB.WithContext(c.Request.Context()).Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(preview).Error; err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		if preview.OwnedApprovedAt != 0 || preview.HasOwnedRouteAssignment() {
+			common.ApiErrorT(c, "Production channel configuration requires platform approval")
+			return
+		}
+		candidate := *preview
+		if err := req.apply(&candidate, keys); err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		if !middleware.AllowOwnedChannelProbe(c) {
+			return
+		}
+		if err := verifyOwnedChannel(c.Request.Context(), &candidate, keys); err != nil {
+			writeOwnedChannelMutationError(c, err)
+			return
+		}
+	}
+	result, err := mutateOwnedChannel(c, id, "channel.update", "edit", func(channel *model.Channel) error {
+		if preview != nil && !ownedVerificationMatches(preview, channel) {
+			return common.NewMessage("Channel destination changed; reload and retry")
+		}
+		if channel.OwnedApprovedAt != 0 || channel.HasOwnedRouteAssignment() {
+			return common.NewMessage("Production channel configuration requires platform approval")
+		}
+		return req.apply(channel, keys)
+	})
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
@@ -228,9 +261,11 @@ func setOwnedChannelStatus(c *gin.Context, status int) {
 }
 
 type ownedMutationResult struct {
-	id           int
-	closeSockets bool
-	changed      bool
+	notice               string
+	oldGroups, oldModels string
+	id                   int
+	closeSockets         bool
+	changed              bool
 }
 
 func mutateOwnedChannel(c *gin.Context, id int, action, operation string, change func(*model.Channel) error) (ownedMutationResult, error) {
@@ -251,6 +286,9 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 		}
 		var before model.AuditFields
 		prevStatus, prevModels := channel.Status, channel.Models
+		if channel.Status == common.ChannelStatusEnabled && channel.HasOwnedRouteAssignment() {
+			result.oldGroups, result.oldModels = channel.Group, channel.Models
+		}
 		prevKeys, prevInfo := channel.Key, channel.OtherInfo
 		if id != 0 {
 			before = ownedAuditSnapshot(channel)
@@ -295,6 +333,16 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 				return err
 			}
 		}
+		if result.changed && channel.OwnedApprovedAt > 0 {
+			switch {
+			case prevStatus != channel.Status && channel.Status != common.ChannelStatusEnabled:
+				result.notice = "paused"
+			case prevStatus != channel.Status && channel.Status == common.ChannelStatusEnabled:
+				result.notice = "resumed"
+			case operation == "replace":
+				result.notice = "keys_replaced"
+			}
+		}
 		result.id = channel.Id
 		result.closeSockets = id != 0 && channel.Status != common.ChannelStatusEnabled && (prevStatus == common.ChannelStatusEnabled || action == "channel.status_update")
 		return writeOwnedAudit(c, tx, channel, action, operation, before, ownedAuditSnapshot(channel))
@@ -303,6 +351,9 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 }
 
 func finishOwnedChannelMutation(c *gin.Context, result ownedMutationResult) {
+	if result.notice != "" {
+		service.NotifyOwnedRoutingChange(result.id, result.notice, result.oldGroups, result.oldModels)
+	}
 	if result.changed {
 		model.InitChannelCache()
 	}
@@ -332,7 +383,7 @@ func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
 	return model.AuditFields{
 		"name": channel.Name, "remark": channel.Remark, "type": channel.Type,
 		"base_url": baseURL, "models": channel.Models, "status": channel.Status,
-		"platform_blocked": channel.PlatformBlocked, "group": channel.Group, "tag": channel.GetTag(),
+		"owned_approved_at": channel.OwnedApprovedAt, "platform_blocked": channel.PlatformBlocked, "group": channel.Group, "tag": channel.GetTag(),
 		"priority": channel.GetPriority(), "weight": channel.GetWeight(),
 		"key_count": len(keys), "keys": hints, "strategy": channel.ChannelInfo.MultiKeyMode,
 	}
@@ -372,7 +423,18 @@ func updatePlatformOwnedChannel(c *gin.Context, patch *PatchChannel, original *m
 			return err
 		}
 	}
-	return model.OwnedChannelTransaction(c.Request.Context(), 0, patch.Id, func(tx *gorm.DB, stored *model.Channel) error {
+	candidate, _, err := platformOwnedCandidate(patch, original, fields, keys)
+	if err != nil {
+		return err
+	}
+	probed := needsOwnedAdmission(original, &candidate)
+	if probed {
+		if err := verifyOwnedChannel(c.Request.Context(), &candidate, nil); err != nil {
+			return err
+		}
+	}
+	var notice, previousGroup, previousModels string
+	err = model.OwnedChannelTransaction(c.Request.Context(), 0, patch.Id, func(tx *gorm.DB, stored *model.Channel) error {
 		if stored.OwnerUserID == 0 {
 			return gorm.ErrRecordNotFound
 		}
@@ -382,53 +444,23 @@ func updatePlatformOwnedChannel(c *gin.Context, patch *PatchChannel, original *m
 		if len(keys) > 0 && (stored.Type != original.Type || channelOrigin(stored.GetBaseURL()) != channelOrigin(original.GetBaseURL())) {
 			return common.NewMessage("Channel destination changed; reload and retry")
 		}
-		before := ownedAuditSnapshot(stored)
-		rebind := (patch.BaseURL != nil && channelOrigin(*patch.BaseURL) != channelOrigin(stored.GetBaseURL())) || (patch.Type != 0 && patch.Type != stored.Type)
-		if rebind {
-			if patch.KeyMode != nil && *patch.KeyMode == "append" {
-				return common.NewMessage("Changing upstream requires new credentials")
-			}
-			if err := checkOwnedRebind(stored, keys); err != nil {
-				return err
-			}
+		current, columns, err := platformOwnedCandidate(patch, stored, fields, keys)
+		if err != nil {
+			return err
 		}
-		if len(keys) > 0 {
-			action := "replace"
-			if patch.KeyMode != nil && *patch.KeyMode == "append" {
-				action = "append"
+		if needsOwnedAdmission(stored, &current) {
+			if !probed || !ownedVerificationMatches(&candidate, &current) || !ownedVerificationMatches(original, stored) {
+				return common.NewMessage("Channel changed during verification. Reload and retry")
 			}
-			if err := updateOwnedChannelKeys(stored, ownedChannelKeyRequest{Action: action}, keys); err != nil {
-				return err
-			}
-		}
-		if patch.MultiKeyMode != nil && *patch.MultiKeyMode != "" {
-			mode := constant.MultiKeyMode(*patch.MultiKeyMode)
-			if mode != constant.MultiKeyModePolling && mode != constant.MultiKeyModeRandom {
-				return common.NewMessage("Invalid parameters")
-			}
-			stored.ChannelInfo.MultiKeyMode = mode
-		}
-		columns := make([]string, 0, len(fields))
-		for _, name := range []string{"type", "name", "remark", "base_url", "models", "group", "priority", "weight", "model_mapping", "status_code_mapping", "auto_ban", "tag", "test_model", "openai_organization", "header_override", "param_override", "setting", "settings", "other"} {
-			if _, present := fields[name]; present {
-				columns = append(columns, name)
+			if current.HasOwnedRouteAssignment() && current.OwnedApprovedAt == 0 {
+				current.OwnedApprovedAt = common.GetTimestamp()
+				columns = append(columns, "owned_approved_at")
 			}
 		}
 		if len(columns) > 0 {
-			if err := tx.Model(&model.Channel{}).Where("id = ?", stored.Id).Select(columns).Updates(&patch.Channel).Error; err != nil {
+			if err := tx.Model(&model.Channel{}).Where("id = ?", current.Id).Select(columns).Updates(&current).Error; err != nil {
 				return err
 			}
-		}
-		if err := tx.Model(stored).Select("key", "channel_info").Updates(stored).Error; err != nil {
-			return err
-		}
-		// Read back into a fresh instance: SQL NULLs must clear old pointer fields.
-		var current model.Channel
-		if err := tx.First(&current, stored.Id).Error; err != nil {
-			return err
-		}
-		if !supportsOwnedChannelAPIKeys(&current) || (current.Status == common.ChannelStatusEnabled && (current.Models == "" || current.BaseURL == nil || channelOrigin(*current.BaseURL) == "" || len(current.GetKeys()) == 0)) {
-			return common.NewMessage("Invalid parameters")
 		}
 		if err := current.UpdateAbilities(tx); err != nil {
 			return err
@@ -436,7 +468,104 @@ func updatePlatformOwnedChannel(c *gin.Context, patch *PatchChannel, original *m
 		if err := model.BumpChannelSyncInTx(tx); err != nil {
 			return err
 		}
+		if stored.OwnedApprovedAt == 0 && current.OwnedApprovedAt > 0 {
+			notice = "admitted"
+		} else if stored.OwnedApprovedAt > 0 && (ownedTargetChanged(stored, &current) ||
+			stored.Group != current.Group || stored.GetWeight() != current.GetWeight() || stored.GetPriority() != current.GetPriority()) {
+			notice = "platform_edit"
+		}
+		previousGroup, previousModels = stored.Group, stored.Models
+		if err := writeOwnedAudit(c, tx, &current, "channel.update", "platform_edit", ownedAuditSnapshot(stored), ownedAuditSnapshot(&current)); err != nil {
+			return err
+		}
 		patch.Channel = current
-		return writeOwnedAudit(c, tx, &current, "channel.update", "platform_edit", before, ownedAuditSnapshot(&current))
+		return nil
 	})
+	if err == nil && notice != "" {
+		service.NotifyOwnedRoutingChange(patch.Id, notice, previousGroup, previousModels)
+	}
+	return err
+}
+
+func needsOwnedAdmission(before, after *model.Channel) bool {
+	if before.Key != after.Key {
+		return true
+	}
+	if after.HasOwnedRouteAssignment() && (!before.HasOwnedRouteAssignment() || before.OwnedApprovedAt == 0) {
+		return true
+	}
+	return (before.OwnedApprovedAt > 0 || after.HasOwnedRouteAssignment()) && ownedTargetChanged(before, after)
+}
+
+func ownedTargetChanged(before, after *model.Channel) bool {
+	return before.Key != after.Key || before.Type != after.Type || before.Models != after.Models ||
+		!equalStringPtr(before.BaseURL, after.BaseURL) || !equalStringPtr(before.ModelMapping, after.ModelMapping) ||
+		!equalStringPtr(before.OpenAIOrganization, after.OpenAIOrganization) || !equalStringPtr(before.HeaderOverride, after.HeaderOverride) ||
+		!equalStringPtr(before.ParamOverride, after.ParamOverride) || !equalStringPtr(before.Setting, after.Setting) ||
+		before.OtherSettings != after.OtherSettings || before.Other != after.Other
+}
+
+func applyOwnedPatchField[T any](fields map[string]any, columns *[]string, name string, target *T, value T) {
+	if _, ok := fields[name]; ok {
+		*target = value
+		*columns = append(*columns, name)
+	}
+}
+
+// Build the same candidate for the probe and the locked write, including
+// explicit zero and NULL values. Only the submitted fields are ever persisted.
+func platformOwnedCandidate(patch *PatchChannel, stored *model.Channel, fields map[string]any, keys []string) (model.Channel, []string, error) {
+	current := *stored
+	columns := make([]string, 0, len(fields)+2)
+	applyOwnedPatchField(fields, &columns, "type", &current.Type, patch.Type)
+	applyOwnedPatchField(fields, &columns, "name", &current.Name, patch.Name)
+	applyOwnedPatchField(fields, &columns, "remark", &current.Remark, patch.Remark)
+	applyOwnedPatchField(fields, &columns, "base_url", &current.BaseURL, patch.BaseURL)
+	applyOwnedPatchField(fields, &columns, "models", &current.Models, patch.Models)
+	applyOwnedPatchField(fields, &columns, "group", &current.Group, patch.Group)
+	applyOwnedPatchField(fields, &columns, "priority", &current.Priority, patch.Priority)
+	applyOwnedPatchField(fields, &columns, "weight", &current.Weight, patch.Weight)
+	applyOwnedPatchField(fields, &columns, "model_mapping", &current.ModelMapping, patch.ModelMapping)
+	applyOwnedPatchField(fields, &columns, "status_code_mapping", &current.StatusCodeMapping, patch.StatusCodeMapping)
+	applyOwnedPatchField(fields, &columns, "auto_ban", &current.AutoBan, patch.AutoBan)
+	applyOwnedPatchField(fields, &columns, "tag", &current.Tag, patch.Tag)
+	applyOwnedPatchField(fields, &columns, "test_model", &current.TestModel, patch.TestModel)
+	applyOwnedPatchField(fields, &columns, "openai_organization", &current.OpenAIOrganization, patch.OpenAIOrganization)
+	applyOwnedPatchField(fields, &columns, "header_override", &current.HeaderOverride, patch.HeaderOverride)
+	applyOwnedPatchField(fields, &columns, "param_override", &current.ParamOverride, patch.ParamOverride)
+	applyOwnedPatchField(fields, &columns, "setting", &current.Setting, patch.Setting)
+	applyOwnedPatchField(fields, &columns, "settings", &current.OtherSettings, patch.OtherSettings)
+	applyOwnedPatchField(fields, &columns, "other", &current.Other, patch.Other)
+	if current.Type != stored.Type || channelOrigin(current.GetBaseURL()) != channelOrigin(stored.GetBaseURL()) {
+		if patch.KeyMode != nil && *patch.KeyMode == "append" {
+			return current, nil, common.NewMessage("Changing upstream requires new credentials")
+		}
+		if err := checkOwnedRebind(stored, keys); err != nil {
+			return current, nil, err
+		}
+	}
+	if len(keys) > 0 {
+		action := "replace"
+		if patch.KeyMode != nil && *patch.KeyMode == "append" {
+			action = "append"
+		}
+		if err := updateOwnedChannelKeys(&current, ownedChannelKeyRequest{Action: action}, keys); err != nil {
+			return current, nil, err
+		}
+		columns = append(columns, "key", "channel_info")
+	}
+	if patch.MultiKeyMode != nil && *patch.MultiKeyMode != "" {
+		mode := constant.MultiKeyMode(*patch.MultiKeyMode)
+		if mode != constant.MultiKeyModePolling && mode != constant.MultiKeyModeRandom {
+			return current, nil, common.NewMessage("Invalid parameters")
+		}
+		current.ChannelInfo.MultiKeyMode = mode
+		if len(keys) == 0 {
+			columns = append(columns, "channel_info")
+		}
+	}
+	if !supportsOwnedChannelAPIKeys(&current) || (current.Status == common.ChannelStatusEnabled && (current.Models == "" || current.BaseURL == nil || channelOrigin(*current.BaseURL) == "" || len(current.GetKeys()) == 0)) {
+		return current, nil, common.NewMessage("Invalid parameters")
+	}
+	return current, columns, nil
 }

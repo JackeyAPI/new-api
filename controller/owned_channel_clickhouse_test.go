@@ -78,6 +78,12 @@ func TestOwnedChannelClickHouseLogStore(t *testing.T) {
 				}
 				require.NoError(t, store.Exec("INSERT INTO logs (channel_id,type,created_at,model_name,request_id,upstream_request_id,other) VALUES (?,?,?,?,?,?,?)", channel.Id, model.LogTypeConsume, 1720000000+i, "one", fmt.Sprintf("row-%d", i), upstream, metadata).Error)
 			}
+			times, lastErr := model.LatestOwnedChannelCalls(t.Context(), []int{channel.Id})
+			require.NoError(t, lastErr)
+			require.EqualValues(t, 1720000002, times[channel.Id])
+			counts, countErr := model.OwnedChangeErrorCounts(t.Context(), channel.Id, 1720000001)
+			require.NoError(t, countErr)
+			require.Equal(t, model.OwnedWindowCounts{BeforeOK: 1, AfterOK: 2}, counts)
 			rows, total, capped, err := model.OwnedChannelConsumption(context.Background(), channel.Id, 1719999999, 1720000010, "one", 0, 10)
 			require.NoError(t, err)
 			require.Equal(t, 3, total)

@@ -271,6 +271,16 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <span className='sr-only'>{t('Open menu')}</span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
+          {!!channel.owner_user_id && (
+            <DropdownMenuItem
+              onClick={() => {
+                setCurrentRow(channel)
+                setOpen('supplier-statement')
+              }}
+            >
+              {t('Monthly usage statement')}
+            </DropdownMenuItem>
+          )}
           {currentUser?.role === ROLE.SUPER_ADMIN &&
             !!channel.owner_user_id && (
               <DropdownMenuItem

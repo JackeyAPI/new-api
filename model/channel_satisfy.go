@@ -10,7 +10,12 @@ import (
 // Owned channels enter service only after an operator assigns a positive
 // routing weight. Platform channels retain their historical weight semantics.
 func (channel *Channel) routingEnabled() bool {
-	return channel.Status == common.ChannelStatusEnabled && !channel.PlatformBlocked && (channel.OwnerUserID == 0 || channel.Weight != nil && *channel.Weight > 0)
+	return channel.Status == common.ChannelStatusEnabled && !channel.PlatformBlocked && (channel.OwnerUserID == 0 || channel.OwnedApprovedAt > 0 && channel.HasOwnedRouteAssignment())
+}
+
+// HasOwnedRouteAssignment reports a platform allocation independently of pause or ban.
+func (channel *Channel) HasOwnedRouteAssignment() bool {
+	return channel.OwnerUserID != 0 && channel.GetWeight() > 0 && len(channel.GetGroups()) > 0
 }
 
 // OwnedRouteMatches checks the actual configuration of an owned channel in
@@ -70,7 +75,7 @@ func isChannelEnabledForGroupModelDB(group string, modelName string, channelID i
 	var channel Channel
 	ability := DB.Model(&Ability{}).Select("channel_id").
 		Where("channel_id = ? AND "+commonGroupCol+" = ? AND model IN ? AND enabled = ?", channelID, group, names, true)
-	row := DB.Model(&Channel{}).Select("owner_user_id", "group", "models", "status", "platform_blocked", "weight").
+	row := DB.Model(&Channel{}).Select("owner_user_id", "group", "models", "status", "platform_blocked", "weight", "owned_approved_at").
 		Where("id IN (?)", ability).Limit(1).Scan(&channel)
 	return row.Error == nil && row.RowsAffected == 1 && (channel.OwnerUserID == 0 || channel.OwnedRouteMatches(group, modelName))
 }

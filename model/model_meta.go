@@ -318,7 +318,7 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			var channels []Channel
 			// Read only routing fields. Lock channels in a consistent order, then
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
+			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag", "owner_user_id", "platform_blocked", "owned_approved_at").Order("id").Find(&channels).Error; err != nil {
 				return err
 			}
 			for _, channel := range channels {
@@ -331,6 +331,9 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 				}
 				if len(remaining) == len(models) {
 					continue
+				}
+				if channel.OwnerUserID != 0 && (channel.OwnedApprovedAt > 0 || channel.HasOwnedRouteAssignment()) {
+					return common.NewMessage("Verify and save production changes in the individual channel editor")
 				}
 				channel.Models = strings.Join(remaining, ",")
 				if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {

@@ -226,6 +226,8 @@ type RelayInfo struct {
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
+	// OwnedAttemptChannelID is set at outbound I/O and consumed exactly once per attempt.
+	OwnedAttemptChannelID int
 	// PerformanceOutputTokens is captured by settlement and sampled once at
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64

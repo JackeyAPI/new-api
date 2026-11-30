@@ -134,3 +134,39 @@ func migrateUnassignedOwnedChannels(db *gorm.DB) error {
 		return tx.Where("channel_id IN (?) AND (TRIM(model) = '' OR TRIM("+commonGroupCol+") = '')", owners).Delete(&Ability{}).Error
 	})
 }
+
+// Legacy assignments were already approved by a platform operator. The time
+// records when that assignment was recognized, not the result of a probe.
+// AutoMigrate leaves the new column NULL on old rows. New drafts insert zero
+// explicitly, so a restart can safely resume this backfill after interruption.
+func migrateOwnedChannelAdmissions(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var rows []Channel
+		if err := lockForUpdate(tx).Select("id", "group", "weight", "owner_user_id").
+			Where("owned_approved_at IS NULL AND owner_user_id <> 0").Order("id").Find(&rows).Error; err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		for batch := range slices.Chunk(rows, 200) {
+			var approved, drafts []int
+			for _, row := range batch {
+				if row.HasOwnedRouteAssignment() {
+					approved = append(approved, row.Id)
+				} else {
+					drafts = append(drafts, row.Id)
+				}
+			}
+			for _, group := range []struct {
+				ids []int
+				at  int64
+			}{{approved, now}, {drafts, 0}} {
+				if len(group.ids) > 0 {
+					if err := tx.Model(&Channel{}).Where("id IN ? AND owned_approved_at IS NULL", group.ids).UpdateColumn("owned_approved_at", group.at).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+}

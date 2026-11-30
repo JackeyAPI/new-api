@@ -210,6 +210,17 @@ func OwnedChannelConsumptionRateLimit() gin.HandlerFunc {
 	return userRateLimitFactory(max(1, common.GetEnvOrDefault("OWNED_CHANNEL_LOG_READS_PER_MINUTE", 60)), 60, "owned-channel-consumption")
 }
 
+func OwnedChannelStatementRateLimit() gin.HandlerFunc {
+	return userRateLimitFactory(60, 60, "channel-statement")
+}
+
+// AllowOwnedChannelProbe charges only operations that perform real upstream calls.
+// Emergency key removal and disabling remain available during a verification burst.
+func AllowOwnedChannelProbe(c *gin.Context) bool {
+	userRateLimitFactory(max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBES_PER_MINUTE", 12)), 60, "owned-channel-probe")(c)
+	return !c.IsAborted()
+}
+
 func DownloadRateLimit() func(c *gin.Context) {
 	return rateLimitFactory(common.DownloadRateLimitNum, common.DownloadRateLimitDuration, "DW")
 }

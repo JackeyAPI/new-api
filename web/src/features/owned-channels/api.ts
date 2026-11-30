@@ -27,6 +27,8 @@ import {
 
 import type {
   ChannelConsumption,
+  ChannelStatementPage,
+  StatementCursor,
   ConsumptionFilters,
   KeyUpdate,
   OwnedChannel,
@@ -106,5 +108,29 @@ export async function setOwnedChannelStatus(values: {
     `${channelPath}/${values.id}/status`,
     { status: values.status }
   )
+  requireServerSuccess(response.data)
+}
+
+export async function getChannelStatement(
+  channelId: number,
+  month: string,
+  platform: boolean,
+  signal: AbortSignal,
+  continuation?: StatementCursor
+) {
+  const prefix = platform ? '/api/channel' : channelPath
+  const response = await api.get<ApiResponse<ChannelStatementPage>>(
+    `${prefix}/${channelId}/statement`,
+    {
+      params: { month, ...continuation },
+      signal,
+      timeout: 25000,
+    }
+  )
+  return body(response.data)
+}
+
+export async function testOwnedChannel(id: number) {
+  const response = await api.post<ApiResponse>(`${channelPath}/${id}/test`, {})
   requireServerSuccess(response.data)
 }

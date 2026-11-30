@@ -66,6 +66,7 @@ export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
 export const channelSchema = z.object({
   id: z.number(),
   owner_user_id: z.number().optional(),
+  owned_approved_at: z.number().optional(),
   type: z.number(),
   key: z.string(),
   openai_organization: z.string().nullish(),

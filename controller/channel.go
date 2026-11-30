@@ -835,6 +835,7 @@ func AddChannel(c *gin.Context) {
 	}
 	if addChannelRequest.Channel != nil {
 		addChannelRequest.Channel.OwnerUserID = 0
+		addChannelRequest.Channel.OwnedApprovedAt = 0
 	}
 
 	// Binding a plugin needs the same permission on a New API channel as the
@@ -1197,7 +1198,13 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
-	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit"))
+	audit := recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit")
+	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
+		if after.OwnerUserID != 0 && needsOwnedAdmission(before, after) {
+			return common.NewMessage("Verify and save production changes in the individual channel editor")
+		}
+		return audit(tx, before, after)
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1515,7 +1522,7 @@ func UpdateChannel(c *gin.Context) {
 				}
 			}
 		}
-		if err := tx.Model(stored).Omit("id", "key", "channel_info", "owner_user_id", "status", "platform_blocked").Updates(&channel.Channel).Error; err != nil {
+		if err := tx.Model(stored).Omit("id", "key", "channel_info", "owner_user_id", "owned_approved_at", "status", "platform_blocked").Updates(&channel.Channel).Error; err != nil {
 			return err
 		}
 		if err := tx.Model(stored).Select("key", "channel_info").Updates(stored).Error; err != nil {

@@ -16,7 +16,7 @@ import (
 
 func TestOwnedRoutesRequireGroupAndModel(t *testing.T) {
 	useScheduledChannelDatabase(t)
-	channel := Channel{OwnerUserID: 19, Weight: common.GetPointer(uint(1)), Name: "unassigned", Key: "sample", Group: "default", Models: "", Status: common.ChannelStatusEnabled}
+	channel := Channel{OwnerUserID: 19, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "unassigned", Key: "sample", Group: "default", Models: "", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(&channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 	var count int64
@@ -99,7 +99,7 @@ func TestPlatformBlockAndBulkCleanupOfOwnedChannels(t *testing.T) {
 func TestTaggedChannelAndAbilityUpdatesRollbackTogether(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	tag := "initial"
-	owned := Channel{OwnerUserID: 67, Weight: common.GetPointer(uint(1)), Key: "first", Models: "old-model", Group: "default", Status: common.ChannelStatusEnabled, Tag: &tag}
+	owned := Channel{OwnerUserID: 67, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Key: "first", Models: "old-model", Group: "default", Status: common.ChannelStatusEnabled, Tag: &tag}
 	require.NoError(t, owned.Insert())
 	const callback = "test:fail-tag-abilities"
 	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
@@ -133,7 +133,7 @@ func TestTaggedChannelAndAbilityUpdatesRollbackTogether(t *testing.T) {
 
 func TestRepeatedOwnedChannelFailuresCoalesce(t *testing.T) {
 	useScheduledChannelDatabase(t)
-	channel := Channel{OwnerUserID: 71, Weight: common.GetPointer(uint(1)), Key: "active", Group: "group", Models: "model", Status: common.ChannelStatusEnabled}
+	channel := Channel{OwnerUserID: 71, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Key: "active", Group: "group", Models: "model", Status: common.ChannelStatusEnabled}
 	require.NoError(t, channel.Insert())
 	InitChannelCache()
 	var mu sync.Mutex
@@ -185,7 +185,7 @@ func TestTagEditWaitsForConcurrentOwnerChange(t *testing.T) {
 	}
 	common.MemoryCacheEnabled = false
 	tag, nextModel := "supplier-tag", "new-model"
-	channel := Channel{OwnerUserID: 47, Weight: common.GetPointer(uint(1)), Key: "old", Models: "old-model", Group: "assigned", Status: common.ChannelStatusEnabled, Tag: &tag}
+	channel := Channel{OwnerUserID: 47, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Key: "old", Models: "old-model", Group: "assigned", Status: common.ChannelStatusEnabled, Tag: &tag}
 	require.NoError(t, channel.Insert())
 	rowLocked := make(chan struct{})
 	release := make(chan struct{})
@@ -259,7 +259,7 @@ func TestOwnedModelLimitAcrossTagAndAbilityWriters(t *testing.T) {
 	assert.Equal(t, full, limit)
 	tooMany := strings.Join(names, ",")
 	tag := "role-models-limit"
-	channel := Channel{OwnerUserID: 73, Weight: common.GetPointer(uint(1)), Name: "limited", Models: "model", Group: "assigned", Key: "key", Tag: &tag}
+	channel := Channel{OwnerUserID: 73, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "limited", Models: "model", Group: "assigned", Key: "key", Tag: &tag}
 	require.NoError(t, channel.Insert())
 	require.Error(t, EditChannelByTag(tag, nil, nil, &tooMany, nil, nil, nil, nil, nil))
 	var stored Channel
@@ -278,7 +278,7 @@ func TestOwnedPlatformAuditFailureRollsBackBatch(t *testing.T) {
 	tag := "before"
 	var ids []int
 	for _, name := range []string{"one", "two"} {
-		channel := Channel{OwnerUserID: 80, Weight: common.GetPointer(uint(1)), Key: "fixture", Name: name, Group: "assigned", Models: "model", Status: common.ChannelStatusEnabled, Tag: &tag}
+		channel := Channel{OwnerUserID: 80, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Key: "fixture", Name: name, Group: "assigned", Models: "model", Status: common.ChannelStatusEnabled, Tag: &tag}
 		require.NoError(t, channel.Insert())
 		ids = append(ids, channel.Id)
 	}
@@ -314,4 +314,59 @@ func TestOwnedPlatformAuditFailureRollsBackBatch(t *testing.T) {
 			require.Equal(t, tag, *ability.Tag)
 		}
 	}
+}
+
+func TestOwnedChannelAdmissionUpgrade(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	// The preceding release's channels schema differs only by this column.
+	require.NoError(t, DB.Migrator().DropColumn(&Channel{}, "OwnedApprovedAt"))
+	assigned := Channel{OwnerUserID: 10, Weight: common.GetPointer(uint(1)), Key: "existing", Group: "old-group", Models: "old-model", Status: common.ChannelStatusEnabled}
+	draft := Channel{OwnerUserID: 11, Weight: common.GetPointer(uint(0)), Key: "draft", Group: "old-group", Models: "old-model"}
+	platform := Channel{Weight: common.GetPointer(uint(1)), Key: "platform", Group: "old-group", Models: "old-model"}
+	for _, ch := range []*Channel{&assigned, &draft, &platform} {
+		require.NoError(t, DB.Omit("owned_approved_at").Create(ch).Error)
+	}
+	var original int64
+	for range 2 {
+		require.NoError(t, DB.AutoMigrate(&Channel{}))
+		require.NoError(t, migrateOwnedChannelAdmissions(DB))
+		ch, err := GetChannelById(assigned.Id, true)
+		require.NoError(t, err)
+		require.NotZero(t, ch.OwnedApprovedAt)
+		if original != 0 {
+			require.Equal(t, original, ch.OwnedApprovedAt)
+		}
+		original = ch.OwnedApprovedAt
+		assert.True(t, ch.OwnedRouteMatches("old-group", "old-model"))
+		assert.Equal(t, "existing", ch.Key)
+		for _, id := range []int{draft.Id, platform.Id} {
+			ch, err := GetChannelById(id, true)
+			require.NoError(t, err)
+			assert.Zero(t, ch.OwnedApprovedAt)
+		}
+	}
+}
+
+func TestBulkMetadataRemovalCannotChangeApprovedSupplier(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	common.MemoryCacheEnabled = false
+	db := DB
+	require.NoError(t, db.AutoMigrate(&Option{}, &Model{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&Model{}, &Option{})) })
+	meta := Model{ModelName: "approved-model", NameRule: NameRuleExact}
+	require.NoError(t, db.Create(&meta).Error)
+	platform := Channel{Name: "platform", Models: "approved-model,other", Key: "platform", Group: "market", Status: common.ChannelStatusEnabled}
+	owned := Channel{OwnerUserID: 21, OwnedApprovedAt: 123, Name: "frozen", Models: "approved-model,second", Group: "market", Weight: common.GetPointer(uint(1)), Key: "supplier", Status: common.ChannelStatusEnabled}
+	for _, ch := range []*Channel{&platform, &owned} {
+		require.NoError(t, ch.Insert())
+	}
+	_, err := DeleteModelMetadata([]int{meta.Id}, true, false)
+	require.ErrorContains(t, err, "individual channel editor")
+	for _, ch := range []*Channel{&platform, &owned} {
+		stored, err := GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, ch.Models, stored.Models)
+		assert.True(t, IsChannelEnabledForGroupModel("market", "approved-model", ch.Id))
+	}
+	require.NoError(t, db.Take(&meta, meta.Id).Error)
 }

@@ -124,7 +124,7 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		}
 		if _, statusChanged := updates["status"]; statusChanged {
 			return tx.Model(&Ability{}).Where("channel_id = ?", channelID).
-				Update("enabled", channel.Status == common.ChannelStatusEnabled).Error
+				Update("enabled", channel.routingEnabled()).Error
 		}
 		return nil
 	})

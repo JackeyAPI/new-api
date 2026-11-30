@@ -30,8 +30,10 @@ import { channelSchema } from '../../types'
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
   channelFormSchema,
+  supplierChannelPatch,
   transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
+  transformFormDataToUpdatePayload,
 } from '../channel-form'
 import {
   getChannelPluginExtensions,
@@ -53,6 +55,46 @@ function newAPIForm(baseUrl: string) {
 }
 
 describe('New API channel', () => {
+  test('preserves an unassigned supplier group through platform editing', () => {
+    const record = channelSchema.parse({
+      id: 11,
+      owner_user_id: 9,
+      name: 'Supplier',
+      type: 1,
+      key: '',
+      status: 2,
+      created_time: 1,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+      models: 'model-a',
+      group: '',
+      weight: 0,
+      base_url: 'https://example.com',
+    })
+    const draft = transformChannelToFormDefaults(record)
+    expect(draft.group).toEqual([])
+    expect(channelFormSchema.safeParse(draft).success).toBe(true)
+    const patch = transformFormDataToUpdatePayload(draft, record.id)
+    expect(patch.group).toBe('')
+    expect(patch).not.toHaveProperty('owner_user_id')
+    expect(
+      supplierChannelPatch({ ...draft, remark: 'revised' }, draft, record.id)
+    ).toEqual({ id: record.id, remark: 'revised' })
+    expect(
+      supplierChannelPatch({ ...draft, key: 'rotated' }, draft, record.id)
+    ).toEqual({
+      id: record.id,
+      key: 'rotated',
+      base_url: 'https://example.com',
+      type: 1,
+    })
+
+    expect(
+      channelFormSchema.safeParse({ ...draft, owner_user_id: 0 }).success
+    ).toBe(false)
+  })
+
   test('registers selection, ordering, model discovery, and icon metadata', () => {
     const option = CHANNEL_TYPE_OPTIONS.find(
       (item) => item.value === CHANNEL_TYPE_NEW_API

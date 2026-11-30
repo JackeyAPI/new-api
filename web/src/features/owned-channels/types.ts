@@ -16,7 +16,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+export type DisableReason =
+  | 'authorization'
+  | 'rate_limit'
+  | 'billing'
+  | 'no_keys'
+  | 'upstream'
+  | 'unknown'
 export type OwnedChannel = {
+  owned_approved_at: number
+  service_state: 'pending' | 'ready' | 'paused' | 'automatic' | 'blocked'
+  status_at?: number
+  disable_reason?: DisableReason
+  last_call_at: number | null
+  activity_available: boolean
+  model_mapping?: Record<string, string>
   id: number
   name: string
   type: number
@@ -45,13 +59,38 @@ export type ChannelConsumption = {
   upstream_request_id: string | null
 }
 
+export type ChannelStatementLine = {
+  day: string
+  model_name: string
+  records: string
+  prompt_tokens: string
+  completion_tokens: string
+  cache_read_tokens: string | null
+  cache_creation_tokens: string | null
+}
+
+export type StatementCursor = {
+  cursor: number
+  until: number
+  batch_size?: number
+}
+export type ChannelStatementPage = {
+  items: ChannelStatementLine[]
+  batch_size?: number
+  next: number
+  until: number
+}
+
 export type ConsumptionFilters = {
+  upstream_request_id?: string
   start_timestamp?: number
   end_timestamp?: number
   model_name?: string
 }
 
 export type OwnedKey = {
+  disabled_at?: number
+  disable_reason?: DisableReason
   id: string
   hint: string
   status: number

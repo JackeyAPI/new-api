@@ -1,33 +1,106 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 type ownedChannelSummary struct {
-	BaseURL         string `json:"base_url" gorm:"column:base_url"`
-	PlatformBlocked bool   `json:"platform_blocked"`
-	Id              int    `json:"id"`
-	Name            string `json:"name"`
-	Type            int    `json:"type"`
-	Status          int    `json:"status"`
-	Models          string `json:"models"`
-	Remark          string `json:"remark"`
+	OwnedApprovedAt   int64             `json:"owned_approved_at"`
+	ServiceState      string            `json:"service_state"`
+	DisableReason     string            `json:"disable_reason,omitempty"`
+	StatusAt          int64             `json:"status_at,omitempty"`
+	ModelMapping      map[string]string `json:"model_mapping,omitempty"`
+	LastCallAt        *int64            `json:"last_call_at"`
+	ActivityAvailable bool              `json:"activity_available"`
+	BaseURL           string            `json:"base_url"`
+	PlatformBlocked   bool              `json:"platform_blocked"`
+	Id                int               `json:"id"`
+	Name              string            `json:"name"`
+	Type              int               `json:"type"`
+	Status            int               `json:"status"`
+	Models            string            `json:"models"`
+	Remark            string            `json:"remark"`
+}
+
+// Only fixed categories cross the supplier boundary. Upstream error strings
+// can contain credentials, customer data and private URLs.
+func safeOwnedDisableReason(reason string) string {
+	if reason == model.ChannelStatusReasonAllKeysDisabled {
+		return "no_keys"
+	}
+	code, _, _ := strings.Cut(strings.TrimPrefix(reason, "status_code="), ",")
+	switch strings.TrimSpace(code) {
+	case "401", "403":
+		return "authorization"
+	case "429":
+		return "rate_limit"
+	case "402":
+		return "billing"
+	case "500", "502", "503", "504":
+		return "upstream"
+	}
+	return "unknown"
+}
+
+func summarizeOwned(ch *model.Channel) ownedChannelSummary {
+	row := ownedChannelSummary{Id: ch.Id, Name: ch.Name, Type: ch.Type, Status: ch.Status, Models: ch.Models,
+		PlatformBlocked: ch.PlatformBlocked, OwnedApprovedAt: ch.OwnedApprovedAt, ServiceState: "pending"}
+	if ch.Remark != nil {
+		row.Remark = *ch.Remark
+	}
+	if ch.BaseURL != nil {
+		if _, err := service.OwnedChannelOrigin(*ch.BaseURL); err == nil {
+			row.BaseURL = *ch.BaseURL
+		}
+	}
+	info := ch.GetOtherInfo()
+	reason, _ := info["status_reason"].(string)
+	switch {
+	case ch.PlatformBlocked:
+		row.ServiceState = "blocked"
+	case ch.Status == common.ChannelStatusAutoDisabled:
+		row.ServiceState = "automatic"
+		row.DisableReason = safeOwnedDisableReason(reason)
+	case ch.Status == common.ChannelStatusManuallyDisabled && (reason == "manual operation" || ch.OwnedApprovedAt > 0):
+		row.ServiceState = "paused"
+	case ch.Status == common.ChannelStatusEnabled && ch.HasOwnedRouteAssignment() && ch.OwnedApprovedAt > 0 && len(ch.GetModels()) > 0:
+		row.ServiceState = "ready"
+	}
+	if ts, ok := info["status_time"].(float64); ok {
+		row.StatusAt = int64(ts)
+	}
+	if raw := ch.GetModelMapping(); raw != "" && raw != "{}" {
+		mapping := map[string]string{}
+		if common.UnmarshalJsonStr(raw, &mapping) != nil {
+			return row
+		}
+		row.ModelMapping = map[string]string{}
+		for _, name := range ch.GetModels() {
+			target, _, err := helper.ResolveChannelModel(mapping, name)
+			if err == nil && target != name {
+				row.ModelMapping[name] = target
+			}
+		}
+	}
+	return row
 }
 
 func GetOwnedChannels(c *gin.Context) {
 	page := ownedChannelPage(c)
-	channels := make([]ownedChannelSummary, 0)
+	var stored []model.Channel
 	query := model.DB.WithContext(c.Request.Context()).Model(&model.Channel{}).
 		Where("owner_user_id = ?", c.GetInt("id"))
 	if name := strings.TrimSpace(c.Query("name")); name != "" {
@@ -39,15 +112,26 @@ func GetOwnedChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := query.Select("id", "name", "type", "status", "models", "remark", "base_url", "platform_blocked").
-		Order("id desc").Offset(page.GetStartIdx()).Limit(page.GetPageSize()).Find(&channels).Error; err != nil {
+	if err := query.Select("id", "name", "type", "status", "models", "remark", "base_url", "platform_blocked", "owned_approved_at", "owner_user_id", "group", "weight", "model_mapping", "other_info").
+		Order("id desc").Offset(page.GetStartIdx()).Limit(page.GetPageSize()).Find(&stored).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	for i := range channels {
-		if _, err := service.OwnedChannelOrigin(channels[i].BaseURL); err != nil {
-			channels[i].BaseURL = ""
+	ids := make([]int, 0, len(stored))
+	for _, ch := range stored {
+		ids = append(ids, ch.Id)
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	times, activityErr := model.LatestOwnedChannelCalls(ctx, ids)
+	channels := make([]ownedChannelSummary, 0, len(stored))
+	for i := range stored {
+		row := summarizeOwned(&stored[i])
+		row.ActivityAvailable = activityErr == nil
+		if ts, ok := times[row.Id]; ok {
+			row.LastCallAt = &ts
 		}
+		channels = append(channels, row)
 	}
 	page.SetTotal(int(total))
 	page.SetItems(channels)

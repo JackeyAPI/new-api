@@ -162,4 +162,9 @@ describe('usage log CSV export', () => {
       toCsvLine(['=HYPERLINK("x")', '-12.5', '+cmd', 'a"b', 'two\nlines'])
     ).toBe(`"'=HYPERLINK(""x"")","-12.5","'+cmd","a""b","two\nlines"\r\n`)
   })
+  test('spreadsheet formula markers after whitespace and at full width remain text', () => {
+    expect(
+      toCsvLine(['  =1+1', '＠name', '\ntext', '  ordinary', '-12.5'])
+    ).toBe(`"'  =1+1","'＠name","'\ntext","  ordinary","-12.5"\r\n`)
+  })
 })

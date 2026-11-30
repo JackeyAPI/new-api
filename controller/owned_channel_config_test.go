@@ -1,9 +1,12 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -18,7 +21,11 @@ import (
 	"gorm.io/gorm"
 )
 
-func ownedConfigFixture(t *testing.T) (*gorm.DB, *gin.Engine) {
+type admissionTestTransport func(*http.Request) (*http.Response, error)
+
+func (rt admissionTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
+func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gin.Engine) {
 	t.Helper()
 	db := setupManageUserTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.AuditLog{}, &model.SystemTask{}))
@@ -26,7 +33,14 @@ func ownedConfigFixture(t *testing.T) (*gorm.DB, *gin.Engine) {
 		require.NoError(t, db.Create(&model.User{Id: owner, AffCode: strconv.Itoa(owner), Username: fmt.Sprintf("channel-owner-%d", owner), Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
 	}
 	router := gin.New()
+	var upstream http.RoundTripper = admissionTestTransport(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`))}, nil
+	})
+	if len(probe) > 0 {
+		upstream = probe[0]
+	}
 	router.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), OwnedProbeTransportKey{}, upstream))
 		id, _ := strconv.Atoi(c.GetHeader("test-owner"))
 		c.Set("id", id)
 		c.Set("role", common.RoleChannelAdminUser)
@@ -362,4 +376,45 @@ func TestOwnedPlatformDeleteRetainsTerminalAudit(t *testing.T) {
 		assert.Equal(t, json.RawMessage("null"), history[0].Other.RootInfo["after"])
 		assert.NotEmpty(t, history[0].Other.RootInfo["before"])
 	}
+}
+
+func TestOwnedAdmissionRejectsUnverifiedAndStaleCandidates(t *testing.T) {
+	var duringProbe func()
+	var upstreamStatus = http.StatusUnauthorized
+	db, router := ownedConfigFixture(t, admissionTestTransport(func(req *http.Request) (*http.Response, error) {
+		if duringProbe != nil {
+			duringProbe()
+		}
+		return &http.Response{StatusCode: upstreamStatus, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`))}, nil
+	}))
+	router.PUT("/platform", func(c *gin.Context) { c.Set("role", common.RoleRootUser); UpdateChannel(c) })
+	require.Contains(t, ownedConfigRequest(router, "POST", "/", 21, `{"name":"draft","keys":"first","models":"model-a","base_url":"https://1.1.1.1"}`).Body.String(), `"success":true`)
+	var ch model.Channel
+	require.NoError(t, db.Where("name = ?", "draft").Take(&ch).Error)
+	approve := fmt.Sprintf(`{"id":%d,"group":"production","weight":5}`, ch.Id)
+	submit := func(body string, ok bool) {
+		t.Helper()
+		require.Contains(t, ownedConfigRequest(router, "PUT", "/platform", 21, body).Body.String(), fmt.Sprintf(`"success":%t`, ok))
+	}
+	submit(approve, false)
+	upstreamStatus = http.StatusOK
+	duringProbe = func() {
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", "concurrent-rotation").Error)
+	}
+	submit(approve, false)
+	require.NoError(t, db.Take(&ch, ch.Id).Error)
+	assert.Zero(t, ch.OwnedApprovedAt)
+	assert.Empty(t, ch.Group)
+	assert.Equal(t, "concurrent-rotation", ch.Key)
+	duringProbe = nil
+	submit(approve, true)
+	require.NoError(t, db.Take(&ch, ch.Id).Error)
+	approvedAt := ch.OwnedApprovedAt
+	require.Positive(t, approvedAt)
+	submit(fmt.Sprintf(`{"id":%d,"group":"","weight":0}`, ch.Id), true)
+	require.NoError(t, db.Take(&ch, ch.Id).Error)
+	assert.Equal(t, approvedAt, ch.OwnedApprovedAt)
+	path := "/" + strconv.Itoa(ch.Id)
+	require.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"models":"not-approved"}`).Body.String(), `"success":false`)
+	require.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"name":"also-locked"}`).Body.String(), `"success":false`)
 }
