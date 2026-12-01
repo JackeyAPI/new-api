@@ -17,14 +17,19 @@ type ChannelConsumptionRow struct {
 	ModelName           string  `json:"model_name"`
 	PromptTokens        int     `json:"prompt_tokens"`
 	CompletionTokens    int     `json:"completion_tokens"`
+	IsStream            bool    `json:"is_stream"`
+	UseTime             int     `json:"use_time"`
+	FirstResponseTime   *int64  `json:"frt" gorm:"column:frt"`
+	ReasoningTokens     *int64  `json:"reasoning_tokens"`
 	CacheReadTokens     *int64  `json:"cache_read_tokens"`
 	CacheCreationTokens *int64  `json:"cache_creation_tokens"`
+	RequestID           *string `json:"request_id" gorm:"column:request_id"`
 	UpstreamRequestID   *string `json:"upstream_request_id" gorm:"column:upstream_request_id"`
 }
 
 // Project only nonnegative integer counters. A missing, malformed or out-of-range
 // upstream value must never silently become zero in a supplier statement.
-func ownedCacheTokenColumn(key string) string {
+func ownedLogCounterColumn(key string) string {
 	switch common.LogDatabaseType() {
 	case common.DatabaseTypePostgreSQL:
 		raw := "(NULLIF(other, '')::jsonb ->> '" + key + "')"
@@ -76,8 +81,9 @@ func FindOwnedChannelConsumption(ctx context.Context, channelID int, start, end 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	base := "created_at, model_name, prompt_tokens, completion_tokens, NULLIF(upstream_request_id, '') AS upstream_request_id"
-	projection := base + ", " + ownedCacheTokenColumn("cache_tokens") + " AS cache_read_tokens, COALESCE(" + ownedCacheTokenColumn("cache_write_tokens") + ", " + ownedCacheTokenColumn("cache_creation_tokens") + ") AS cache_creation_tokens"
+	base := "created_at, model_name, prompt_tokens, completion_tokens, is_stream, use_time, NULLIF(request_id, '') AS request_id, NULLIF(upstream_request_id, '') AS upstream_request_id"
+	projection := base + ", " + ownedLogCounterColumn("cache_tokens") + " AS cache_read_tokens, COALESCE(" + ownedLogCounterColumn("cache_write_tokens") + ", " + ownedLogCounterColumn("cache_creation_tokens") + ") AS cache_creation_tokens, " +
+		ownedLogCounterColumn("frt") + " AS frt, " + ownedLogCounterColumn("reasoning_tokens") + " AS reasoning_tokens"
 	page := query.Order(order).Limit(min(limit, total-offset)).Offset(offset)
 	err := page.Session(&gorm.Session{}).Select(projection).Scan(&rows).Error
 	if err != nil && ctx.Err() == nil && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -108,19 +114,21 @@ func ownedLegacyConsumptionPage(page *gorm.DB, base string) ([]ChannelConsumptio
 	rows := make([]ChannelConsumptionRow, len(legacy))
 	for i, row := range legacy {
 		rows[i] = row.ChannelConsumptionRow
-		rows[i].CacheReadTokens, rows[i].CacheCreationTokens = legacyCacheCounters(row.Metadata)
+		applyLegacyConsumptionCounters(&rows[i], row.Metadata)
 	}
 	return rows, nil
 }
 
-func legacyCacheCounters(metadata *string) (*int64, *int64) {
+func applyLegacyConsumptionCounters(row *ChannelConsumptionRow, metadata *string) {
 	var counters struct {
 		Read     json.RawMessage `json:"cache_tokens"`
 		Write    json.RawMessage `json:"cache_write_tokens"`
 		Creation json.RawMessage `json:"cache_creation_tokens"`
+		FRT      json.RawMessage `json:"frt"`
+		Thinking json.RawMessage `json:"reasoning_tokens"`
 	}
 	if metadata == nil || common.UnmarshalJsonStr(*metadata, &counters) != nil {
-		return nil, nil
+		return
 	}
 	parse := func(raw json.RawMessage) *int64 {
 		n, err := strconv.ParseInt(string(raw), 10, 64)
@@ -133,5 +141,12 @@ func legacyCacheCounters(metadata *string) (*int64, *int64) {
 	if write == nil {
 		write = parse(counters.Creation)
 	}
-	return parse(counters.Read), write
+	row.CacheReadTokens, row.CacheCreationTokens = parse(counters.Read), write
+	row.FirstResponseTime, row.ReasoningTokens = parse(counters.FRT), parse(counters.Thinking)
+}
+
+func legacyCacheCounters(metadata *string) (*int64, *int64) {
+	var row ChannelConsumptionRow
+	applyLegacyConsumptionCounters(&row, metadata)
+	return row.CacheReadTokens, row.CacheCreationTokens
 }

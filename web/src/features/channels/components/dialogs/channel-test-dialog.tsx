@@ -77,6 +77,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { testOwnedChannel } from '@/features/owned-channels/api'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -103,7 +104,11 @@ type ChannelTestDialogProps = {
 }
 
 type ChannelTestDialogContentProps = ChannelTestDialogProps & {
-  currentRow: Channel
+  currentRow: Pick<
+    Channel,
+    'id' | 'name' | 'type' | 'models' | 'test_model' | 'setting'
+  >
+  owned?: boolean
 }
 
 type ModelRow = {
@@ -342,10 +347,17 @@ export function ChannelTestDialog({
   )
 }
 
+export function OwnedChannelTestDialog(
+  props: Omit<ChannelTestDialogContentProps, 'owned'>
+) {
+  return <ChannelTestDialogContent {...props} owned />
+}
+
 function ChannelTestDialogContent({
   open,
   onOpenChange,
   currentRow,
+  owned = false,
 }: ChannelTestDialogContentProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -566,13 +578,14 @@ function ChannelTestDialogContent({
 
   const refreshChannelLists = useCallback(
     (patch?: ChannelTestCachePatch) => {
+      if (owned) return
       updateChannelTestCache(patch)
       void queryClient
         .invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         .then(() => updateChannelTestCache(patch))
         .catch(() => undefined)
     },
-    [queryClient, updateChannelTestCache]
+    [owned, queryClient, updateChannelTestCache]
   )
 
   const testSingleModel = useCallback(
@@ -588,6 +601,18 @@ function ChannelTestDialogContent({
       let finalResult: TestResult | undefined
 
       try {
+        if (owned) {
+          const [result] = await testOwnedChannel(currentRow.id, [model])
+          if (!result) throw new Error(t('Test failed'))
+          finalResult = {
+            status: result.error ? 'error' : 'success',
+            responseTime: Math.round(result.time * 1000),
+            completedAt: Date.now(),
+            error: result.error,
+          }
+          updateTestResult(model, finalResult)
+          return finalResult
+        }
         await handleTestChannel(
           currentRow.id,
           {
@@ -631,6 +656,7 @@ function ChannelTestDialogContent({
     },
     [
       currentRow,
+      owned,
       endpointType,
       effectiveStreamTest,
       markModelTesting,
@@ -693,9 +719,37 @@ function ChannelTestDialogContent({
           })
         }
 
+        if (owned) {
+          for (const model of uniqueModels) {
+            updateTestResult(model, { status: 'testing' })
+          }
+          try {
+            const batch = await testOwnedChannel(currentChannelId, uniqueModels)
+            const byModel = new Map(batch.map((entry) => [entry.model, entry]))
+            for (const model of uniqueModels) {
+              const entry = byModel.get(model)
+              const result: TestResult = entry
+                ? {
+                    status: entry.error ? 'error' : 'success',
+                    responseTime: Math.round(entry.time * 1000),
+                    completedAt: Date.now(),
+                    error: entry.error,
+                  }
+                : createFallbackResult()
+              updateTestResult(model, result)
+              recordBatchResult(result)
+            }
+          } catch (error) {
+            for (const model of uniqueModels) {
+              const failure = createFallbackResult(error)
+              updateTestResult(model, failure)
+              recordBatchResult(failure)
+            }
+          }
+        }
         for (
           let startIndex = 0;
-          startIndex < uniqueModels.length;
+          !owned && startIndex < uniqueModels.length;
           startIndex += BATCH_TEST_CONCURRENCY
         ) {
           if (batchStopRequestedRef.current) {
@@ -779,6 +833,8 @@ function ChannelTestDialogContent({
       }
     },
     [
+      currentChannelId,
+      owned,
       dismissBatchProgressToast,
       refreshChannelLists,
       t,
@@ -798,6 +854,7 @@ function ChannelTestDialogContent({
   }, [successModels])
 
   const handleDeleteFailedModels = useCallback(async () => {
+    if (owned) return
     const failed = models.filter(
       (model) => testResults[model]?.status === 'error'
     )
@@ -843,7 +900,7 @@ function ChannelTestDialogContent({
     } finally {
       setIsDeletingFailed(false)
     }
-  }, [currentRow.id, models, refreshChannelLists, t, testResults])
+  }, [currentRow.id, models, owned, refreshChannelLists, t, testResults])
 
   const handleClose = useCallback(() => {
     resetState()
@@ -864,6 +921,9 @@ function ChannelTestDialogContent({
   const testAllButtonLabel = isFilteringModels
     ? t('Test {{count}} matching models', { count: filteredModels.length })
     : t('Test all {{count}} models', { count: filteredModels.length })
+  let runningBatchLabel = t('Stop testing')
+  if (owned) runningBatchLabel = t('Testing...')
+  else if (isBatchStopRequested) runningBatchLabel = t('Stopping...')
 
   const columns = useMemo<ColumnDef<ModelRow>[]>(
     () => [
@@ -1022,41 +1082,49 @@ function ChannelTestDialogContent({
         }
       >
         <div className='max-h-[78vh] space-y-4 overflow-y-auto py-4 pr-1'>
-          <div className='grid gap-4 md:grid-cols-2'>
-            <div className='grid gap-2'>
-              <Label htmlFor='endpoint-type'>{t('Endpoint Type')}</Label>
-              <Combobox
-                options={endpointSelectItems}
-                value={endpointType}
-                onValueChange={handleEndpointTypeChange}
-                id='endpoint-type'
-                className='w-full min-w-0'
-                placeholder={t('Auto detect (default)')}
-              />
-              <p className='text-muted-foreground text-xs'>
-                {t(
-                  'Override the endpoint used for testing. Leave empty to auto detect.'
-                )}
-              </p>
-            </div>
-            <div className='grid gap-2'>
-              <Label htmlFor='stream-toggle'>{t('Stream Mode')}</Label>
-              <div className='flex items-center gap-2'>
-                <Switch
-                  id='stream-toggle'
-                  checked={effectiveStreamTest}
-                  onCheckedChange={setIsStreamTest}
-                  disabled={streamDisabled}
+          {owned ? (
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Send a short upstream request for each enabled key and model. Tests are excluded from usage statements.'
+              )}
+            </p>
+          ) : (
+            <div className='grid gap-4 md:grid-cols-2'>
+              <div className='grid gap-2'>
+                <Label htmlFor='endpoint-type'>{t('Endpoint Type')}</Label>
+                <Combobox
+                  options={endpointSelectItems}
+                  value={endpointType}
+                  onValueChange={handleEndpointTypeChange}
+                  id='endpoint-type'
+                  className='w-full min-w-0'
+                  placeholder={t('Auto detect (default)')}
                 />
-                <span className='text-sm'>
-                  {effectiveStreamTest ? t('Enabled') : t('Disabled')}
-                </span>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Override the endpoint used for testing. Leave empty to auto detect.'
+                  )}
+                </p>
               </div>
-              <p className='text-muted-foreground text-xs'>
-                {t('Enable streaming mode for the test request.')}
-              </p>
+              <div className='grid gap-2'>
+                <Label htmlFor='stream-toggle'>{t('Stream Mode')}</Label>
+                <div className='flex items-center gap-2'>
+                  <Switch
+                    id='stream-toggle'
+                    checked={effectiveStreamTest}
+                    onCheckedChange={setIsStreamTest}
+                    disabled={streamDisabled}
+                  />
+                  <span className='text-sm'>
+                    {effectiveStreamTest ? t('Enabled') : t('Disabled')}
+                  </span>
+                </div>
+                <p className='text-muted-foreground text-xs'>
+                  {t('Enable streaming mode for the test request.')}
+                </p>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className='space-y-3 max-sm:has-[div[role="toolbar"]]:pb-16'>
             <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
@@ -1071,11 +1139,9 @@ function ChannelTestDialogContent({
                       variant='outline'
                       size='sm'
                       onClick={handleStopBatchTest}
-                      disabled={isBatchStopRequested}
+                      disabled={owned || isBatchStopRequested}
                     >
-                      {isBatchStopRequested
-                        ? t('Stopping...')
-                        : t('Stop testing')}
+                      {runningBatchLabel}
                     </Button>
                   ) : (
                     <>
@@ -1098,7 +1164,7 @@ function ChannelTestDialogContent({
                           })}
                         </Button>
                       )}
-                      {failedModels.length > 0 && (
+                      {!owned && failedModels.length > 0 && (
                         <Button
                           variant='outline'
                           size='sm'
@@ -1164,7 +1230,10 @@ function ChannelTestDialogContent({
               <DataTablePagination table={table} />
             </div>
 
-            <TestModelsBulkActions table={table} />
+            <TestModelsBulkActions
+              table={table}
+              onTest={owned && !isAnyTesting ? handleBatchTest : undefined}
+            />
           </div>
         </div>
       </Dialog>
@@ -1397,7 +1466,13 @@ function FailureDetailsSheet({
   )
 }
 
-function TestModelsBulkActions({ table }: { table: TanStackTable<ModelRow> }) {
+function TestModelsBulkActions({
+  table,
+  onTest,
+}: {
+  table: TanStackTable<ModelRow>
+  onTest?: (models: string[]) => void
+}) {
   const { t } = useTranslation()
   const { copyToClipboard } = useCopyToClipboard()
   const selectedRows = table.getFilteredSelectedRowModel().rows
@@ -1410,6 +1485,12 @@ function TestModelsBulkActions({ table }: { table: TanStackTable<ModelRow> }) {
 
   return (
     <BulkActionsToolbar table={table} entityName='model'>
+      {onTest && (
+        <Button size='sm' onClick={() => onTest(selectedModels)}>
+          <Gauge data-icon='inline-start' />
+          {t('Test Connection')}
+        </Button>
+      )}
       <Tooltip>
         <TooltipTrigger
           render={

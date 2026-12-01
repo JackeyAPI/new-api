@@ -88,6 +88,8 @@ import {
   ADVANCED_CUSTOM_MODEL_LIST_PATH,
   ADVANCED_CUSTOM_TEMPLATE_OPTIONS,
   type AdvancedCustomAuthMode,
+  OWNED_ADVANCED_FORWARDING_PATHS,
+  validateOwnedAdvancedCustomConfig,
   buildAdvancedCustomAuth,
   createAdvancedCustomConfig,
   createAdvancedCustomManagementRoute,
@@ -125,6 +127,7 @@ type AdvancedCustomEditorDialogProps = {
   value: string
   onOpenChange: (open: boolean) => void
   onSave: (value: string) => void
+  owned?: boolean
 }
 
 type AdvancedCustomEditorTab = 'forwarding' | 'models' | 'balance' | 'json'
@@ -258,6 +261,7 @@ export function AdvancedCustomEditorDialog({
   value,
   onOpenChange,
   onSave,
+  owned = false,
 }: AdvancedCustomEditorDialogProps) {
   const { t } = useTranslation()
   const routeKeyCounterRef = useRef(0)
@@ -325,13 +329,17 @@ export function AdvancedCustomEditorDialog({
       ADVANCED_CUSTOM_INCOMING_PATH_OPTIONS.filter(
         (option) =>
           !isAdvancedCustomManagementPath(option.value) &&
+          (!owned || OWNED_ADVANCED_FORWARDING_PATHS.has(option.value)) &&
           !usedIncomingPaths.has(option.value)
       ),
-    [usedIncomingPaths]
+    [owned, usedIncomingPaths]
   )
+  const validate = owned
+    ? validateOwnedAdvancedCustomConfig
+    : validateAdvancedCustomConfig
   const validationError = useMemo(
-    () => validateAdvancedCustomConfig(normalizedConfig),
-    [normalizedConfig]
+    () => validate(normalizedConfig),
+    [validate, normalizedConfig]
   )
   const canFixCatchAllOrder =
     validationError?.message === catchAllOrderErrorMessage
@@ -589,7 +597,7 @@ export function AdvancedCustomEditorDialog({
       return null
     }
 
-    const error = validateAdvancedCustomConfig(parsed)
+    const error = validate(parsed)
     if (error) {
       setJsonError(t(error.message))
       return null
@@ -679,7 +687,11 @@ export function AdvancedCustomEditorDialog({
       open={open}
       onOpenChange={onOpenChange}
       title={t('Advanced Custom Routes')}
-      description={t('Advanced Custom')}
+      description={t(
+        owned
+          ? 'Use native forwarding and paths on the channel Base URL. Authenticate with the channel API key.'
+          : 'Advanced Custom'
+      )}
       contentClassName='flex max-h-[min(90dvh,var(--dialog-available-height))] flex-col gap-0 p-0 sm:max-w-5xl'
       headerClassName='border-b px-6 py-4'
       footerClassName='border-t px-6 py-4'
@@ -719,13 +731,15 @@ export function AdvancedCustomEditorDialog({
                 {modelListRoute ? t('Configured') : t('Not configured')}
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value='balance'>
-              <CircleDollarSign className='size-4' aria-hidden='true' />
-              {t('Balance Query')}
-              <Badge variant='outline'>
-                {balanceRoute ? t('Configured') : t('Not configured')}
-              </Badge>
-            </TabsTrigger>
+            {!owned && (
+              <TabsTrigger value='balance'>
+                <CircleDollarSign className='size-4' aria-hidden='true' />
+                {t('Balance Query')}
+                <Badge variant='outline'>
+                  {balanceRoute ? t('Configured') : t('Not configured')}
+                </Badge>
+              </TabsTrigger>
+            )}
             <TabsTrigger value='json'>
               <Code2 className='size-4' aria-hidden='true' />
               {t('Full JSON')}
@@ -752,25 +766,27 @@ export function AdvancedCustomEditorDialog({
                 className='w-full'
                 placeholder={t('Add route')}
               />
-              <Select
-                value={null}
-                onValueChange={(value) => {
-                  if (typeof value === 'string') selectTemplate(value)
-                }}
-              >
-                <SelectTrigger size='sm'>
-                  <SelectValue placeholder={t('Add template')} />
-                </SelectTrigger>
-                <SelectContent align='end' alignItemWithTrigger={false}>
-                  <SelectGroup>
-                    {ADVANCED_CUSTOM_TEMPLATE_OPTIONS.map((template) => (
-                      <SelectItem key={template.value} value={template.value}>
-                        {t(template.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
+              {!owned && (
+                <Select
+                  value={null}
+                  onValueChange={(value) => {
+                    if (typeof value === 'string') selectTemplate(value)
+                  }}
+                >
+                  <SelectTrigger size='sm'>
+                    <SelectValue placeholder={t('Add template')} />
+                  </SelectTrigger>
+                  <SelectContent align='end' alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {ADVANCED_CUSTOM_TEMPLATE_OPTIONS.map((template) => (
+                        <SelectItem key={template.value} value={template.value}>
+                          {t(template.label)}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              )}
               <Button
                 type='button'
                 variant='outline'
@@ -875,6 +891,7 @@ export function AdvancedCustomEditorDialog({
                 <CollapsibleContent className='border-t'>
                   <RouteGroupEditor
                     group={routeGroup}
+                    owned={owned}
                     usedIncomingPaths={usedIncomingPaths}
                     validationError={validationError}
                     hideHeader
@@ -900,6 +917,7 @@ export function AdvancedCustomEditorDialog({
         <TabsContent value='models' className='p-4'>
           <ManagementRouteEditor
             route={modelListRoute}
+            owned={owned}
             path={ADVANCED_CUSTOM_MODEL_LIST_PATH}
             title={ADVANCED_CUSTOM_MODEL_LIST_LABEL}
             description={t(
@@ -917,26 +935,27 @@ export function AdvancedCustomEditorDialog({
           />
         </TabsContent>
 
-        <TabsContent value='balance' className='p-4'>
-          <ManagementRouteEditor
-            route={balanceRoute}
-            path={ADVANCED_CUSTOM_BALANCE_PATH}
-            title={ADVANCED_CUSTOM_BALANCE_LABEL}
-            description={t(
-              'This route is used only by channel management to query the upstream balance.'
-            )}
-            onChange={(route) =>
-              setConfig((current) =>
-                replaceAdvancedCustomManagementRoute(
-                  current,
-                  ADVANCED_CUSTOM_BALANCE_PATH,
-                  route
+        {!owned && (
+          <TabsContent value='balance' className='p-4'>
+            <ManagementRouteEditor
+              route={balanceRoute}
+              path={ADVANCED_CUSTOM_BALANCE_PATH}
+              title={ADVANCED_CUSTOM_BALANCE_LABEL}
+              description={t(
+                'This route is used only by channel management to query the upstream balance.'
+              )}
+              onChange={(route) =>
+                setConfig((current) =>
+                  replaceAdvancedCustomManagementRoute(
+                    current,
+                    ADVANCED_CUSTOM_BALANCE_PATH,
+                    route
+                  )
                 )
-              )
-            }
-          />
-        </TabsContent>
-
+              }
+            />
+          </TabsContent>
+        )}
         <TabsContent value='json' className='p-4'>
           <JsonCodeEditor
             value={jsonText}
@@ -981,8 +1000,10 @@ function ManagementRouteEditor({
   path,
   title,
   description,
+  owned = false,
   onChange,
 }: {
+  owned?: boolean
   route: AdvancedCustomRoute | undefined
   path: string
   title: string
@@ -1081,7 +1102,12 @@ function ManagementRouteEditor({
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
               <SelectGroup>
-                {ADVANCED_CUSTOM_AUTH_MODE_OPTIONS.map((option) => (
+                {ADVANCED_CUSTOM_AUTH_MODE_OPTIONS.filter(
+                  (option) =>
+                    !owned ||
+                    option.value === 'default' ||
+                    option.value === 'header'
+                ).map((option) => (
                   <SelectItem key={option.value} value={option.value}>
                     {t(option.label)}
                   </SelectItem>
@@ -1114,7 +1140,11 @@ function ManagementRouteEditor({
         ) : null}
       </div>
       <p className='text-muted-foreground text-xs'>
-        {t(upstreamPathDescriptionKey)}
+        {t(
+          owned
+            ? 'Enter a path on the channel Base URL.'
+            : upstreamPathDescriptionKey
+        )}
       </p>
     </div>
   )
@@ -1125,6 +1155,7 @@ function RouteGroupEditor({
   usedIncomingPaths,
   validationError,
   hideHeader = false,
+  owned = false,
   onAddRoute,
   onIncomingPathChange,
   onMoveRoute,
@@ -1136,6 +1167,7 @@ function RouteGroupEditor({
   usedIncomingPaths: ReadonlySet<string>
   validationError: ReturnType<typeof validateAdvancedCustomConfig>
   hideHeader?: boolean
+  owned?: boolean
   onAddRoute: () => void
   onIncomingPathChange: (incomingPath: string | null) => void
   onMoveRoute: (index: number, direction: -1 | 1) => void
@@ -1280,6 +1312,7 @@ function RouteGroupEditor({
             <RouteEditor
               key={routeRow.routeKey}
               route={routeRow.route}
+              owned={owned}
               index={routeRow.index}
               errorMessage={routeErrorMessage}
               canMoveUp={canMoveUp}
@@ -1300,6 +1333,7 @@ function RouteGroupEditor({
 
 function RouteEditor({
   route,
+  owned = false,
   index,
   errorMessage,
   canMoveUp,
@@ -1312,6 +1346,7 @@ function RouteEditor({
   onRemove,
 }: {
   route: AdvancedCustomRoute
+  owned?: boolean
   index: number
   errorMessage?: string
   canMoveUp: boolean
@@ -1330,8 +1365,11 @@ function RouteEditor({
     route.incoming_path || getDefaultAdvancedCustomIncomingPath(converter)
   const isModelListRoute = incomingPath === ADVANCED_CUSTOM_MODEL_LIST_PATH
   const converterOptions = useMemo(
-    () => getAdvancedCustomConverterOptions(incomingPath),
-    [incomingPath]
+    () =>
+      getAdvancedCustomConverterOptions(incomingPath).filter(
+        (option) => !owned || option.value === 'none'
+      ),
+    [incomingPath, owned]
   )
   const converterTriggerLabel =
     ADVANCED_CUSTOM_CONVERTER_OPTIONS.find(
@@ -1342,7 +1380,7 @@ function RouteEditor({
   const parsedRouteModels = parseAdvancedCustomRouteModels(modelsInputValue)
   const isFallback = !isModelListRoute && parsedRouteModels.length === 0
   const passThroughAllowed =
-    !isModelListRoute && isAdvancedCustomPassThroughAllowed(converter)
+    !owned && !isModelListRoute && isAdvancedCustomPassThroughAllowed(converter)
   const passThroughEnabled =
     passThroughAllowed && route.pass_through_body_enabled === true
 
@@ -1532,7 +1570,11 @@ function RouteEditor({
             )}
           />
           <p className='text-muted-foreground text-xs leading-relaxed lg:hidden'>
-            {t(upstreamPathDescriptionKey)}
+            {t(
+              owned
+                ? 'Enter a path on the channel Base URL.'
+                : upstreamPathDescriptionKey
+            )}
           </p>
         </FieldBlock>
 
@@ -1592,7 +1634,12 @@ function RouteEditor({
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
               <SelectGroup>
-                {ADVANCED_CUSTOM_AUTH_MODE_OPTIONS.map((option) => (
+                {ADVANCED_CUSTOM_AUTH_MODE_OPTIONS.filter(
+                  (option) =>
+                    !owned ||
+                    option.value === 'default' ||
+                    option.value === 'header'
+                ).map((option) => (
                   <SelectItem key={option.value} value={option.value}>
                     {t(option.label)}
                   </SelectItem>

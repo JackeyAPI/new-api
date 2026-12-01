@@ -18,6 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type {
+  OwnedChannel,
+  OwnedChannelConfig,
+  OwnedCloudOptions,
+} from '@/features/owned-channels/types'
+
 import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
@@ -29,6 +35,7 @@ import {
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
+  OWNED_CHANNEL_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
 import type { Channel } from '../types'
@@ -39,6 +46,7 @@ import {
   parseAdvancedCustomConfig,
   stringifyAdvancedCustomConfig,
   validateAdvancedCustomConfig,
+  validateOwnedAdvancedCustomConfig,
 } from './advanced-custom'
 import { readTaskExtendPluginKeys } from './channel-plugin-extensions'
 import { supportsResponsesWebSocket } from './responses-websocket'
@@ -436,6 +444,137 @@ export const channelFormSchema = z
     }
   })
 
+export const ownedChannelFormSchema = z
+  .object({ ...channelFormSchema.shape, models: z.string() })
+  .superRefine((data, ctx) => {
+    if (!data.name.trim() || [...data.name.trim()].length > 100) {
+      addRequiredIssue(ctx, 'name', ERROR_MESSAGES.REQUIRED_NAME)
+    }
+    if (!OWNED_CHANNEL_TYPES.has(data.type)) {
+      addRequiredIssue(
+        ctx,
+        'type',
+        'This channel type does not support self-service key management'
+      )
+    }
+    if (
+      data.type !== 33 &&
+      data.type !== 41 &&
+      !parseOwnedBaseURL(data.base_url)
+    ) {
+      addRequiredIssue(ctx, 'base_url', 'Invalid base URL')
+    }
+    if (data.type === 3 && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?$/.test(data.other?.trim() ?? '')) {
+      addRequiredIssue(ctx, 'other', 'Enter a valid Azure API version')
+    }
+    if (
+      data.type === 3 &&
+      data.azure_responses_version &&
+      !validAzureVersion(data.azure_responses_version)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'azure_responses_version',
+        'Enter a valid Azure API version'
+      )
+    }
+    if (
+      data.type === 41 &&
+      !/^(global|us|eu|[a-z]{2,15}-[a-z0-9]{2,22})$/.test(
+        data.other?.trim() ?? ''
+      )
+    ) {
+      addRequiredIssue(
+        ctx,
+        'other',
+        'Enter a single Vertex AI deployment region'
+      )
+    }
+    if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+      const error = validateOwnedAdvancedCustomConfig(
+        parseAdvancedCustomConfig(data.advanced_custom)
+      )
+      if (error) addRequiredIssue(ctx, 'advanced_custom', error.message)
+    }
+  })
+
+function parseOwnedBaseURL(value: string | undefined): URL | undefined {
+  const address = value?.trim()
+  if (
+    !address?.startsWith('https://') ||
+    address.length > 2048 ||
+    /[\\?#]/.test(address) ||
+    !URL.canParse(address)
+  ) {
+    return
+  }
+  const authority = address.slice('https://'.length).split('/')[0]
+  const url = new URL(address)
+  if (
+    !authority ||
+    authority.includes('@') ||
+    authority.endsWith(':') ||
+    url.port === '0'
+  ) {
+    return
+  }
+  return url
+}
+
+function validAzureVersion(value?: string): boolean {
+  return /^(v1|preview|[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?)$/.test(
+    value?.trim() ?? ''
+  )
+}
+
+type OwnedChannelBinding = Pick<OwnedChannel, 'type' | 'base_url' | 'cloud'>
+type OwnedBindingFields = Pick<
+  ChannelFormValues,
+  | 'type'
+  | 'base_url'
+  | 'other'
+  | 'aws_api_type'
+  | 'aws_key_type'
+  | 'vertex_key_type'
+>
+
+export function changesOwnedUpstream(
+  initial: OwnedChannelBinding,
+  values: OwnedBindingFields
+): boolean {
+  if (initial.type !== values.type) return true
+  if (values.type === 33) {
+    return (
+      initial.cloud?.aws_key_type !== values.aws_key_type ||
+      initial.cloud?.aws_api_type !== values.aws_api_type
+    )
+  }
+  if (values.type === 41) {
+    return (
+      initial.cloud?.vertex_key_type !== values.vertex_key_type ||
+      initial.cloud?.vertex_region !== values.other?.trim()
+    )
+  }
+  return (
+    parseOwnedBaseURL(initial.base_url)?.origin !==
+    parseOwnedBaseURL(values.base_url)?.origin
+  )
+}
+
+export function changesOwnedAddress(
+  initial: OwnedChannelBinding,
+  values: OwnedBindingFields
+): boolean {
+  if (changesOwnedUpstream(initial, values)) return true
+  if (values.type === 33 || values.type === 41) return false
+  const previous = parseOwnedBaseURL(initial.base_url)
+  const candidate = parseOwnedBaseURL(values.base_url)
+  return (
+    previous?.pathname.replace(/\/+$/, '') !==
+    candidate?.pathname.replace(/\/+$/, '')
+  )
+}
+
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
 
 // ============================================================================
@@ -511,6 +650,114 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
 // ============================================================================
 // Transform Functions
 // ============================================================================
+
+export const OWNED_CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
+  ...CHANNEL_FORM_DEFAULT_VALUES,
+  group: [],
+  status: CHANNEL_STATUS.MANUAL_DISABLED,
+}
+
+export function transformOwnedChannelToFormDefaults(
+  channel: OwnedChannel,
+  keyList?: { multi_key: boolean; strategy?: 'random' | 'polling' }
+): ChannelFormValues {
+  return {
+    ...OWNED_CHANNEL_FORM_DEFAULT_VALUES,
+    name: channel.name,
+    type: channel.type,
+    base_url: channel.base_url,
+    models: channel.models,
+    remark: channel.remark,
+    status: channel.status,
+    key_mode: keyList?.multi_key ? 'append' : 'replace',
+    multi_key_type: keyList?.strategy || 'random',
+    advanced_custom: channel.advanced_custom
+      ? stringifyAdvancedCustomConfig(channel.advanced_custom)
+      : '',
+    other: channel.cloud?.azure_version ?? channel.cloud?.vertex_region ?? '',
+    azure_responses_version: channel.cloud?.azure_responses_version ?? '',
+    aws_api_type: channel.cloud?.aws_api_type ?? 'invoke_model',
+    aws_key_type: channel.cloud?.aws_key_type ?? 'ak_sk',
+    vertex_key_type: channel.cloud?.vertex_key_type ?? 'json',
+    vertex_project_id: channel.cloud?.vertex_project_id ?? '',
+    vertex_api_version: channel.cloud?.vertex_api_version ?? 'v1',
+    model_mapping: channel.model_mapping
+      ? JSON.stringify(channel.model_mapping)
+      : '',
+  }
+}
+
+function ownedCloudFormOptions(
+  values: ChannelFormValues
+): OwnedCloudOptions | undefined {
+  switch (values.type) {
+    case 3:
+      return {
+        azure_version: values.other?.trim(),
+        azure_responses_version: values.azure_responses_version?.trim(),
+      }
+    case 33:
+      return {
+        aws_api_type: values.aws_api_type,
+        aws_key_type: values.aws_key_type,
+      }
+    case 41:
+      return {
+        vertex_key_type: values.vertex_key_type,
+        vertex_api_version: values.vertex_api_version,
+        vertex_project_id:
+          values.vertex_key_type === 'api_key'
+            ? values.vertex_project_id?.trim()
+            : undefined,
+        vertex_region: values.other?.trim(),
+      }
+  }
+}
+
+export function transformOwnedChannelFormToPayload(
+  values: ChannelFormValues,
+  initial?: OwnedChannel,
+  strategyChanged?: boolean
+): OwnedChannelConfig {
+  const keys = values.key.trim()
+  const cloud = ownedCloudFormOptions(values)
+  let keyMode = values.key_mode
+  if (initial && changesOwnedAddress(initial, values)) keyMode = 'replace'
+  const keyOptions = !initial
+    ? {
+        mode: values.multi_key_mode,
+        key_strategy:
+          values.multi_key_mode === 'multi_to_single'
+            ? values.multi_key_type
+            : undefined,
+      }
+    : {
+        key_mode: keys ? keyMode : undefined,
+        key_strategy: strategyChanged ? values.multi_key_type : undefined,
+        expected_base_url:
+          keys || strategyChanged ? initial.base_url : undefined,
+        expected_type: keys || strategyChanged ? initial.type : undefined,
+      }
+  return {
+    name: values.name.trim(),
+    type: values.type,
+    base_url:
+      values.type === 33 || values.type === 41
+        ? ''
+        : (values.base_url?.trim() ?? ''),
+    ...(cloud ? { cloud } : {}),
+    models: values.models,
+    remark: values.remark ?? '',
+    keys: keys || undefined,
+    ...(values.type === CHANNEL_TYPE_ADVANCED_CUSTOM
+      ? {
+          advanced_custom:
+            parseAdvancedCustomConfig(values.advanced_custom) ?? undefined,
+        }
+      : {}),
+    ...keyOptions,
+  }
+}
 
 /**
  * Transform Channel from API to Form default values

@@ -24,10 +24,8 @@ import { GroupBadge } from '@/components/group-badge'
 import { StatusBadgeTypeContext } from '@/components/status-badge'
 
 import { CHANNEL_STATUS } from '../constants'
-import { isTagAggregateRow, parseGroupsList } from '../lib'
-import type { Channel } from '../types'
+import { parseGroupsList } from '../lib'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
-import { useChannels } from './channels-provider'
 
 const SENSITIVE_MASK = '••••'
 
@@ -39,18 +37,24 @@ const SENSITIVE_MASK = '••••'
  * priority/weight spinners, balance refresh, response/test times, tag
  * expand-collapse, and the per-row (or per-tag) actions menu.
  */
-function ChannelCardComponent({
+function ChannelCardComponent<
+  T extends { id: number; status: number; group?: string },
+>({
   row,
   isSelected,
   reorderEnabled = false,
+  sensitiveVisible = true,
+  owned = false,
 }: {
-  row: Row<Channel>
+  row: Row<T>
   isSelected: boolean
   reorderEnabled?: boolean
+  sensitiveVisible?: boolean
+  owned?: boolean
 }) {
   const { t } = useTranslation()
-  const { sensitiveVisible } = useChannels()
-  const isTagRow = isTagAggregateRow(row.original)
+  const isTagRow =
+    'children' in row.original && Array.isArray(row.original.children)
   const cells = row.getAllCells()
 
   const renderCell = (id: string) => {
@@ -81,6 +85,7 @@ function ChannelCardComponent({
   // power toggle, so the plain "Enabled"/"Disabled" badge is redundant. Keep
   // only the informative states (e.g. auto-disabled, unknown) and tag rows.
   const showStatusBadge =
+    owned ||
     isTagRow ||
     (row.original.status !== CHANNEL_STATUS.ENABLED &&
       row.original.status !== CHANNEL_STATUS.MANUAL_DISABLED)
@@ -106,73 +111,91 @@ function ChannelCardComponent({
           </div>
         </div>
 
-        {/* Both rows share their columns: identity/balance on the left,
-          priority/response and weight/last tested on the right. */}
-        <StatusBadgeTypeContext.Provider value='text'>
-          <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
-            <div className='min-w-0 overflow-hidden text-sm'>
-              {!isTagRow && (
-                <div className={labelClass}>
-                  #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
-                </div>
-              )}
+        {owned ? (
+          <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-2 text-sm'>
+            <div className='min-w-0 space-y-1'>
+              <div className={labelClass}>#{row.original.id}</div>
               {nameCell}
+              {renderCell('models')}
             </div>
-            <div
-              data-column-id='priority'
-              className='flex min-w-0 flex-col gap-1'
-            >
-              <span className={labelClass}>{t('Priority')}</span>
-              {priorityCell}
-            </div>
-            <div className='flex min-w-0 flex-col gap-1'>
-              <span className={labelClass}>{t('Weight')}</span>
-              {weightCell}
-            </div>
-            <dl className='col-span-3 grid grid-cols-subgrid gap-y-1'>
-              <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
-                <dt className={labelClass}>{t('Used / Remaining')}</dt>
-                <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0 [&>div]:ml-0 [&>div]:flex-wrap [&>div]:gap-x-3'>
-                  {balanceCell ?? (
-                    <span className='text-muted-foreground'>-</span>
-                  )}
-                </dd>
-              </div>
-              <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
-                <dt className={labelClass}>{t('Response')}</dt>
-                <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0'>
-                  {responseCell ?? (
-                    <span className='text-muted-foreground'>-</span>
-                  )}
-                </dd>
-              </div>
-              <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
-                <dt className={labelClass}>{t('Last Tested')}</dt>
-                <dd className='min-w-0 text-sm [&_[data-slot=status-badge]]:!ml-0'>
-                  {testCell ?? <span className='text-muted-foreground'>-</span>}
-                </dd>
-              </div>
+            <dl className='min-w-0 space-y-1'>
+              <dt className={labelClass}>{t('Last recorded call')}</dt>
+              <dd>{renderCell('lastCall')}</dd>
             </dl>
           </div>
-        </StatusBadgeTypeContext.Provider>
+        ) : (
+          <>
+            {/* Both rows share their columns: identity/balance on the left,
+          priority/response and weight/last tested on the right. */}
+            <StatusBadgeTypeContext.Provider value='text'>
+              <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
+                <div className='min-w-0 overflow-hidden text-sm'>
+                  {!isTagRow && (
+                    <div className={labelClass}>
+                      #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
+                    </div>
+                  )}
+                  {nameCell}
+                </div>
+                <div
+                  data-column-id='priority'
+                  className='flex min-w-0 flex-col gap-1'
+                >
+                  <span className={labelClass}>{t('Priority')}</span>
+                  {priorityCell}
+                </div>
+                <div className='flex min-w-0 flex-col gap-1'>
+                  <span className={labelClass}>{t('Weight')}</span>
+                  {weightCell}
+                </div>
+                <dl className='col-span-3 grid grid-cols-subgrid gap-y-1'>
+                  <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
+                    <dt className={labelClass}>{t('Used / Remaining')}</dt>
+                    <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0 [&>div]:ml-0 [&>div]:flex-wrap [&>div]:gap-x-3'>
+                      {balanceCell ?? (
+                        <span className='text-muted-foreground'>-</span>
+                      )}
+                    </dd>
+                  </div>
+                  <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
+                    <dt className={labelClass}>{t('Response')}</dt>
+                    <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0'>
+                      {responseCell ?? (
+                        <span className='text-muted-foreground'>-</span>
+                      )}
+                    </dd>
+                  </div>
+                  <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
+                    <dt className={labelClass}>{t('Last Tested')}</dt>
+                    <dd className='min-w-0 text-sm [&_[data-slot=status-badge]]:!ml-0'>
+                      {testCell ?? (
+                        <span className='text-muted-foreground'>-</span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </StatusBadgeTypeContext.Provider>
 
-        {/* Groups retain their compact, full-width footer. */}
-        <div className='min-w-0'>
-          {groups.length > 0 ? (
-            <div className='-ml-1.5 flex min-w-0 flex-wrap gap-1'>
-              {groups.map((g) => (
-                <GroupBadge
-                  key={g}
-                  group={g}
-                  label={sensitiveVisible ? undefined : SENSITIVE_MASK}
-                  size='sm'
-                />
-              ))}
+            {/* Groups retain their compact, full-width footer. */}
+            <div className='min-w-0'>
+              {groups.length > 0 ? (
+                <div className='-ml-1.5 flex min-w-0 flex-wrap gap-1'>
+                  {groups.map((g) => (
+                    <GroupBadge
+                      key={g}
+                      group={g}
+                      label={sensitiveVisible ? undefined : SENSITIVE_MASK}
+                      size='sm'
+                    />
+                  ))}
+                </div>
+              ) : (
+                <span className='text-muted-foreground text-sm'>-</span>
+              )}
             </div>
-          ) : (
-            <span className='text-muted-foreground text-sm'>-</span>
-          )}
-        </div>
+          </>
+        )}
       </div>
     </ChannelRowActionsLayoutContext.Provider>
   )
@@ -183,4 +206,6 @@ function ChannelCardComponent({
  * changes, instead of every card re-rendering whenever the parent table state
  * (filters, pagination, sensitive toggle, etc.) updates.
  */
-export const ChannelCard = memo(ChannelCardComponent)
+export const ChannelCard = memo(
+  ChannelCardComponent
+) as typeof ChannelCardComponent

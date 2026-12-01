@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/channel/aws"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -36,6 +39,18 @@ const maxOwnedProbeChecks = 256
 
 var ownedProbeBatches = make(chan struct{}, 4)
 
+type ownedConnectivityResult struct {
+	Model string  `json:"model"`
+	Time  float64 `json:"time"`
+	Error string  `json:"error,omitempty"`
+}
+
+type ownedProbeTarget struct {
+	modelIndex int
+	name       string
+	kind       constant.EndpointType
+}
+
 func TestOwnedChannelConnectivity(c *gin.Context) {
 	id, ok := ownedChannelID(c)
 	if !ok {
@@ -46,14 +61,22 @@ func TestOwnedChannelConnectivity(c *gin.Context) {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
+	var req struct {
+		Models []string `json:"models"`
+	}
+	if err := common.DecodeJsonBody(c.Request.Body, &req); err != nil && !errors.Is(err, io.EOF) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	if !middleware.AllowOwnedChannelProbe(c) {
 		return
 	}
-	if err := verifyOwnedChannel(c.Request.Context(), &channel, nil); err != nil {
+	results, err := runOwnedChannelProbes(c.Request.Context(), &channel, nil, req.Models)
+	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
-	common.ApiSuccess(c, nil)
+	common.ApiSuccess(c, results)
 }
 
 // Compare the persistent configuration and credentials under the row lock, ignoring
@@ -70,8 +93,13 @@ func ownedVerificationMatches(a, b *model.Channel) bool {
 }
 
 func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) error {
+	_, err := runOwnedChannelProbes(ctx, ch, keys, nil)
+	return err
+}
+
+func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selectedModels []string) ([]ownedConnectivityResult, error) {
 	if ch.OwnerUserID == 0 || !ch.SupportsOwnedChannelAPIKeys() {
-		return common.NewMessage("This channel type does not support self-service key management")
+		return nil, common.NewMessage("This channel type does not support self-service key management")
 	}
 	var savedPositions []int
 	if keys == nil {
@@ -85,40 +113,76 @@ func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) e
 		}
 	}
 	models := ch.GetModels()
-	if len(keys) == 0 || len(models) == 0 {
-		return common.NewMessage("Add a model and an enabled key before testing connectivity")
+	collect := len(selectedModels) > 0
+	if collect {
+		if len(selectedModels) > len(models) {
+			return nil, common.NewMessage("Invalid parameters")
+		}
+		for _, name := range selectedModels {
+			if !slices.Contains(models, name) {
+				return nil, common.NewMessage("Invalid parameters")
+			}
+		}
+		models = selectedModels
 	}
-	if len(keys) > maxOwnedProbeChecks/len(models) {
-		return common.NewMessage("A connectivity test supports up to 256 key and model combinations")
+	if len(keys) == 0 || len(models) == 0 {
+		return nil, common.NewMessage("Add a model and an enabled key before testing connectivity")
+	}
+	if err := validateOwnedCloudChannel(ch, keys, false); err != nil {
+		return nil, err
 	}
 	select {
 	case ownedProbeBatches <- struct{}{}:
 		defer func() { <-ownedProbeBatches }()
 	default:
-		return common.NewMessage("Connectivity tests are busy; try again shortly")
+		return nil, common.NewMessage("Connectivity tests are busy; try again shortly")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	baseURL := ch.GetBaseURL()
 	if service.ValidateOwnedChannelBaseURL(ctx, baseURL) != nil {
-		return common.NewMessage("Invalid base URL")
+		return nil, common.NewMessage("Invalid base URL")
 	}
 	settings := dto.ChannelSettings{OwnedBaseURL: &baseURL}
 	if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &settings) != nil {
-		return common.NewMessage("Invalid parameters")
+		return nil, common.NewMessage("Invalid parameters")
 	}
 	// An override or plugin can replace the candidate credential, model, request
 	// or token budget. A fixed smoke request cannot attest to that configuration.
 	if nonemptyOverride(ch.HeaderOverride) || nonemptyOverride(ch.ParamOverride) || len(settings.RequestPlugins) != 0 || len(settings.TaskPluginBindings()) != 0 || settings.SystemPrompt != "" || settings.ForceFormat {
-		return common.NewMessage("Connectivity testing requires a channel without custom headers, parameter overrides, prompts, or request plugins")
+		return nil, common.NewMessage("Connectivity testing requires a channel without custom headers, parameter overrides, prompts, or request plugins")
 	}
 	var other dto.ChannelOtherSettings
 	if ch.OtherSettings != "" && common.UnmarshalJsonStr(ch.OtherSettings, &other) != nil {
-		return common.NewMessage("Invalid parameters")
+		return nil, common.NewMessage("Invalid parameters")
+	}
+	targets := make([]ownedProbeTarget, 0, len(models))
+	if ch.Type == constant.ChannelTypeAdvancedCustom {
+		if err := validateOwnedAdvancedCustom(other.AdvancedCustom); err != nil {
+			return nil, err
+		}
+		for i, name := range models {
+			before := len(targets)
+			for _, endpoint := range ownedAdvancedEndpoints {
+				if _, ok := other.AdvancedCustom.MatchPathForModel(endpoint.path, name); ok {
+					targets = append(targets, ownedProbeTarget{i, name, endpoint.kind})
+				}
+			}
+			if len(targets) == before {
+				return nil, common.NewMessage("No Advanced Custom forwarding route matches model {{model}}", map[string]any{"model": name})
+			}
+		}
+	} else {
+		for i, name := range models {
+			targets = append(targets, ownedProbeTarget{modelIndex: i, name: name})
+		}
+	}
+	if len(keys) > maxOwnedProbeChecks/len(targets) {
+		return nil, common.NewMessage("A connectivity test supports up to 256 key and model combinations")
 	}
 	client, err := service.GetHttpClientWithProxySettings(settings.Proxy, settings)
 	if err != nil {
-		return common.NewMessage("Invalid parameters")
+		return nil, common.NewMessage("Invalid parameters")
 	}
 	if testing.Testing() {
 		if rt, ok := ctx.Value(OwnedProbeTransportKey{}).(http.RoundTripper); ok {
@@ -127,9 +191,18 @@ func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) e
 			client = &copy
 		}
 	}
-	if err := middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, len(keys)*len(models)); err != nil {
-		return err
+	cost := len(keys) * len(targets)
+	if ch.Type == constant.ChannelTypeVertexAi && other.VertexKeyType == dto.VertexKeyTypeJSON {
+		cost *= 2 // The service account must exchange a fresh assertion and then make the inference call.
 	}
+	if err := middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, cost); err != nil {
+		return nil, err
+	}
+	type attempt struct {
+		elapsed time.Duration
+		err     error
+	}
+	attempts := make([]attempt, len(keys)*len(targets))
 	checks, checkCtx := errgroup.WithContext(ctx)
 	checks.SetLimit(4)
 	for i, key := range keys {
@@ -137,37 +210,61 @@ func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) e
 		if savedPositions != nil {
 			position = savedPositions[i]
 		}
-		for _, name := range models {
+		for j, target := range targets {
 			if checkCtx.Err() != nil {
 				break
 			}
 			checks.Go(func() error {
 				requestCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
 				defer cancel()
-				reason := probeOwnedModel(requestCtx, client, ch, settings, other, name, key)
-				if reason == "" {
+				start := time.Now()
+				reason := probeOwnedModel(requestCtx, client, ch, settings, other, target.name, key, target.kind)
+				var err error
+				if reason != "" {
+					err = common.NewMessage("Connectivity test failed for model {{model}}, key {{index}} ({{reason}})", map[string]any{"model": target.name, "index": position, "reason": reason})
+				}
+				if collect {
+					attempts[i*len(targets)+j] = attempt{time.Since(start), err}
 					return nil
 				}
-				return common.NewMessage("Connectivity test failed for model {{model}}, key {{index}} ({{reason}})", map[string]any{"model": name, "index": position, "reason": reason})
+				return err
 			})
 		}
 	}
 	if err := checks.Wait(); err != nil {
-		return err
+		return nil, err
 	}
 	if ctx.Err() != nil {
-		return common.NewMessage("Connectivity test timed out")
+		return nil, common.NewMessage("Connectivity test timed out")
 	}
-	return nil
+	if !collect {
+		return nil, nil
+	}
+	results := make([]ownedConnectivityResult, len(models))
+	for j, name := range models {
+		results[j].Model = name
+	}
+	for i := range keys {
+		for j, target := range targets {
+			check := attempts[i*len(targets)+j]
+			result := &results[target.modelIndex]
+			result.Time = max(result.Time, check.elapsed.Seconds())
+			if check.err != nil && result.Error == "" {
+				result.Error = check.err.Error()
+			}
+		}
+	}
+	return results, nil
 }
 
 // The probe accepts no customer request payload or headers. It uses the production
 // adaptor's destination and credential convention, and never enters the billable relay.
-func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string) string {
+func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string, endpoint constant.EndpointType) string {
 	apiType, _ := common.ChannelType2APIType(ch.Type)
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: ch.GetBaseURL(),
-			ApiType: apiType, ApiKey: key, UpstreamModelName: name, ChannelSetting: settings, ChannelOtherSettings: other},
+			ApiType: apiType, ApiKey: key, ApiVersion: ch.Other, ChannelCreateTime: ch.CreatedTime,
+			UpstreamModelName: name, ChannelSetting: settings, ChannelOtherSettings: other},
 		OriginModelName: name, IsChannelTest: true,
 	}
 	if ch.OpenAIOrganization != nil {
@@ -179,13 +276,35 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 		return "model mapping"
 	}
 	target := info.UpstreamModelName
-	endpoint := common.GetEndpointTypesByChannelType(ch.Type, target)[0]
 	lower := strings.ToLower(target)
-	if strings.Contains(lower, "embed") || strings.HasPrefix(lower, "bge-") || strings.HasPrefix(lower, "m3e") {
-		endpoint = constant.EndpointTypeEmbeddings
+	if endpoint == "" {
+		endpoint = common.GetEndpointTypesByChannelType(ch.Type, target)[0]
+		if strings.Contains(lower, "embed") || strings.HasPrefix(lower, "bge-") || strings.HasPrefix(lower, "m3e") {
+			endpoint = constant.EndpointTypeEmbeddings
+		}
+		if (strings.Contains(lower, "codex") || common.IsOpenAIResponseOnlyModel(target)) && endpoint == constant.EndpointTypeOpenAI {
+			endpoint = constant.EndpointTypeOpenAIResponse
+		}
 	}
-	if (strings.Contains(lower, "codex") || common.IsOpenAIResponseOnlyModel(target)) && endpoint == constant.EndpointTypeOpenAI {
-		endpoint = constant.EndpointTypeOpenAIResponse
+	switch ch.Type {
+	case constant.ChannelTypeAws:
+		endpoint = constant.EndpointTypeAnthropic
+	case constant.ChannelTypeAzure:
+		if !ownedAzureModel.MatchString(target) {
+			return "invalid Azure deployment name"
+		}
+	case constant.ChannelTypeVertexAi:
+		switch {
+		case strings.HasPrefix(target, "claude"):
+			endpoint = constant.EndpointTypeAnthropic
+		case strings.Contains(target, "llama"), strings.Contains(target, "-maas"):
+			endpoint = constant.EndpointTypeOpenAI
+		default:
+			endpoint = constant.EndpointTypeGemini
+		}
+		if endpoint != constant.EndpointTypeOpenAI && !ownedVertexID.MatchString(target) {
+			return "invalid Vertex AI model name"
+		}
 	}
 	const maxOutput = 16
 	var body any
@@ -231,6 +350,41 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	c.Request.Header.Set("Accept", "application/json")
 	adaptor := relay.GetAdaptor(apiType)
 	adaptor.Init(info)
+	if bedrock, ok := adaptor.(*aws.Adaptor); ok {
+		data, nova, status, err := bedrock.ProbeMessages(c, info, client, body.(*dto.ClaudeRequest))
+		if status != 0 && status != http.StatusOK {
+			return fmt.Sprintf("HTTP %d", status)
+		}
+		if err != nil {
+			return "connection failed"
+		}
+		if nova {
+			var response struct {
+				Output struct {
+					Message struct {
+						Content []struct{ Text string }
+					}
+				}
+			}
+			if common.Unmarshal(data, &response) == nil && len(response.Output.Message.Content) > 0 &&
+				strings.TrimSpace(response.Output.Message.Content[0].Text) != "" {
+				return ""
+			}
+			return "invalid upstream response"
+		}
+		if validOwnedProbeResponse(data, endpoint, ch.Type) {
+			return ""
+		}
+		return "invalid upstream response"
+	}
+	vertexAdaptor, isVertex := adaptor.(*vertex.Adaptor)
+	if isVertex && endpoint == constant.EndpointTypeAnthropic {
+		var err error
+		body, err = vertexAdaptor.ConvertClaudeRequest(c, info, body.(*dto.ClaudeRequest))
+		if err != nil {
+			return "invalid model"
+		}
+	}
 	destination, err := adaptor.GetRequestURL(info)
 	if err != nil {
 		return "invalid destination"
@@ -243,7 +397,16 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	if err != nil {
 		return "invalid destination"
 	}
-	if adaptor.SetupRequestHeader(c, &upstream.Header, info) != nil {
+	if isVertex {
+		var transport http.RoundTripper
+		if testing.Testing() {
+			transport, _ = ctx.Value(OwnedProbeTransportKey{}).(http.RoundTripper)
+		}
+		err = vertexAdaptor.ProbeRequestHeader(c, &upstream.Header, info, transport)
+	} else {
+		err = adaptor.SetupRequestHeader(c, &upstream.Header, info)
+	}
+	if err != nil {
 		return "invalid credentials"
 	}
 	response, err := client.Do(upstream)

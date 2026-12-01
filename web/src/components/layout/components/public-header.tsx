@@ -96,7 +96,9 @@ export function PublicHeader(props: PublicHeaderProps) {
 
   const user = auth.user
   const isAuthenticated = !!user
-  const isChannelAdmin = user?.role === ROLE.CHANNEL_ADMIN
+  let signInTarget: '/sign-in' | '/channels' | '/dashboard' = '/sign-in'
+  if (isAuthenticated) signInTarget = '/dashboard'
+  if (user?.role === ROLE.CHANNEL_ADMIN) signInTarget = '/channels'
   const displaySiteName = customSiteName || systemName
   const links = dynamicLinks.length > 0 ? dynamicLinks : navLinks
 
@@ -218,7 +220,7 @@ export function PublicHeader(props: PublicHeaderProps) {
             {/* Logo */}
             <div className='@container/system-brand flex min-w-0 flex-1 items-center gap-1 lg:min-w-36'>
               <Link
-                to={isChannelAdmin ? '/my-channels' : homeUrl}
+                to={homeUrl}
                 className='group flex min-w-0 items-center gap-2.5'
               >
                 <div className='flex size-7 shrink-0 items-center justify-center transition-all duration-300 group-hover:scale-105'>
@@ -415,9 +417,9 @@ export function PublicHeader(props: PublicHeaderProps) {
             )}
             style={{ transitionDelay: mobileOpen ? '250ms' : '0ms' }}
           >
-            {showAuthButtons && !isChannelAdmin && (
+            {showAuthButtons && (
               <Link
-                to={isAuthenticated ? '/dashboard' : '/sign-in'}
+                to={signInTarget}
                 onClick={() => setMobileOpen(false)}
                 className='bg-foreground text-background inline-flex h-10 items-center justify-center rounded-lg text-sm font-medium transition-opacity hover:opacity-90 active:opacity-80'
               >

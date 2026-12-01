@@ -157,30 +157,24 @@ func (a *Adaptor) getRequestUrl(info *relaycommon.RelayInfo, modelName, suffix s
 			return BuildOpenSourceChatCompletionsURL(info.ChannelBaseUrl, adc.ProjectID, region), nil
 		}
 	} else {
-		var keyPrefix string
-		if strings.HasSuffix(suffix, "?alt=sse") {
-			keyPrefix = "&"
-		} else {
-			keyPrefix = "?"
-		}
-		// An API key carries no project. Without a configured project ID the URL
-		// keeps the express-mode form, which has no region in its path.
 		projectID := strings.TrimSpace(info.ChannelOtherSettings.VertexProjectID)
-		if a.RequestMode == RequestModeGemini {
-			return fmt.Sprintf(
-				"%s%skey=%s",
-				BuildGoogleModelURL(info.ChannelBaseUrl, googleAPIVersion, projectID, region, modelName, suffix),
-				keyPrefix,
-				info.ApiKey,
-			), nil
-		} else if a.RequestMode == RequestModeClaude {
-			return fmt.Sprintf(
-				"%s%skey=%s",
-				BuildAnthropicModelURL(info.ChannelBaseUrl, DefaultAPIVersion, projectID, region, modelName, suffix),
-				keyPrefix,
-				info.ApiKey,
-			), nil
+		var destination string
+		switch a.RequestMode {
+		case RequestModeGemini:
+			destination = BuildGoogleModelURL(info.ChannelBaseUrl, googleAPIVersion, projectID, region, modelName, suffix)
+		case RequestModeClaude:
+			destination = BuildAnthropicModelURL(info.ChannelBaseUrl, DefaultAPIVersion, projectID, region, modelName, suffix)
+		default:
+			return "", errors.New("unsupported request mode")
 		}
+		if info.ChannelSetting.OwnedBaseURL != nil {
+			return destination, nil
+		}
+		separator := "?"
+		if strings.Contains(destination, "?") {
+			separator = "&"
+		}
+		return destination + separator + "key=" + info.ApiKey, nil
 	}
 	return "", errors.New("unsupported request mode")
 }
@@ -216,9 +210,29 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
+	return a.setupRequestHeader(c, req, info, false, nil)
+}
+
+// ProbeRequestHeader authenticates the submitted service-account key directly,
+// without reusing or replacing the live slot's cached OAuth token.
+func (a *Adaptor) ProbeRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo, transport http.RoundTripper) error {
+	return a.setupRequestHeader(c, req, info, true, transport)
+}
+
+func (a *Adaptor) setupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo, probe bool, transport http.RoundTripper) error {
 	channel.SetupApiRequestHeader(info, c, req)
-	if info.ChannelOtherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
-		accessToken, err := getAccessToken(a, info)
+	if info.ChannelOtherSettings.VertexKeyType == dto.VertexKeyTypeAPIKey {
+		if info.ChannelSetting.OwnedBaseURL != nil {
+			req.Set("x-goog-api-key", info.ApiKey)
+		}
+	} else {
+		var accessToken string
+		var err error
+		if probe {
+			accessToken, _, err = requestOwnedVertexAccessToken(c.Request.Context(), a.AccountCredentials, info.ChannelSetting.Proxy, transport)
+		} else {
+			accessToken, err = getAccessToken(c.Request.Context(), a, info)
+		}
 		if err != nil {
 			return err
 		}

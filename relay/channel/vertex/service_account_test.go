@@ -1,11 +1,14 @@
 package vertex
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -42,9 +45,9 @@ func TestGetAccessTokenReusesTokenUntilNearExpiry(t *testing.T) {
 	info := newAccessTokenTestInfo(7)
 	a := newAccessTokenTestAdaptor("key-1")
 
-	first, err := getAccessToken(a, info)
+	first, err := getAccessToken(t.Context(), a, info)
 	require.NoError(t, err)
-	second, err := getAccessToken(a, info)
+	second, err := getAccessToken(t.Context(), a, info)
 	require.NoError(t, err)
 	assert.Equal(t, "token-1", first)
 	assert.Equal(t, first, second)
@@ -57,7 +60,7 @@ func TestGetAccessTokenReusesTokenUntilNearExpiry(t *testing.T) {
 	entry.expiresAt = time.Now().Add(-time.Second)
 	accessTokens.Store("7", entry)
 
-	third, err := getAccessToken(a, info)
+	third, err := getAccessToken(t.Context(), a, info)
 	require.NoError(t, err)
 	assert.Equal(t, "token-2", third)
 	assert.Equal(t, int32(2), calls.Load())
@@ -73,19 +76,19 @@ func TestGetAccessTokenSeparatesKeySlotsAndReplacedKeys(t *testing.T) {
 	multiKey := newAccessTokenTestInfo(9)
 	multiKey.ChannelIsMultiKey = true
 	multiKey.ChannelMultiKeyIndex = 1
-	slotOne, err := getAccessToken(newAccessTokenTestAdaptor("slot-1"), multiKey)
+	slotOne, err := getAccessToken(t.Context(), newAccessTokenTestAdaptor("slot-1"), multiKey)
 	require.NoError(t, err)
 	multiKey.ChannelMultiKeyIndex = 2
-	slotTwo, err := getAccessToken(newAccessTokenTestAdaptor("slot-2"), multiKey)
+	slotTwo, err := getAccessToken(t.Context(), newAccessTokenTestAdaptor("slot-2"), multiKey)
 	require.NoError(t, err)
 	assert.Equal(t, "slot-1", slotOne)
 	assert.Equal(t, "slot-2", slotTwo)
 
 	// Replacing the channel's key fetches a token for the new key.
 	single := newAccessTokenTestInfo(10)
-	_, err = getAccessToken(newAccessTokenTestAdaptor("old"), single)
+	_, err = getAccessToken(t.Context(), newAccessTokenTestAdaptor("old"), single)
 	require.NoError(t, err)
-	replaced, err := getAccessToken(newAccessTokenTestAdaptor("new"), single)
+	replaced, err := getAccessToken(t.Context(), newAccessTokenTestAdaptor("new"), single)
 	require.NoError(t, err)
 	assert.Equal(t, "new", replaced)
 	assert.Equal(t, int32(4), calls.Load())
@@ -109,7 +112,7 @@ func TestGetAccessTokenSharesOneExchangeAcrossConcurrentRequests(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i], _ = getAccessToken(a, info)
+			results[i], _ = getAccessToken(t.Context(), a, info)
 		}()
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -120,6 +123,70 @@ func TestGetAccessTokenSharesOneExchangeAcrossConcurrentRequests(t *testing.T) {
 	for _, token := range results {
 		assert.Equal(t, "shared", token)
 	}
+}
+
+func TestOwnedAccessTokenRefreshSurvivesInitiatingRequestCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accessTokens.Clear()
+		original := fetchOwnedAccessToken
+		t.Cleanup(func() {
+			fetchOwnedAccessToken = original
+			accessTokens.Clear()
+		})
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		var calls atomic.Int32
+		fetchOwnedAccessToken = func(ctx context.Context, _ Credentials, _ string, _ http.RoundTripper) (string, time.Duration, error) {
+			calls.Add(1)
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return "", 0, ctx.Err()
+			case <-release:
+				return "shared", time.Hour, nil
+			}
+		}
+
+		info := newAccessTokenTestInfo(13)
+		baseURL := "https://aiplatform.googleapis.com"
+		info.ChannelSetting.OwnedBaseURL = &baseURL
+		adaptor := newAccessTokenTestAdaptor("owned-key")
+		leaderCtx, cancelLeader := context.WithCancel(t.Context())
+		defer cancelLeader()
+		leader := make(chan error, 1)
+		go func() {
+			_, err := getAccessToken(leaderCtx, adaptor, info)
+			leader <- err
+		}()
+		<-started
+
+		type tokenResult struct {
+			token string
+			err   error
+		}
+		follower := make(chan tokenResult, 1)
+		go func() {
+			token, err := getAccessToken(t.Context(), adaptor, info)
+			follower <- tokenResult{token, err}
+		}()
+		synctest.Wait()
+		cancelLeader()
+		synctest.Wait()
+		select {
+		case err := <-leader:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Error("the cancelled request kept waiting for the token exchange")
+		}
+		finish()
+		result := <-follower
+		require.NoError(t, result.err)
+		assert.Equal(t, "shared", result.token)
+		assert.EqualValues(t, 1, calls.Load())
+	})
 }
 
 func TestGetAccessTokenDoesNotCacheFailures(t *testing.T) {
@@ -133,9 +200,9 @@ func TestGetAccessTokenDoesNotCacheFailures(t *testing.T) {
 	info := newAccessTokenTestInfo(12)
 	a := newAccessTokenTestAdaptor("key-1")
 
-	_, err := getAccessToken(a, info)
+	_, err := getAccessToken(t.Context(), a, info)
 	require.ErrorContains(t, err, "exchange failed")
-	token, err := getAccessToken(a, info)
+	token, err := getAccessToken(t.Context(), a, info)
 	require.NoError(t, err)
 	assert.Equal(t, "recovered", token)
 }

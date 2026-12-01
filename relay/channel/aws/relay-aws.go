@@ -67,7 +67,11 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
-	awsSecret := strings.Split(info.ApiKey, "|")
+	return newAWSRuntimeClient(info.ApiKey, httpClient)
+}
+
+func newAWSRuntimeClient(key string, httpClient *http.Client, optionFns ...func(*bedrockruntime.Options)) (*bedrockruntime.Client, error) {
+	awsSecret := strings.Split(key, "|")
 	var client *bedrockruntime.Client
 	switch len(awsSecret) {
 	case 2:
@@ -77,7 +81,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 			Region:                  region,
 			BearerAuthTokenProvider: bearer.StaticTokenProvider{Token: bearer.Token{Value: apiKey}},
 			HTTPClient:              httpClient,
-		})
+		}, optionFns...)
 	case 3:
 		ak := awsSecret[0]
 		sk := awsSecret[1]
@@ -86,7 +90,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 			Region:      region,
 			Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(ak, sk, "")),
 			HTTPClient:  httpClient,
-		})
+		}, optionFns...)
 	default:
 		return nil, errors.New("invalid aws secret key")
 	}
@@ -101,14 +105,7 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 	}
 	a.AwsClient = awsCli
 
-	// 获取对应的AWS模型ID
-	awsModelId := getAwsModelID(info.UpstreamModelName)
-
-	awsRegionPrefix := getAwsRegionPrefix(awsCli.Options().Region)
-	canCrossRegion := awsModelCanCrossRegion(awsModelId, awsRegionPrefix)
-	if canCrossRegion {
-		awsModelId = awsModelCrossRegion(awsModelId, awsRegionPrefix)
-	}
+	awsModelId := effectiveAwsModelID(info.UpstreamModelName, awsCli.Options().Region)
 
 	// init empty request.header
 	requestHeader := http.Header{}
@@ -223,6 +220,15 @@ func awsModelCrossRegion(awsModelId, awsRegionPrefix string) string {
 		return awsModelId
 	}
 	return modelPrefix + "." + awsModelId
+}
+
+func effectiveAwsModelID(name, region string) string {
+	id := getAwsModelID(name)
+	prefix := getAwsRegionPrefix(region)
+	if awsModelCanCrossRegion(id, prefix) {
+		return awsModelCrossRegion(id, prefix)
+	}
+	return id
 }
 
 func getAwsModelID(requestModel string) string {

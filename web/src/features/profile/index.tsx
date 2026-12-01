@@ -22,8 +22,10 @@ import {
   CardStaggerItem,
 } from '@/components/page-transition'
 import { useStatus } from '@/hooks/use-status'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { ChannelAdminProfileCard } from './components/channel-admin-profile-card'
 import { CheckinCalendarCard } from './components/checkin-calendar-card'
 import { LanguagePreferencesCard } from './components/language-preferences-card'
 import { ProfileHeader } from './components/profile-header'
@@ -34,7 +36,30 @@ import { useProfile } from './hooks'
 export function Profile() {
   const { profile, loading, refreshProfile } = useProfile()
   const { status } = useStatus()
-  const permissions = useAuthStore((s) => s.auth.user?.permissions)
+  const user = useAuthStore((s) => s.auth.user)
+  const permissions = user?.permissions
+
+  if (user?.role === ROLE.CHANNEL_ADMIN) {
+    return (
+      <Main>
+        <div className='mx-auto min-h-0 w-full max-w-4xl space-y-4 overflow-auto px-3 py-3 sm:px-4 sm:py-6'>
+          <ProfileHeader profile={profile} loading={loading} basic />
+          {profile && (
+            <>
+              <ChannelAdminProfileCard
+                profile={profile}
+                onUpdate={refreshProfile}
+              />
+              <LanguagePreferencesCard
+                profile={profile}
+                onProfileUpdate={refreshProfile}
+              />
+            </>
+          )}
+        </div>
+      </Main>
+    )
+  }
 
   const checkinEnabled = status?.checkin_enabled === true
   const turnstileEnabled = !!(

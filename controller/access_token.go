@@ -393,7 +393,14 @@ func GetAuditLogs(c *gin.Context) {
 		success := raw == "true"
 		filter.Success = &success
 	}
-	logs, total, err := model.GetAuditLogs(filter, page.GetStartIdx(), page.GetPageSize(), viewerRole)
+	var logs []*model.AuditLog
+	var total int64
+	var err error
+	if viewerRole == common.RoleChannelAdminUser {
+		logs, total, err = model.GetChannelAdminAuditLogs(c.Request.Context(), filter, page.GetStartIdx(), page.GetPageSize())
+	} else {
+		logs, total, err = model.GetAuditLogs(filter, page.GetStartIdx(), page.GetPageSize(), viewerRole)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

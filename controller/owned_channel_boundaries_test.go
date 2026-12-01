@@ -32,7 +32,7 @@ func TestOwnedConsumptionProjectionAndBoundedCount(t *testing.T) {
 	setupManageUserTestDB(t)
 	ctx := t.Context()
 	rows := []model.Log{
-		{ChannelId: 73, Type: model.LogTypeConsume, CreatedAt: 50, ModelName: "m", Other: `{"cache_tokens":0,"cache_write_tokens":3,"root_info":{"cache_tokens":999},"cache_creation_tokens":2}`, UpstreamRequestId: "up-1"},
+		{ChannelId: 73, Type: model.LogTypeConsume, CreatedAt: 50, ModelName: "m", Other: `{"cache_tokens":0,"cache_write_tokens":3,"frt":870,"reasoning_tokens":14,"root_info":{"cache_tokens":999},"cache_creation_tokens":2}`, IsStream: true, UseTime: 3, RequestId: "trace-1", UpstreamRequestId: "up-1"},
 		{ChannelId: 73, Type: model.LogTypeConsume, CreatedAt: 49, ModelName: "m"},
 		{ChannelId: 74, Type: model.LogTypeConsume, CreatedAt: 55, ModelName: "m"},
 		{ChannelId: 73, Type: model.LogTypeRefund, CreatedAt: 55, ModelName: "m"},
@@ -49,6 +49,17 @@ func TestOwnedConsumptionProjectionAndBoundedCount(t *testing.T) {
 	assert.EqualValues(t, 3, *out[0].CacheCreationTokens)
 	assert.Nil(t, out[1].CacheReadTokens)
 	assert.Nil(t, out[1].UpstreamRequestID)
+	assert.Nil(t, out[1].RequestID)
+	assert.Nil(t, out[1].FirstResponseTime)
+	assert.Nil(t, out[1].ReasoningTokens)
+	assert.True(t, out[0].IsStream)
+	assert.Equal(t, 3, out[0].UseTime)
+	require.NotNil(t, out[0].RequestID)
+	assert.Equal(t, "trace-1", *out[0].RequestID)
+	require.NotNil(t, out[0].FirstResponseTime)
+	assert.EqualValues(t, 870, *out[0].FirstResponseTime)
+	require.NotNil(t, out[0].ReasoningTokens)
+	assert.EqualValues(t, 14, *out[0].ReasoningTokens)
 	// Malformed legacy metadata must not hide the remaining calls on the page.
 	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: 73, Type: model.LogTypeConsume, CreatedAt: 48, ModelName: "m", Other: "malformed historical value"}).Error)
 	out, _, _, err = model.OwnedChannelConsumption(ctx, 73, 0, 100, "m", 0, 20)
@@ -138,4 +149,32 @@ func TestChannelAdminLifecycleAndWallet(t *testing.T) {
 	assert.Nil(t, pat)
 	_, err = model.HardDeleteUserById(owner.Id)
 	require.Error(t, err)
+}
+
+func TestOwnedSelfAuditIncludesCommittedChangesAcrossStores(t *testing.T) {
+	t.Setenv("TEST_MANAGE_USER_SEPARATE_LOG_DB", "1")
+	_, router := ownedConfigFixture(t)
+	created := ownedConfigRequest(router, "POST", "/", 21, `{"name":"own-audit-draft","base_url":"https://1.1.1.1","models":"alpha","keys":"private-fixture-key"}`)
+	require.Contains(t, created.Body.String(), `"success":true`)
+	created = ownedConfigRequest(router, "POST", "/", 22, `{"name":"other-audit-draft","base_url":"https://1.1.1.1","models":"alpha","keys":"other-fixture-key"}`)
+	require.Contains(t, created.Body.String(), `"success":true`)
+	for _, row := range []model.AuditLog{
+		{UserId: 21, ActorRole: common.RoleChannelAdminUser, EventId: "login-21", Category: model.AuditCategoryLogin, Action: "user.login", Content: "own login", CreatedAt: common.GetTimestamp() + 10},
+		{UserId: 22, ActorRole: common.RoleChannelAdminUser, EventId: "login-22", Category: model.AuditCategoryLogin, Action: "user.login", Content: "other login", CreatedAt: common.GetTimestamp() + 10},
+		{UserId: 21, ActorRole: common.RoleRootUser, EventId: "prior-privileged-21", Category: model.AuditCategoryLogin, Action: "user.login", Content: "prior platform role", CreatedAt: common.GetTimestamp() + 10},
+	} {
+		require.NoError(t, model.LOG_DB.Create(&row).Error)
+	}
+	read := func(query string) string {
+		return ownedConfigRequest(router, "GET", "/api/audit/self"+query, 21, "").Body.String()
+	}
+	first := read("?p=1&page_size=1")
+	assert.Contains(t, first, "own login")
+	assert.Contains(t, first, `"total":2`)
+	second := read("?p=2&page_size=1&username=someone-else")
+	assert.Contains(t, second, "own-audit-draft")
+	for _, secret := range []string{"channel.audit_receipt", "other-audit-draft", "other login", "prior platform role", "private-fixture-key", "root_info", "admin_info"} {
+		assert.NotContains(t, first, secret)
+		assert.NotContains(t, second, secret)
+	}
 }

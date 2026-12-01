@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { fetchOwnedChannelModels } from '@/features/owned-channels/api'
 import { createServerError } from '@/lib/server-error-message'
 
 import { fetchModels, fetchUpstreamModels } from '../api'
@@ -31,6 +32,7 @@ type DiscoveryState = {
 export type ChannelModelDiscoveryRequest =
   | { kind: 'saved'; channelId: number }
   | { kind: 'preview'; data: Parameters<typeof fetchModels>[0] }
+  | { kind: 'owned'; data: Parameters<typeof fetchOwnedChannelModels>[0] }
 
 type ChannelModelDiscoveryProps = {
   enabled: boolean
@@ -61,10 +63,19 @@ export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
     const requestSequence = ++sequence.current
     setState((previous) => ({ status: 'loading', models: previous.models }))
     try {
-      const response =
-        props.request.kind === 'saved'
-          ? await fetchUpstreamModels(props.request.channelId)
-          : await fetchModels(props.request.data)
+      const request = props.request
+      let response
+      switch (request.kind) {
+        case 'saved':
+          response = await fetchUpstreamModels(request.channelId)
+          break
+        case 'preview':
+          response = await fetchModels(request.data)
+          break
+        case 'owned':
+          response = await fetchOwnedChannelModels(request.data)
+          break
+      }
       if (requestSequence !== sequence.current) return
       if (!response.success) {
         throw createServerError(response, 'Failed to fetch models')

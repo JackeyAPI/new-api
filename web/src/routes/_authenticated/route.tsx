@@ -41,11 +41,17 @@ export const Route = createFileRoute('/_authenticated')({
     }
     if (
       auth.user.role === ROLE.CHANNEL_ADMIN &&
-      !['/my-channels', '/security'].includes(
-        location.pathname.replace(/\/$/, '')
-      )
+      ![
+        '/channels',
+        '/my-channels',
+        '/security',
+        '/profile',
+        '/usage-logs',
+        '/usage-logs/common',
+        '/usage-logs/audit',
+      ].includes(location.pathname.replace(/\/$/, ''))
     ) {
-      throw redirect({ to: '/my-channels' })
+      throw redirect({ to: '/channels' })
     }
   },
   component: AuthenticatedLayout,

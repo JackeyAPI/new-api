@@ -1,10 +1,12 @@
 package model
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -147,18 +149,70 @@ func insertAuditLog(db *gorm.DB, entry AuditLog, clickHouse bool) error {
 }
 
 func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {
-	logDB := LOG_DB
-	if filter.ChannelID != 0 {
-		if viewerRole != common.RoleRootUser || filter.SelfView {
-			return nil, 0, errors.New("channel audit requires root")
-		}
-		logDB = DB // the ledger committed atomically with the channel mutation
+	if filter.ChannelID != 0 && (viewerRole != common.RoleRootUser || filter.SelfView) {
+		return nil, 0, errors.New("channel audit requires root")
 	}
-	query := logDB.Model(&AuditLog{})
+	store := LOG_DB
+	if filter.ChannelID != 0 {
+		store = DB // the ledger committed atomically with the channel mutation
+	}
+	logs, total, err := readAuditLogPage(auditLogQuery(store, filter, viewerRole, store == LOG_DB), filter.ChannelID != 0, start, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	projectAuditLogs(logs, filter.SelfView, viewerRole)
+	return logs, total, nil
+}
+
+// Read login/security events from the configured log store and channel events
+// from the committed ledger. A receipt in the log store represents a proposed
+// mutation and must never appear as a successful change in the account history.
+func GetChannelAdminAuditLogs(ctx context.Context, filter AuditLogFilter, start, limit int) ([]*AuditLog, int64, error) {
+	const maxRows = 10000
+	if filter.UserId <= 0 || !filter.SelfView || filter.ChannelID != 0 || start < 0 || limit <= 0 || limit > 100 {
+		return nil, 0, errors.New("invalid channel administrator audit query")
+	}
+	start = min(start, maxRows)
+	primary := auditLogQuery(LOG_DB.WithContext(ctx), filter, common.RoleChannelAdminUser, true).
+		Where("action <> ?", "channel.audit_receipt")
+	if LOG_DB == DB {
+		rows, total, err := readAuditLogPage(primary, false, start, min(limit, maxRows-start))
+		projectAuditLogs(rows, true, common.RoleChannelAdminUser)
+		return rows, min(total, maxRows), err
+	}
+	end := min(start+limit, maxRows)
+	take := end
+	if start == end {
+		take = 0
+	}
+	primaryRows, primaryTotal, err := readAuditLogPage(primary, false, 0, take)
+	if err != nil {
+		return nil, 0, err
+	}
+	ledger := auditLogQuery(DB.WithContext(ctx), filter, common.RoleChannelAdminUser, false).
+		Where("channel_id > 0 AND action <> ?", "channel.audit_receipt")
+	ledgerRows, ledgerTotal, err := readAuditLogPage(ledger, false, 0, take)
+	if err != nil {
+		return nil, 0, err
+	}
+	rows := append(primaryRows, ledgerRows...)
+	slices.SortFunc(rows, func(a, b *AuditLog) int {
+		if byTime := cmp.Compare(b.CreatedAt, a.CreatedAt); byTime != 0 {
+			return byTime
+		}
+		return strings.Compare(b.EventId, a.EventId)
+	})
+	rows = rows[min(start, len(rows)):min(end, len(rows))]
+	projectAuditLogs(rows, true, common.RoleChannelAdminUser)
+	return rows, min(primaryTotal+ledgerTotal, maxRows), nil
+}
+
+func auditLogQuery(db *gorm.DB, filter AuditLogFilter, viewerRole int, logStore bool) *gorm.DB {
+	query := db.Model(&AuditLog{})
 	if filter.ChannelID != 0 {
 		query = query.Where("channel_id = ? AND action <> ?", filter.ChannelID, "channel.audit_receipt")
 	}
-	if logDB == LOG_DB && common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if logStore && common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// Decode native JSON through database/sql as text for AuditOther.Scan.
 		// Preserve numeric metadata instead of returning quoted Int64 values.
 		query = query.WithContext(clickhouse.Context(query.Statement.Context, clickhouse.WithSettings(clickhouse.Settings{
@@ -166,7 +220,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 			"output_format_json_quote_64bit_integers":   0,
 		})))
 	}
-	if viewerRole < common.RoleRootUser {
+	if filter.SelfView && viewerRole == common.RoleChannelAdminUser {
+		query = query.Where("actor_role = ?", viewerRole)
+	} else if viewerRole < common.RoleRootUser {
 		query = query.Where("actor_role IN ?", []int{common.RoleCommonUser, common.RoleChannelAdminUser, common.RoleAdminUser})
 	}
 	if filter.UserId > 0 {
@@ -196,21 +252,32 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	if filter.Success != nil {
 		query = query.Where("success = ?", *filter.Success)
 	}
+	return query
+}
+
+func readAuditLogPage(query *gorm.DB, ledgerOrder bool, start, limit int) ([]*AuditLog, int64, error) {
 	var total int64
-	if err := query.Count(&total).Error; err != nil {
+	if err := query.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	logs := make([]*AuditLog, 0)
-	if filter.ChannelID != 0 {
+	if limit == 0 {
+		return logs, total, nil
+	}
+	if ledgerOrder {
 		query = query.Order("id DESC")
 	}
 	if err := query.Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error; err != nil {
 		return nil, 0, err
 	}
+	return logs, total, nil
+}
+
+func projectAuditLogs(logs []*AuditLog, selfView bool, viewerRole int) {
 	visibility := logOtherVisibilityUser
-	if !filter.SelfView && viewerRole >= common.RoleRootUser {
+	if !selfView && viewerRole >= common.RoleRootUser {
 		visibility = logOtherVisibilityRoot
-	} else if !filter.SelfView && viewerRole >= common.RoleAdminUser {
+	} else if !selfView && viewerRole >= common.RoleAdminUser {
 		visibility = logOtherVisibilityAdmin
 	}
 	for _, entry := range logs {
@@ -222,7 +289,6 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 			entry.Other.AuditInfo = nil
 		}
 	}
-	return logs, total, nil
 }
 
 // UserAccessTokenStatus describes the legacy users.access_token credential.

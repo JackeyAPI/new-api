@@ -21,6 +21,12 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import {
+  createOwnedChannel,
+  saveOwnedChannel,
+  updateOwnedChannelKeys,
+} from '@/features/owned-channels/api'
+import type { OwnedChannel } from '@/features/owned-channels/types'
+import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
@@ -37,10 +43,12 @@ import {
   transformFormDataToUpdatePayload,
   type ChannelFormValues,
 } from '../lib'
+import { transformOwnedChannelFormToPayload } from '../lib/channel-form'
 import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
   currentRow?: Channel | null
+  owned?: { row?: OwnedChannel | null; locked: boolean }
   getInitialForm: () => ChannelFormValues | undefined
   isEditing: boolean
   isMultiKeyChannel: boolean
@@ -70,9 +78,45 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
   )
 
   return useMutation({
+    gcTime: props.owned ? 0 : undefined,
     mutationFn: async (
       data: ChannelFormValues
     ): Promise<{ messageKey: string; channelId?: number }> => {
+      if (props.owned) {
+        const row = props.owned.row ?? undefined
+        const payload = transformOwnedChannelFormToPayload(
+          data,
+          row,
+          props.multiKeyStrategyChanged
+        )
+        if (row && props.owned.locked) {
+          const expected = {
+            expected_base_url: row.base_url,
+            expected_type: row.type,
+          }
+          if (payload.keys) {
+            await updateOwnedChannelKeys(row.id, {
+              ...expected,
+              action: payload.key_mode ?? 'replace',
+              keys: payload.keys,
+              strategy: payload.key_strategy,
+            })
+          } else if (payload.key_strategy) {
+            await updateOwnedChannelKeys(row.id, {
+              ...expected,
+              action: 'strategy',
+              strategy: payload.key_strategy,
+            })
+          }
+        } else if (row) {
+          await saveOwnedChannel(row.id, payload)
+        } else {
+          await createOwnedChannel(payload)
+        }
+        return {
+          messageKey: row ? SUCCESS_MESSAGES.UPDATED : SUCCESS_MESSAGES.CREATED,
+        }
+      }
       if (props.isEditing && props.currentRow) {
         const initial = props.getInitialForm()
         const payload = initial?.owner_user_id

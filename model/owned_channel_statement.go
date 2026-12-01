@@ -134,8 +134,8 @@ func channelStatementDay(db *gorm.DB, channelID int, start, end int64) ([]Channe
 	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		modelColumn = "BINARY model_name"
 	}
-	read := ownedCacheTokenColumn("cache_tokens")
-	write := "COALESCE(" + ownedCacheTokenColumn("cache_write_tokens") + ", " + ownedCacheTokenColumn("cache_creation_tokens") + ")"
+	read := ownedLogCounterColumn("cache_tokens")
+	write := "COALESCE(" + ownedLogCounterColumn("cache_write_tokens") + ", " + ownedLogCounterColumn("cache_creation_tokens") + ")"
 	usage := logs.Session(&gorm.Session{}).Select(modelColumn + " AS model_name, prompt_tokens, completion_tokens, " + read + " AS cache_read, " + write + " AS cache_created")
 	// SUM alone silently skips NULL. A cache total is complete only if
 	// every included consumption record reported that counter.

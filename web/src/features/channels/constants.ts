@@ -28,6 +28,8 @@ export const CHANNEL_PRIORITY_GUIDE_KEYS = {
 
 export const CHANNEL_TYPE_OLLAMA = 4
 
+export const CHANNEL_TYPE_ADVANCED_CUSTOM = 58
+
 export const CHANNEL_TYPE_SUB2API = 59
 
 export const CHANNEL_TYPE_NEW_API = 60
@@ -37,6 +39,20 @@ export const CHANNEL_TYPE_TASK_PLUGIN = 61
 export const CHANNEL_TYPE_VLLM = 62
 
 export const CHANNEL_TYPE_SGLANG = 63
+
+/** API-key providers supported by the supplier-owned channel API. */
+export const OWNED_CHANNEL_TYPES: ReadonlySet<number> = new Set([
+  1,
+  3,
+  14,
+  24,
+  33,
+  41,
+  43,
+  CHANNEL_TYPE_ADVANCED_CUSTOM,
+  CHANNEL_TYPE_SUB2API,
+  CHANNEL_TYPE_NEW_API,
+])
 
 export const CHANNEL_TYPES = {
   0: 'Unknown',
@@ -211,6 +227,10 @@ export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {
   }
   return ordered
 })()
+
+export const OWNED_CHANNEL_TYPE_OPTIONS = CHANNEL_TYPE_OPTIONS.filter(
+  (option) => OWNED_CHANNEL_TYPES.has(option.value)
+)
 
 export function channelTypeOptionsForTaskPluginBind(
   canBindTaskPlugin: boolean

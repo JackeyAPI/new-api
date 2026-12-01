@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { AdvancedCustomConfig } from '@/features/channels/types'
+
 export type DisableReason =
   | 'authorization'
   | 'rate_limit'
@@ -39,6 +41,19 @@ export type OwnedChannel = {
   base_url: string
   platform_blocked: boolean
   remark: string
+  advanced_custom?: AdvancedCustomConfig
+  cloud?: OwnedCloudOptions
+}
+
+export type OwnedCloudOptions = {
+  azure_version?: string
+  azure_responses_version?: string
+  aws_key_type?: 'ak_sk' | 'api_key'
+  aws_api_type?: 'invoke_model' | 'mantle'
+  vertex_key_type?: 'json' | 'api_key'
+  vertex_api_version?: 'v1' | 'v1beta1'
+  vertex_project_id?: string
+  vertex_region?: string
 }
 
 export type OwnedChannelPage<T> = {
@@ -54,8 +69,13 @@ export type ChannelConsumption = {
   model_name: string
   prompt_tokens: number
   completion_tokens: number
+  is_stream: boolean
+  use_time: number
+  frt: number | null
+  reasoning_tokens: number | null
   cache_read_tokens: number | null
   cache_creation_tokens: number | null
+  request_id: string | null
   upstream_request_id: string | null
 }
 
@@ -105,7 +125,7 @@ export type OwnedKeyList = {
 }
 
 export type KeyUpdate =
-  | { action: 'append' | 'replace'; keys: string }
+  | { action: 'append' | 'replace'; keys: string; strategy?: KeyStrategy }
   | { action: 'enable' | 'disable' | 'delete'; key_id: string }
   | { action: 'strategy'; strategy: KeyStrategy }
 
@@ -114,4 +134,11 @@ export type OwnedChannelConfig = Pick<
   'name' | 'type' | 'remark' | 'base_url' | 'models'
 > & {
   keys?: string
+  mode?: 'single' | 'batch' | 'multi_to_single'
+  key_mode?: 'append' | 'replace'
+  key_strategy?: KeyStrategy
+  expected_base_url?: string
+  expected_type?: number
+  advanced_custom?: AdvancedCustomConfig
+  cloud?: OwnedCloudOptions
 }

@@ -2,10 +2,15 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -14,7 +19,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +32,17 @@ import (
 type admissionTestTransport func(*http.Request) (*http.Response, error)
 
 func (rt admissionTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
+type ownedFixtureDNS struct{}
+
+func (ownedFixtureDNS) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	switch host {
+	case "bedrock-runtime.us-east-1.amazonaws.com", "bedrock-mantle.us-east-1.api.aws", "aiplatform.googleapis.com":
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	default:
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+}
 
 func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gin.Engine) {
 	t.Helper()
@@ -40,7 +59,8 @@ func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gi
 		upstream = probe[0]
 	}
 	router.Use(func(c *gin.Context) {
-		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), OwnedProbeTransportKey{}, upstream))
+		ctx := context.WithValue(c.Request.Context(), OwnedProbeTransportKey{}, upstream)
+		c.Request = c.Request.WithContext(service.WithOwnedChannelTestDNS(ctx, ownedFixtureDNS{}))
 		id, _ := strconv.Atoi(c.GetHeader("test-owner"))
 		c.Set("id", id)
 		c.Set("role", common.RoleChannelAdminUser)
@@ -49,6 +69,9 @@ func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gi
 	})
 	router.POST("/", CreateOwnedChannel)
 	router.GET("/", GetOwnedChannels)
+	router.GET("/api/audit/self", GetAuditLogs)
+	router.POST("/fetch_models", FetchOwnedChannelModels)
+	router.POST("/:id/test", TestOwnedChannelConnectivity)
 	router.PATCH("/:id", UpdateOwnedChannel)
 	router.POST("/:id/status", SetOwnedChannelStatus)
 	router.PATCH("/:id/keys", UpdateOwnedChannelKeys)
@@ -417,4 +440,206 @@ func TestOwnedAdmissionRejectsUnverifiedAndStaleCandidates(t *testing.T) {
 	path := "/" + strconv.Itoa(ch.Id)
 	require.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"models":"not-approved"}`).Body.String(), `"success":false`)
 	require.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"name":"also-locked"}`).Body.String(), `"success":false`)
+}
+
+func TestOwnedChannelBatchDraftCreation(t *testing.T) {
+	db, router := ownedConfigFixture(t)
+	t.Setenv("OWNED_CHANNEL_LIMIT", "3")
+	create := func(owner int, mode, strategy, keys string) string {
+		body := fmt.Sprintf(`{"name":"Supplier batch","mode":%q,"key_strategy":%q,"keys":%q,"models":"alpha","base_url":"https://1.1.1.1"}`, mode, strategy, keys)
+		return ownedConfigRequest(router, "POST", "/", owner, body).Body.String()
+	}
+	assert.Contains(t, create(21, "batch", "", "first-credential\nsecond-credential"), `"success":true`)
+	assert.Contains(t, create(21, "batch", "", "third-credential\nfourth-credential"), "Channel limit reached")
+	assert.Contains(t, create(22, "multi_to_single", "polling", "first-credential\nsecond-credential"), `"success":true`)
+	var rows []model.Channel
+	require.NoError(t, db.Order("id").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	assert.Equal(t, "Supplier batch (1)", rows[0].Name)
+	assert.Equal(t, "Supplier batch (2)", rows[1].Name)
+	assert.Equal(t, []string{"first-credential"}, rows[0].GetKeys())
+	assert.Equal(t, []string{"second-credential"}, rows[1].GetKeys())
+	assert.Equal(t, []string{"first-credential", "second-credential"}, rows[2].GetKeys())
+	assert.Equal(t, constant.MultiKeyModePolling, rows[2].ChannelInfo.MultiKeyMode)
+	var abilities int64
+	require.NoError(t, db.Model(&model.Ability{}).Count(&abilities).Error)
+	assert.Zero(t, abilities)
+	for _, row := range rows {
+		assert.Empty(t, row.Group)
+		assert.Zero(t, row.GetWeight())
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, row.Status)
+		var event model.AuditLog
+		require.NoError(t, db.Where("channel_id = ? AND action = ?", row.Id, "channel.create").Take(&event).Error)
+		encoded, err := common.Marshal(event)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), "first-credential")
+		assert.NotContains(t, string(encoded), "second-credential")
+	}
+}
+
+func TestOwnedAdvancedCustomDiscoveryAndRotation(t *testing.T) {
+	upstream := admissionTestTransport(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		var item string
+		switch request.Method + " " + request.URL.Path {
+		case "GET /catalog/models":
+			item = `{"data":[{"id":"chat-model"},{"id":"embedding-model"}]}`
+		case "POST /relay/chat":
+			item = `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`
+		case "POST /relay/embeddings":
+			item = `{"data":[{"embedding":[0.1]}]}`
+		default:
+			t.Errorf("unexpected upstream request path %s", request.URL.Path)
+		}
+		if request.Header.Get("Authorization") != "Bearer initial-fixture-key" && request.Header.Get("Authorization") != "Bearer valid-fixture-key" {
+			status = http.StatusUnauthorized
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(item))}, nil
+	})
+	db, router := ownedConfigFixture(t, upstream)
+	const routes = `{"advanced_routes":[{"incoming_path":"/v1/chat/completions","upstream_path":"/relay/chat","models":["chat-model"]},{"incoming_path":"/v1/embeddings","upstream_path":"/relay/embeddings","models":["embedding-model"]},{"incoming_path":"/v1/models","upstream_path":"/catalog/models"}]}`
+	const malformed = `{"advanced_routes":[{"incoming_path":"/v1/chat/completions","upstream_path":"/relay/chat","auth":{"type":"header","name":"Authorization","value":"a literal credential"}}]}`
+	create := func(config string) string {
+		body := `{"name":"Custom supplier","type":58,"keys":"initial-fixture-key","models":"chat-model,embedding-model","base_url":"https://1.1.1.1","advanced_custom":` + config + `}`
+		return ownedConfigRequest(router, "POST", "/", 21, body).Body.String()
+	}
+	invalid := create(malformed)
+	assert.Contains(t, invalid, ownedAdvancedRouteError)
+	assert.NotContains(t, invalid, "a literal credential")
+	assert.Contains(t, create(routes), `"success":true`)
+	var channel model.Channel
+	require.NoError(t, db.Where("owner_user_id = ?", 21).Take(&channel).Error)
+	dest := "/" + strconv.Itoa(channel.Id)
+	fetch := fmt.Sprintf(`{"type":58,"base_url":"https://1.1.1.1","channel_id":%d,"advanced_custom":%s}`, channel.Id, routes)
+	result := ownedConfigRequest(router, "POST", "/fetch_models", 21, fetch).Body.String()
+	assert.Contains(t, result, `"data":["chat-model","embedding-model"]`)
+	moved := strings.Replace(fetch, "/catalog/models", "/catalog/revised", 1)
+	assert.Contains(t, ownedConfigRequest(router, "POST", "/fetch_models", 21, moved).Body.String(), "Changing upstream requires new credentials")
+	manualTest := ownedConfigRequest(router, "POST", dest+"/test", 21, `{"models":["chat-model","embedding-model"]}`).Body.String()
+	assert.Contains(t, manualTest, `"success":true`)
+	assert.Contains(t, manualTest, `"model":"chat-model"`)
+	assert.Contains(t, manualTest, `"model":"embedding-model"`)
+	assert.NotContains(t, manualTest, `"error":`)
+	assert.Contains(t, ownedConfigRequest(router, "POST", dest+"/test", 21, `{"models":["unconfigured-model"]}`).Body.String(), `"success":false`)
+	assert.Equal(t, http.StatusNotFound, ownedConfigRequest(router, "POST", dest+"/test", 22, `{"models":["chat-model"]}`).Code)
+
+	require.NoError(t, db.Model(&channel).Update("owned_approved_at", 123).Error)
+	rotate := func(key string) string {
+		body := fmt.Sprintf(`{"action":"replace","keys":%q,"expected_base_url":"https://1.1.1.1","expected_type":58}`, key)
+		return ownedConfigRequest(router, "PATCH", dest+"/keys", 21, body).Body.String()
+	}
+	assert.Contains(t, rotate("invalid-fixture-key"), "Connectivity test failed")
+	require.NoError(t, db.Take(&channel, channel.Id).Error)
+	assert.Equal(t, "initial-fixture-key", channel.Key)
+	assert.Contains(t, rotate("valid-fixture-key"), `"success":true`)
+	require.NoError(t, db.Take(&channel, channel.Id).Error)
+	assert.Equal(t, "valid-fixture-key", channel.Key)
+	assert.Contains(t, ownedConfigRequest(router, "PATCH", dest, 21, `{"models":"a-new-model"}`).Body.String(), "requires platform approval")
+}
+
+func TestOwnedCloudProviderConnectivity(t *testing.T) {
+	const oauthToken = "fixture-oauth-token"
+	upstream := admissionTestTransport(func(request *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		var result string
+		switch request.URL.Host {
+		case "1.1.1.1":
+			assert.Equal(t, "azure-demo-key", request.Header.Get("api-key"))
+			if request.Method == http.MethodGet {
+				assert.Equal(t, "/openai/v1/models", request.URL.Path)
+				result = `{"data":[{"id":"deployment.v1"}]}`
+			} else {
+				assert.Equal(t, "/openai/deployments/deployment.v1/chat/completions", request.URL.Path)
+				assert.Equal(t, "2025-04-01-preview", request.URL.Query().Get("api-version"))
+				result = `{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`
+			}
+		case "bedrock-runtime.us-east-1.amazonaws.com", "bedrock-mantle.us-east-1.api.aws":
+			if strings.Contains(request.URL.Host, "mantle") {
+				assert.Equal(t, "/anthropic/v1/messages", request.URL.Path)
+				assert.True(t, strings.HasPrefix(request.Header.Get("Authorization"), "AWS4-HMAC-SHA256"))
+			} else {
+				assert.True(t, strings.HasSuffix(request.URL.Path, "/invoke"))
+				assert.Equal(t, "Bearer bedrock-demo-key", request.Header.Get("Authorization"))
+			}
+			result = `{"type":"message","role":"assistant","content":[{"text":"Hi"}]}`
+		case "www.googleapis.com":
+			assert.Equal(t, "/oauth2/v4/token", request.URL.Path)
+			assert.NoError(t, request.ParseForm())
+			assert.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", request.Form.Get("grant_type"))
+			assert.Len(t, strings.Split(request.Form.Get("assertion"), "."), 3)
+			result = `{"access_token":"` + oauthToken + `","expires_in":3600}`
+		case "aiplatform.googleapis.com":
+			assert.Contains(t, request.URL.Path, "/projects/demo-project/locations/global/publishers/google/models/")
+			assert.Empty(t, request.URL.Query().Get("key"))
+			if strings.Contains(request.URL.Path, "/v1beta1/") {
+				assert.Equal(t, "vertex-demo-key", request.Header.Get("x-goog-api-key"))
+			} else {
+				assert.Equal(t, "Bearer "+oauthToken, request.Header.Get("Authorization"))
+			}
+			result = `{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}`
+		default:
+			t.Errorf("unexpected provider host %s", request.URL.Host)
+			status = http.StatusBadRequest
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(result)), Request: request}, nil
+	})
+	db, router := ownedConfigFixture(t, upstream)
+	const ownerID = 9239
+	require.NoError(t, db.Create(&model.User{Id: ownerID, AffCode: "cloud-fixture", Username: "cloud-fixture-owner", Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	encodedKey, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	require.NoError(t, err)
+	privatePEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encodedKey})
+	account, err := json.Marshal(vertex.Credentials{
+		ProjectID: "demo-project", PrivateKeyID: "vertex-demo-key-id",
+		ClientEmail: "fixture@demo-project.iam.gserviceaccount.com", PrivateKey: string(privatePEM),
+	})
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name, host, model, key, settings string
+		channelType                      int
+	}{
+		{"Azure", "https://1.1.1.1", "deployment.v1", "azure-demo-key", `{"azure_version":"2025-04-01-preview","azure_responses_version":"preview"}`, constant.ChannelTypeAzure},
+		{"Bedrock InvokeModel", "", "claude-sonnet-4-6", "bedrock-demo-key|us-east-1", `{"aws_key_type":"api_key","aws_api_type":"invoke_model"}`, constant.ChannelTypeAws},
+		{"Bedrock Mantle", "", "claude-sonnet-4-6", "AKIA-DEMO-KEY|demo-secret-key|us-east-1", `{"aws_key_type":"ak_sk","aws_api_type":"mantle"}`, constant.ChannelTypeAws},
+		{"Vertex API key", "", "gemini-demo", "vertex-demo-key", `{"vertex_key_type":"api_key","vertex_api_version":"v1beta1","vertex_project_id":"demo-project","vertex_region":"global"}`, constant.ChannelTypeVertexAi},
+		{"Vertex service account", "", "gemini-demo", string(account), `{"vertex_key_type":"json","vertex_api_version":"v1","vertex_region":"global"}`, constant.ChannelTypeVertexAi},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Marshal the credentials separately so multiline and JSON keys are
+			// encoded exactly as the dashboard sends them.
+			key, err := json.Marshal(test.key)
+			require.NoError(t, err)
+			request := fmt.Sprintf(`{"name":%q,"type":%d,"base_url":%q,"models":%q,"keys":%s,"cloud":%s,"mode":"single"}`,
+				test.name, test.channelType, test.host, test.model, key, test.settings)
+			response := ownedConfigRequest(router, "POST", "/", ownerID, request)
+			require.Contains(t, response.Body.String(), `"success":true`)
+			var channel model.Channel
+			require.NoError(t, db.Where("name = ?", test.name).Take(&channel).Error)
+			assert.Equal(t, test.channelType, channel.Type)
+			assert.Empty(t, channel.Group)
+			require.NotEmpty(t, channel.GetBaseURL())
+			dest := "/" + strconv.Itoa(channel.Id)
+			probe := ownedConfigRequest(router, "POST", dest+"/test", ownerID, fmt.Sprintf(`{"models":[%q]}`, test.model)).Body.String()
+			assert.Contains(t, probe, `"success":true`)
+			assert.NotContains(t, probe, `"error":`)
+			if test.channelType == constant.ChannelTypeAzure {
+				result := ownedConfigRequest(router, "POST", "/fetch_models", ownerID, fmt.Sprintf(`{"channel_id":%d,"type":%d,"base_url":%q}`, channel.Id, test.channelType, channel.GetBaseURL())).Body.String()
+				assert.Contains(t, result, `"data":["deployment.v1"]`)
+			}
+			var event model.AuditLog
+			require.NoError(t, db.Where("channel_id = ? AND action = ?", channel.Id, "channel.create").Take(&event).Error)
+			record, err := common.Marshal(event)
+			require.NoError(t, err)
+			assert.Contains(t, string(record), `"cloud"`)
+			assert.NotContains(t, string(record), "PRIVATE KEY")
+			assert.NotContains(t, string(record), "demo-secret-key")
+			assert.NotContains(t, string(record), "fixture-oauth-token")
+			if test.channelType == constant.ChannelTypeAws {
+				body := fmt.Sprintf(`{"action":"replace","keys":"new-fixture-key|eu-west-1","expected_base_url":%q,"expected_type":%d}`, channel.GetBaseURL(), channel.Type)
+				assert.Contains(t, ownedConfigRequest(router, "PATCH", dest+"/keys", ownerID, body).Body.String(), `"success":false`)
+			}
+		})
+	}
 }

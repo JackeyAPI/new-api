@@ -25,8 +25,11 @@ import type { NavGroup } from '@/components/layout/types'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CacheStatsDialog } from '@/features/system-settings/general/channel-affinity/cache-stats-dialog'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
+import { OwnedUsageLogs } from './components/owned-usage-logs'
 import {
   type LogsViewScope,
   UsageLogsProvider,
@@ -186,6 +189,11 @@ function UsageLogsContent() {
 }
 
 export function UsageLogs() {
+  const user = useAuthStore((state) => state.auth.user)
+  if (user?.role === ROLE.CHANNEL_ADMIN) {
+    return <OwnedUsageLogs key={user.id} userId={user.id} />
+  }
+
   return (
     <UsageLogsProvider>
       <UsageLogsContent />

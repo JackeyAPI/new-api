@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
-import { OwnedChannels } from '@/features/owned-channels'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -27,6 +26,6 @@ export const Route = createFileRoute('/_authenticated/my-channels/')({
     if (useAuthStore.getState().auth.user?.role !== ROLE.CHANNEL_ADMIN) {
       throw redirect({ to: '/403' })
     }
+    throw redirect({ to: '/channels', replace: true })
   },
-  component: OwnedChannels,
 })

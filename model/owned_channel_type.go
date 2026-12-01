@@ -8,7 +8,8 @@ import (
 func (channel *Channel) SupportsOwnedChannelAPIKeys() bool {
 	switch channel.Type {
 	case constant.ChannelTypeOpenAI, constant.ChannelTypeAnthropic, constant.ChannelTypeGemini,
-		constant.ChannelTypeDeepSeek, constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI:
+		constant.ChannelTypeDeepSeek, constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI,
+		constant.ChannelTypeAdvancedCustom, constant.ChannelTypeAzure, constant.ChannelTypeAws, constant.ChannelTypeVertexAi:
 		return true
 	}
 	return false

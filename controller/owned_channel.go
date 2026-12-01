@@ -12,27 +12,30 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 type ownedChannelSummary struct {
-	OwnedApprovedAt   int64             `json:"owned_approved_at"`
-	ServiceState      string            `json:"service_state"`
-	DisableReason     string            `json:"disable_reason,omitempty"`
-	StatusAt          int64             `json:"status_at,omitempty"`
-	ModelMapping      map[string]string `json:"model_mapping,omitempty"`
-	LastCallAt        *int64            `json:"last_call_at"`
-	ActivityAvailable bool              `json:"activity_available"`
-	BaseURL           string            `json:"base_url"`
-	PlatformBlocked   bool              `json:"platform_blocked"`
-	Id                int               `json:"id"`
-	Name              string            `json:"name"`
-	Type              int               `json:"type"`
-	Status            int               `json:"status"`
-	Models            string            `json:"models"`
-	Remark            string            `json:"remark"`
+	OwnedApprovedAt   int64                     `json:"owned_approved_at"`
+	ServiceState      string                    `json:"service_state"`
+	DisableReason     string                    `json:"disable_reason,omitempty"`
+	StatusAt          int64                     `json:"status_at,omitempty"`
+	ModelMapping      map[string]string         `json:"model_mapping,omitempty"`
+	LastCallAt        *int64                    `json:"last_call_at"`
+	ActivityAvailable bool                      `json:"activity_available"`
+	BaseURL           string                    `json:"base_url"`
+	PlatformBlocked   bool                      `json:"platform_blocked"`
+	Id                int                       `json:"id"`
+	Name              string                    `json:"name"`
+	Type              int                       `json:"type"`
+	Status            int                       `json:"status"`
+	Models            string                    `json:"models"`
+	Remark            string                    `json:"remark"`
+	AdvancedCustom    *dto.AdvancedCustomConfig `json:"advanced_custom,omitempty"`
+	Cloud             *ownedCloudOptions        `json:"cloud,omitempty"`
 }
 
 // Only fixed categories cross the supplier boundary. Upstream error strings
@@ -58,6 +61,8 @@ func safeOwnedDisableReason(reason string) string {
 func summarizeOwned(ch *model.Channel) ownedChannelSummary {
 	row := ownedChannelSummary{Id: ch.Id, Name: ch.Name, Type: ch.Type, Status: ch.Status, Models: ch.Models,
 		PlatformBlocked: ch.PlatformBlocked, OwnedApprovedAt: ch.OwnedApprovedAt, ServiceState: "pending"}
+	row.AdvancedCustom, _ = readOwnedAdvancedCustom(ch)
+	row.Cloud = ownedCloudConfig(ch)
 	if ch.Remark != nil {
 		row.Remark = *ch.Remark
 	}
@@ -103,16 +108,43 @@ func GetOwnedChannels(c *gin.Context) {
 	var stored []model.Channel
 	query := model.DB.WithContext(c.Request.Context()).Model(&model.Channel{}).
 		Where("owner_user_id = ?", c.GetInt("id"))
+	escapeSearch := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 	if name := strings.TrimSpace(c.Query("name")); name != "" {
-		escaped := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(name)
-		query = query.Where("name LIKE ? ESCAPE '!'", "%"+escaped+"%")
+		pattern := "%" + escapeSearch.Replace(name) + "%"
+		if id, err := strconv.Atoi(name); err == nil && id > 0 {
+			query = query.Where("(name LIKE ? ESCAPE '!' OR id = ?)", pattern, id)
+		} else {
+			query = query.Where("name LIKE ? ESCAPE '!'", pattern)
+		}
 	}
+	if modelName := strings.TrimSpace(c.Query("model")); modelName != "" {
+		query = query.Where("models LIKE ? ESCAPE '!'", "%"+escapeSearch.Replace(modelName)+"%")
+	}
+	if raw, present := c.GetQuery("type"); present {
+		channelType, err := strconv.Atoi(raw)
+		if err != nil || channelType <= 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		query = query.Where("type = ?", channelType)
+	}
+	switch c.Query("status") {
+	case "":
+	case "enabled":
+		query = query.Where("status = ?", common.ChannelStatusEnabled)
+	case "disabled":
+		query = query.Where("status <> ?", common.ChannelStatusEnabled)
+	default:
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := query.Select("id", "name", "type", "status", "models", "remark", "base_url", "platform_blocked", "owned_approved_at", "owner_user_id", "group", "weight", "model_mapping", "other_info").
+	if err := query.Select("id", "name", "type", "status", "models", "remark", "base_url", "platform_blocked", "owned_approved_at", "owner_user_id", "group", "weight", "model_mapping", "other_info", "settings", "other").
 		Order("id desc").Offset(page.GetStartIdx()).Limit(page.GetPageSize()).Find(&stored).Error; err != nil {
 		common.ApiError(c, err)
 		return

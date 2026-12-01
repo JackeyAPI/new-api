@@ -20,11 +20,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   createMemoryHistory,
   createRootRoute,
+  createRoute,
   createRouter,
   RouterContextProvider,
 } from '@tanstack/react-router'
 import {
-  fireEvent,
   render,
   renderHook,
   screen,
@@ -69,9 +69,23 @@ function renderChannels() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  const rootRoute = createRootRoute()
+  const routeTree = rootRoute.addChildren([
+    createRoute({ getParentRoute: () => rootRoute, path: '/channels' }),
+    createRoute({
+      getParentRoute: () => rootRoute,
+      path: '/usage-logs/$section',
+    }),
+  ])
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: ['/channels'] }),
+  })
   return render(
     <QueryClientProvider client={client}>
-      <OwnedChannels />
+      <RouterContextProvider router={router}>
+        <OwnedChannels />
+      </RouterContextProvider>
     </QueryClientProvider>
   )
 }
@@ -86,26 +100,19 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-test.each([
-  [ROLE.USER, false],
-  [ROLE.CHANNEL_ADMIN, true],
-  [ROLE.ADMIN, false],
-  [ROLE.SUPER_ADMIN, false],
-])(
-  'owned-channel navigation is shown only for the exact role (role %i)',
-  (role, visible) => {
-    useAuthStore.getState().auth.setUser({ id: 8, username: 'viewer', role })
-    const { result } = renderHook(() => useSidebarData())
-    const links = result.current.navGroups.flatMap((group) => group.items)
-    if (role === ROLE.CHANNEL_ADMIN) {
-      expect(links.map((link) => link.url)).toEqual([
-        '/my-channels',
-        '/security',
-      ])
-    }
-    expect(links.some((item) => item.url === '/my-channels')).toBe(visible)
-  }
-)
+test('channel admins use the usual sidebar groups and paths for their permitted features', () => {
+  const { result } = renderHook(() => useSidebarData())
+  expect(
+    result.current.navGroups.map(({ id, items }) => [
+      id,
+      items.map((item) => item.url),
+    ])
+  ).toEqual([
+    ['general', ['/usage-logs/common', '/usage-logs/audit']],
+    ['personal', ['/profile', '/security']],
+    ['admin', ['/channels']],
+  ])
+})
 
 test('older sidebar preferences cannot hide account security or restore other workspaces for a channel admin', () => {
   function Navigation() {
@@ -135,6 +142,11 @@ test('older sidebar preferences cannot hide account security or restore other wo
   const client = new QueryClient()
   client.setQueryData(['status'], {
     SidebarModulesAdmin: JSON.stringify({ personal: { enabled: false } }),
+    HeaderNavModules: JSON.stringify({
+      home: true,
+      console: true,
+      docs: false,
+    }),
   })
   const router = createRouter({
     routeTree: createRootRoute(),
@@ -149,17 +161,28 @@ test('older sidebar preferences cannot hide account security or restore other wo
       </RouterContextProvider>
     </QueryClientProvider>
   )
-  for (const region of screen.getAllByRole('navigation')) {
-    expect(
-      within(region)
-        .getAllByRole('link')
-        .map((item) => item.getAttribute('href'))
-    ).toEqual(['/my-channels', '/security'])
-  }
+  expect(
+    within(screen.getByRole('navigation', { name: 'Sidebar' }))
+      .getAllByRole('link')
+      .map((item) => item.getAttribute('href'))
+  ).toEqual([
+    '/usage-logs/common',
+    '/usage-logs/audit',
+    '/profile',
+    '/security',
+    '/channels',
+  ])
+  const topLinks = within(screen.getByRole('navigation', { name: 'Header' }))
+    .getAllByRole('link')
+    .map((item) => item.getAttribute('href'))
+  expect(topLinks).toEqual(expect.arrayContaining(['/', '/channels']))
+  expect(topLinks).not.toContain('/usage-logs/common')
+  expect(topLinks).not.toContain('/usage-logs/audit')
+  expect(topLinks).not.toContain('/security')
 })
 
 test.each(['desktop', 'mobile'])(
-  'the %s account menu offers owned channels, security and sign out',
+  'the %s account menu offers profile, security and sign out',
   async (surface) => {
     const client = new QueryClient()
     client.setQueryData(['status'], {
@@ -181,10 +204,10 @@ test.each(['desktop', 'mobile'])(
               onClose={vi.fn()}
               homeUrl='/'
               displayLogo={null}
-              displaySiteName='Console'
+              displaySiteName='Review site'
               loading={false}
               logoLoaded
-              mobileLinksList={[{ href: '/wallet', title: 'Wallet' }]}
+              mobileLinksList={[{ href: '/channels', title: 'Console' }]}
               showAuthButtons
               user={user}
             />
@@ -197,23 +220,24 @@ test.each(['desktop', 'mobile'])(
       const menu = within(await screen.findByRole('menu'))
       expect(
         menu.getAllByRole('menuitem').map((item) => item.textContent)
-      ).toEqual(['My Channels', 'Security & Access', 'Sign out'])
+      ).toEqual(['Profile', 'Security & Access', 'Sign out'])
     } else {
-      expect(screen.getByRole('link', { name: 'My Channels' })).toHaveAttribute(
+      expect(screen.getByRole('link', { name: 'Console' })).toHaveAttribute(
         'href',
-        '/my-channels'
+        '/channels'
       )
       expect(
         screen.getByRole('link', { name: 'Security & Access' })
       ).toHaveAttribute('href', '/security')
-      await userEvent.click(screen.getByRole('button', { name: 'Sign out' }))
-      expect(await screen.findByRole('alertdialog')).toBeVisible()
       expect(
         screen.queryByRole('link', { name: 'Wallet' })
       ).not.toBeInTheDocument()
-      expect(
-        screen.queryByRole('link', { name: 'Profile' })
-      ).not.toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Profile' })).toHaveAttribute(
+        'href',
+        '/profile'
+      )
+      await userEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+      expect(await screen.findByRole('alertdialog')).toBeVisible()
     }
   }
 )
@@ -232,10 +256,9 @@ test('submitting a trimmed channel name searches the owned collection from page 
     params: { p: 2, page_size: 20 },
   })
   await userEvent.type(
-    screen.getByRole('textbox', { name: 'Name' }),
+    screen.getByPlaceholderText('Filter by name or ID...'),
     ' Partner '
   )
-  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
   expect(await screen.findByText('Search result')).toBeVisible()
   expect(get).toHaveBeenLastCalledWith('/api/owned-channel/', {
     params: { p: 1, page_size: 20, name: 'Partner' },
@@ -281,94 +304,16 @@ test('a platform block disables the owner enable action', async () => {
   ).toBeDisabled()
 })
 
-test.each([
-  { type: 1, url: 'https://different.example', needsKey: true },
-  { type: 14, url: channel.base_url, needsKey: true },
-  { type: 1, url: 'https://upstream.example:8443', needsKey: true },
-  { type: 1, url: 'https://upstream.example:443/new-path', needsKey: false },
-])(
-  'editing to upstream $url and type $type requires a fresh key only for changed bindings',
-  async ({ type, url, needsKey }) => {
-    vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
-    const patch = vi
-      .spyOn(api, 'patch')
-      .mockResolvedValue({ data: { success: true } })
-    renderChannels()
-    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-    const dialog = within(
-      await screen.findByRole('dialog', { name: 'Edit Channel' })
-    )
-    fireEvent.change(dialog.getByRole('textbox', { name: 'Base URL' }), {
-      target: { value: url },
-    })
-    await userEvent.selectOptions(
-      dialog.getByRole('combobox', { name: 'Channel type' }),
-      String(type)
-    )
-    await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
-    if (needsKey) {
-      expect(await dialog.findByText('API key is required')).toBeVisible()
-      expect(patch).not.toHaveBeenCalled()
-      await userEvent.type(
-        dialog.getByRole('textbox', { name: 'API Key' }),
-        'fresh-credential'
-      )
-      await userEvent.click(dialog.getByRole('button', { name: 'Save' }))
-    }
-    await waitFor(() =>
-      expect(patch).toHaveBeenCalledWith(
-        '/api/owned-channel/27',
-        expect.objectContaining({
-          type,
-          base_url: url,
-          keys: needsKey ? 'fresh-credential' : undefined,
-        })
-      )
-    )
-  }
-)
-
-test('creating a channel sends supplier configuration to the owned-channel endpoint', async () => {
-  const user = userEvent.setup()
+test('the standard page opens the shared channel create drawer', async () => {
   vi.spyOn(api, 'get').mockResolvedValue(page([]))
-  const post = vi
-    .spyOn(api, 'post')
-    .mockResolvedValue({ data: { success: true } })
   renderChannels()
-
-  await user.click(
+  await userEvent.click(
     await screen.findByRole('button', { name: 'Create Channel' })
   )
-  const create = within(screen.getByRole('dialog', { name: 'Create Channel' }))
+  const drawer = await screen.findByRole('dialog')
   expect(
-    create.getByText(
-      /assigns a routing group and sets a weight greater than zero/
-    )
+    within(drawer).getByRole('tablist', { name: 'Provider source' })
   ).toBeVisible()
-  await user.type(create.getByRole('textbox', { name: 'Name' }), 'New Relay')
-  await user.type(
-    create.getByRole('textbox', { name: 'Base URL' }),
-    'https://upstream.example'
-  )
-  await user.type(
-    create.getByRole('textbox', { name: 'API Key' }),
-    'test-credential'
-  )
-  await user.click(create.getByRole('button', { name: 'Create' }))
-
-  await waitFor(() =>
-    expect(post).toHaveBeenCalledWith('/api/owned-channel/', {
-      name: 'New Relay',
-      type: 1,
-      base_url: 'https://upstream.example',
-      remark: '',
-      models: '',
-      keys: 'test-credential',
-    })
-  )
-  await waitFor(() =>
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-  )
 })
 
 test('replacing all keys in the selected channel requires confirmation', async () => {
@@ -402,21 +347,18 @@ test('replacing all keys in the selected channel requires confirmation', async (
     .mockResolvedValue({ data: { success: true } })
   renderChannels()
 
-  await user.click(await screen.findByRole('button', { name: 'Manage Keys' }))
-  const manager = within(screen.getByRole('dialog', { name: 'Manage Keys' }))
+  await user.click(await screen.findByRole('button', { name: 'Open menu' }))
+  await user.click(await screen.findByRole('menuitem', { name: 'Edit' }))
+  const manager = within(await screen.findByRole('dialog'))
   expect(await manager.findByText('••••AAAA')).toBeInTheDocument()
   expect(
     manager.getByRole('button', { name: 'Delete ••••AAAA' })
   ).toBeDisabled()
-  await user.selectOptions(
-    manager.getByRole('combobox', { name: 'Key Update Mode' }),
-    'replace'
-  )
   await user.type(
     manager.getByRole('textbox', { name: 'API Key' }),
     'replacement-credential'
   )
-  await user.click(manager.getByRole('button', { name: 'Verify and replace' }))
+  await user.click(manager.getByRole('button', { name: 'Update Channel' }))
   const confirm = within(await screen.findByRole('alertdialog'))
   expect(
     confirm.getByText(/new requests on this live channel/i)
@@ -424,12 +366,14 @@ test('replacing all keys in the selected channel requires confirmation', async (
   expect(patch).not.toHaveBeenCalled()
   await user.click(confirm.getByRole('button', { name: 'Verify and replace' }))
 
-  expect(await manager.findByText('Invalid parameters')).toBeInTheDocument()
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
   expect(manager.getByText('••••AAAA')).toBeInTheDocument()
   const draft = manager.getByRole('textbox', { name: 'API Key' })
   expect(draft).toHaveValue('replacement-credential')
   await user.type(draft, '-corrected')
-  await user.click(manager.getByRole('button', { name: 'Verify and replace' }))
+  await user.click(manager.getByRole('button', { name: 'Update Channel' }))
   await user.click(
     within(await screen.findByRole('alertdialog')).getByRole('button', {
       name: 'Verify and replace',
@@ -444,57 +388,25 @@ test('replacing all keys in the selected channel requires confirmation', async (
     })
   )
   await waitFor(() =>
-    expect(manager.getByRole('textbox', { name: 'API Key' })).toHaveValue('')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   )
 })
 
-test('usage filters query the selected channel and display its isolated usage counters', async () => {
-  const user = userEvent.setup()
-  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/owned-channel/') return page([channel])
-    return page([
-      {
-        created_at: 1_700_000_000,
-        model_name: 'relay-model',
-        quota: 30,
-        prompt_tokens: 8,
-        completion_tokens: 12,
-      },
-    ])
-  })
+test('the row action links to standard usage logs with its own channel selected', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
   renderChannels()
-
-  await user.click(await screen.findByRole('button', { name: 'Usage Logs' }))
-  const logs = within(screen.getByRole('dialog', { name: 'Usage Logs' }))
-  expect(await logs.findByText('relay-model')).toBeInTheDocument()
-  expect(logs.queryByRole('columnheader', { name: 'Cost' })).toBeNull()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Open menu' })
+  )
   expect(
-    logs.getByRole('columnheader', { name: 'Cache Read Tokens' })
-  ).toBeInTheDocument()
-  await user.type(
-    logs.getByRole('textbox', { name: 'Model Name' }),
-    'relay-model'
-  )
-  await user.type(
-    logs.getByRole('textbox', { name: 'Upstream Request ID' }),
-    'Exact_ID%'
-  )
-  await user.click(logs.getByRole('button', { name: 'Apply Filters' }))
-  await waitFor(() =>
-    expect(get).toHaveBeenCalledWith('/api/owned-channel/27/consumption', {
-      params: expect.objectContaining({
-        model_name: 'relay-model',
-        upstream_request_id: 'Exact_ID%',
-        p: 1,
-      }),
-    })
-  )
+    await screen.findByRole('menuitem', { name: 'Usage Logs' })
+  ).toHaveAttribute('href', '/usage-logs/common?channel=27')
 })
 
 test('approved suppliers can test or rotate credentials while configuration stays locked after a pause', async () => {
-  const post = vi
-    .spyOn(api, 'post')
-    .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: [{ model: 'example-model', time: 0.02 }] },
+  })
   vi.spyOn(api, 'get').mockResolvedValue(
     page([
       {
@@ -510,16 +422,29 @@ test('approved suppliers can test or rotate credentials while configuration stay
   )
   renderChannels()
   expect(await screen.findByText('Paused by supplier')).toBeVisible()
-  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
   expect(screen.getByText('example-model → supplier-model')).toBeVisible()
   expect(screen.getByText('No recorded calls')).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Manage Keys' })).toBeEnabled()
-  await userEvent.click(screen.getByRole('button', { name: 'Test connection' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  expect(await screen.findByRole('menuitem', { name: 'Edit' })).toBeEnabled()
+  expect(
+    screen.getByRole('menuitem', { name: 'Fetch Models' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.queryByRole('menuitem', { name: 'Manage Keys' })
+  ).not.toBeInTheDocument()
+  await userEvent.click(
+    screen.getByRole('menuitem', { name: 'Test Connection' })
+  )
   expect(post).not.toHaveBeenCalled()
-  const confirm = within(await screen.findByRole('alertdialog'))
-  await userEvent.click(confirm.getByRole('button', { name: 'Run test' }))
-  await waitFor(() =>
-    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/test', {})
+  const dialog = within(
+    await screen.findByRole('dialog', { name: /Test Channel Connection/ })
+  )
+  await userEvent.click(dialog.getByRole('button', { name: 'Test Connection' }))
+  expect(await dialog.findByText('Success')).toBeVisible()
+  expect(post).toHaveBeenCalledWith(
+    '/api/owned-channel/27/test',
+    { models: ['example-model'] },
+    expect.anything()
   )
 })
 

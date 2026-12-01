@@ -55,6 +55,7 @@ interface LogsFilterToolbarProps<TData> {
   hasAdvancedActiveFilters?: boolean
   advancedFilterCount?: number
   searchLoading?: boolean
+  searchDisabled?: boolean
   onReset: () => void
   onSearch: () => void
   className?: string
@@ -176,7 +177,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
               <Button
                 type='button'
                 onClick={props.onSearch}
-                disabled={props.searchLoading}
+                disabled={props.searchLoading || props.searchDisabled}
                 aria-busy={props.searchLoading}
               >
                 {props.searchLoading && <Loader2 className='animate-spin' />}
@@ -230,7 +231,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
               <Button
                 type='button'
                 onClick={handleMobileSearch}
-                disabled={props.searchLoading}
+                disabled={props.searchLoading || props.searchDisabled}
               >
                 {props.searchLoading && <Loader2 className='animate-spin' />}
                 {t('Search')}
@@ -281,7 +282,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
           <Button
             type='button'
             onClick={props.onSearch}
-            disabled={props.searchLoading}
+            disabled={props.searchLoading || props.searchDisabled}
           >
             {props.searchLoading && <Loader2 className='animate-spin' />}
             {t('Search')}

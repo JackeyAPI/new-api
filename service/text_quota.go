@@ -491,6 +491,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	// The current upstream usage DTO has no presence bit for a reported zero.
+	// Preserve known reasoning counts for diagnostics without changing settlement.
+	if originUsage != nil && originUsage.CompletionTokenDetails.ReasoningTokens > 0 {
+		other.SetPublic("reasoning_tokens", originUsage.CompletionTokenDetails.ReasoningTokens)
+	}
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}

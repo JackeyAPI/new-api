@@ -149,6 +149,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
               columnId: 'channel',
               searchKey: 'channel',
               type: 'string' as const,
+              deserialize: (value: unknown) =>
+                typeof value === 'number' ? String(value) : value,
             },
             {
               columnId: 'username',

@@ -40,10 +40,17 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import { channelAdminNavLinks } from '@/components/layout/config/top-nav.config'
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
+
+const channelAdminSidebarPaths = new Set([
+  '/channels',
+  '/usage-logs/common',
+  '/usage-logs/audit',
+  '/security',
+  '/profile',
+])
 
 /**
  * Root navigation groups for the application sidebar.
@@ -57,22 +64,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     (state) => state.auth.user?.role === ROLE.CHANNEL_ADMIN
   )
 
-  if (isChannelAdmin) {
-    return {
-      navGroups: [
-        {
-          id: 'general',
-          title: t('General'),
-          items: channelAdminNavLinks.map((link) => ({
-            title: t(link.title),
-            url: link.href,
-            icon: link.icon,
-          })),
-        },
-      ],
-    }
-  }
-  return {
+  const sidebar: SidebarData = {
     navGroups: [
       {
         id: 'chat',
@@ -208,5 +200,15 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         ],
       },
     ],
+  }
+  if (!isChannelAdmin) return sidebar
+
+  return {
+    navGroups: sidebar.navGroups.flatMap((group) => {
+      const items = group.items.filter(
+        (item) => item.url && channelAdminSidebarPaths.has(item.url)
+      )
+      return items.length ? [{ ...group, items }] : []
+    }),
   }
 }

@@ -24,7 +24,13 @@ import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import {
+  fetchOwnedChannelModels,
+  saveOwnedChannel,
+} from '@/features/owned-channels/api'
+import type { OwnedChannel } from '@/features/owned-channels/types'
 import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { fetchUpstreamModels, updateChannel } from '../../api'
 import {
@@ -32,6 +38,7 @@ import {
   normalizeModelName,
   parseModelsString,
 } from '../../lib'
+import type { Channel } from '../../types'
 import { useChannels } from '../channels-provider'
 import { UpstreamModelSelection } from '../upstream-model-selection'
 
@@ -60,7 +67,26 @@ type FetchModelsDialogProps = FetchModelsDialogBaseProps &
       }
   )
 
-export function FetchModelsDialog({
+export function FetchModelsDialog(props: FetchModelsDialogProps) {
+  const { currentRow } = useChannels()
+  return <FetchModelsDialogContent {...props} currentRow={currentRow} />
+}
+
+export function OwnedFetchModelsDialog(
+  props: Pick<FetchModelsDialogProps, 'open' | 'onOpenChange'> & {
+    channel: OwnedChannel
+  }
+) {
+  return (
+    <FetchModelsDialogContent
+      {...props}
+      currentRow={props.channel}
+      owned={props.channel}
+    />
+  )
+}
+
+function FetchModelsDialogContent({
   open,
   onOpenChange,
   onModelsSelected,
@@ -69,9 +95,13 @@ export function FetchModelsDialog({
   customFetcher,
   existingModelsOverride,
   channelName,
-}: FetchModelsDialogProps) {
+  currentRow,
+  owned,
+}: FetchModelsDialogProps & {
+  currentRow?: Pick<Channel, 'id' | 'models' | 'name'> | null
+  owned?: OwnedChannel
+}) {
   const { t } = useTranslation()
-  const { currentRow } = useChannels()
   const activeChannel = customFetcher ? null : currentRow
   const queryClient = useQueryClient()
   const [isFetching, setIsFetching] = useState(false)
@@ -117,7 +147,16 @@ export function FetchModelsDialog({
         setSelectedModels(existingModels)
         toast.success(t('Fetched {{count}} models', { count: list.length }))
       } else if (activeChannel) {
-        const response = await fetchUpstreamModels(activeChannel.id)
+        const response = owned
+          ? requireServerSuccess(
+              await fetchOwnedChannelModels({
+                channel_id: owned.id,
+                type: owned.type,
+                base_url: owned.base_url,
+                advanced_custom: owned.advanced_custom,
+              })
+            )
+          : await fetchUpstreamModels(activeChannel.id)
         if (response.success) {
           const list = Array.isArray(response.data) ? response.data : []
           setFetchedModels(list)
@@ -151,6 +190,13 @@ export function FetchModelsDialog({
     setIsSaving(true)
     try {
       const modelsString = selectedModels.join(',')
+      if (owned) {
+        await saveOwnedChannel(owned.id, { models: modelsString })
+        toast.success(t('Models updated successfully'))
+        void queryClient.invalidateQueries({ queryKey: ['owned-channels'] })
+        onOpenChange(false)
+        return
+      }
       const response = await updateChannel(activeChannel.id, {
         models: modelsString,
       })

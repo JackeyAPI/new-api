@@ -51,10 +51,22 @@ function pageParams(pagination: PaginationState) {
   return { p: pagination.pageIndex + 1, page_size: pagination.pageSize }
 }
 
-export async function getOwnedChannels(pagination: PaginationState, name = '') {
+export async function getOwnedChannels(
+  pagination: PaginationState,
+  name = '',
+  filters?: { model?: string; status?: string; type?: string },
+  signal?: AbortSignal
+) {
   const response = await api.get<ApiResponse<OwnedChannelPage<OwnedChannel>>>(
     `${channelPath}/`,
-    { params: { ...pageParams(pagination), ...(name ? { name } : {}) } }
+    {
+      params: {
+        ...pageParams(pagination),
+        ...(name ? { name } : {}),
+        ...filters,
+      },
+      ...(signal ? { signal } : {}),
+    }
   )
   return body(response.data)
 }
@@ -67,12 +79,14 @@ export async function createOwnedChannel(values: OwnedChannelConfig) {
 export async function getOwnedChannelConsumption(
   channelId: number,
   pagination: PaginationState,
-  filters: ConsumptionFilters
+  filters: ConsumptionFilters,
+  signal?: AbortSignal
 ) {
   const response = await api.get<
     ApiResponse<OwnedChannelPage<ChannelConsumption>>
   >(`${channelPath}/${channelId}/consumption`, {
     params: { ...pageParams(pagination), ...filters },
+    ...(signal ? { signal } : {}),
   })
   return body(response.data)
 }
@@ -95,7 +109,10 @@ export async function updateOwnedChannelKeys(
   requireServerSuccess(response.data)
 }
 
-export async function saveOwnedChannel(id: number, values: OwnedChannelConfig) {
+export async function saveOwnedChannel(
+  id: number,
+  values: Partial<OwnedChannelConfig>
+) {
   const response = await api.patch<ApiResponse>(`${channelPath}/${id}`, values)
   requireServerSuccess(response.data)
 }
@@ -130,7 +147,31 @@ export async function getChannelStatement(
   return body(response.data)
 }
 
-export async function testOwnedChannel(id: number) {
-  const response = await api.post<ApiResponse>(`${channelPath}/${id}/test`, {})
-  requireServerSuccess(response.data)
+export async function testOwnedChannel(id: number, models: string[]) {
+  const response = await api.post<
+    ApiResponse<{ model: string; time: number; error?: string }[]>
+  >(`${channelPath}/${id}/test`, { models }, { timeout: 50000 })
+  return body(response.data)
+}
+
+export async function fetchOwnedChannelModels(data: {
+  type: number
+  base_url: string
+  channel_id?: number
+  key?: string
+  advanced_custom?: OwnedChannelConfig['advanced_custom']
+}) {
+  const response = await api.post<ApiResponse<string[]>>(
+    `${channelPath}/fetch_models`,
+    data,
+    { timeout: 15000 }
+  )
+  return response.data
+}
+
+export async function getOwnedChannelDefaultBaseURLs() {
+  const response = await api.get<ApiResponse<Record<number, string>>>(
+    `${channelPath}/default_base_urls`
+  )
+  return requireServerSuccess(response.data).data
 }

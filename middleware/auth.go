@@ -106,6 +106,10 @@ func channelAdminSessionRoute(c *gin.Context) bool {
 		return true
 	}
 	switch path {
+	case "/api/audit/self":
+		return c.Request.Method == http.MethodGet
+	case "/api/oauth/email/bind", "/api/oauth/email/bind/start", "/api/oauth/email/bind/resend":
+		return c.Request.Method == http.MethodPost
 	case "/api/user/self":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut
 	case "/api/verify", "/api/verify/methods", "/api/user/sessions", "/api/user/passkey":

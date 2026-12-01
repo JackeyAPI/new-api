@@ -24,12 +24,64 @@ import type {
   AdvancedCustomRouteAuth,
 } from '../types'
 
-export const CHANNEL_TYPE_ADVANCED_CUSTOM = 58
+export { CHANNEL_TYPE_ADVANCED_CUSTOM } from '../constants'
 export const ADVANCED_CUSTOM_MODEL_LIST_PATH = '/v1/models'
 export const ADVANCED_CUSTOM_MODEL_LIST_LABEL = 'OpenAI Models'
 export const ADVANCED_CUSTOM_BALANCE_PATH =
   '/v1/dashboard/billing/credit_grants'
 export const ADVANCED_CUSTOM_BALANCE_LABEL = 'Balance Query'
+
+export const OWNED_ADVANCED_FORWARDING_PATHS: ReadonlySet<string> = new Set([
+  '/v1/chat/completions',
+  '/v1/responses',
+  '/v1/messages',
+  '/v1/embeddings',
+])
+
+export function validateOwnedAdvancedCustomConfig(
+  config: AdvancedCustomConfig | null
+): AdvancedCustomValidationError | null {
+  const standard = validateAdvancedCustomConfig(config)
+  if (standard) return standard
+  const routes = config?.advanced_routes ?? []
+  const message =
+    'Advanced Custom requires native forwarding routes on the channel Base URL with a reference to its API key'
+  if (
+    routes.length > 16 ||
+    !routes.some((route) =>
+      OWNED_ADVANCED_FORWARDING_PATHS.has(route.incoming_path?.trim() ?? '')
+    )
+  ) {
+    return { message }
+  }
+  for (const [routeIndex, route] of routes.entries()) {
+    const path = route.upstream_path?.trim() ?? ''
+    const incoming = route.incoming_path?.trim() ?? ''
+    const auth = route.auth
+    const name = auth?.name?.trim().toLowerCase()
+    if (
+      (!OWNED_ADVANCED_FORWARDING_PATHS.has(incoming) &&
+        incoming !== ADVANCED_CUSTOM_MODEL_LIST_PATH) ||
+      (route.converter && route.converter !== 'none') ||
+      route.pass_through_body_enabled ||
+      !/^\/[a-zA-Z0-9_./~-]*$/.test(path) ||
+      path.length > 512 ||
+      path.includes('//') ||
+      path.split('/').some((segment) => segment === '.' || segment === '..') ||
+      (route.models?.length ?? 0) > 100 ||
+      route.models?.some((rule) => rule.trim().startsWith('re:')) ||
+      (auth &&
+        (auth.type !== 'header' ||
+          !(
+            (name === 'authorization' && auth.value === 'Bearer {api_key}') ||
+            (name === 'x-api-key' && auth.value === '{api_key}')
+          )))
+    ) {
+      return { message, routeIndex }
+    }
+  }
+  return null
+}
 
 export const ADVANCED_CUSTOM_CONVERTER_OPTIONS: Array<{
   value: AdvancedCustomConverter

@@ -71,12 +71,18 @@ func TestOwnedChannelClickHouseLogStore(t *testing.T) {
 			var receipt string
 			require.NoError(t, store.Raw("SELECT event_id FROM audit_logs WHERE channel_id=? AND action='channel.audit_receipt'", channel.Id).Scan(&receipt).Error)
 			require.Equal(t, ledger[0].EventId+"-receipt", receipt)
-			for i, metadata := range []string{"", `{"cache_tokens":0,"cache_write_tokens":0}`, `{"cache_tokens":19,"cache_creation_tokens":4}`} {
+			self, count, err := model.GetChannelAdminAuditLogs(t.Context(), model.AuditLogFilter{UserId: 21, SelfView: true, RequestId: ledger[0].RequestId}, 0, 20)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, count)
+			require.Len(t, self, 1)
+			require.Equal(t, ledger[0].EventId, self[0].EventId)
+			require.Nil(t, self[0].Other.RootInfo)
+			for i, metadata := range []string{"", `{"cache_tokens":0,"cache_write_tokens":0}`, `{"cache_tokens":19,"cache_creation_tokens":4,"frt":125,"reasoning_tokens":7}`} {
 				upstream := ""
 				if i > 0 {
 					upstream = "supplier-request"
 				}
-				require.NoError(t, store.Exec("INSERT INTO logs (channel_id,type,created_at,model_name,request_id,upstream_request_id,other) VALUES (?,?,?,?,?,?,?)", channel.Id, model.LogTypeConsume, 1720000000+i, "one", fmt.Sprintf("row-%d", i), upstream, metadata).Error)
+				require.NoError(t, store.Exec("INSERT INTO logs (channel_id,type,created_at,model_name,request_id,upstream_request_id,other,is_stream,use_time) VALUES (?,?,?,?,?,?,?,?,?)", channel.Id, model.LogTypeConsume, 1720000000+i, "one", fmt.Sprintf("row-%d", i), upstream, metadata, 1, 3).Error)
 			}
 			times, lastErr := model.LatestOwnedChannelCalls(t.Context(), []int{channel.Id})
 			require.NoError(t, lastErr)
@@ -95,6 +101,11 @@ func TestOwnedChannelClickHouseLogStore(t *testing.T) {
 			require.EqualValues(t, 4, *rows[0].CacheCreationTokens)
 			require.NotNil(t, rows[0].UpstreamRequestID)
 			require.Equal(t, "supplier-request", *rows[0].UpstreamRequestID)
+			require.True(t, rows[0].IsStream)
+			require.Equal(t, 3, rows[0].UseTime)
+			require.Equal(t, "row-2", *rows[0].RequestID)
+			require.EqualValues(t, 125, *rows[0].FirstResponseTime)
+			require.EqualValues(t, 7, *rows[0].ReasoningTokens)
 			require.NotNil(t, rows[1].CacheReadTokens)
 			require.Zero(t, *rows[1].CacheReadTokens)
 			require.NotNil(t, rows[1].CacheCreationTokens)

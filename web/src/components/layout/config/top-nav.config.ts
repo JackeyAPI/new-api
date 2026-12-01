@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Radio, ShieldCheck, User, Wallet } from 'lucide-react'
+import { ShieldCheck, User, Wallet } from 'lucide-react'
 
 import { ROLE } from '@/lib/roles'
 
@@ -39,19 +39,16 @@ const securityLink = {
   icon: ShieldCheck,
 } as const
 
-export const channelAdminNavLinks = [
-  { title: 'My Channels', href: '/my-channels', icon: Radio },
-  securityLink,
-] as const
+const profileLink = { title: 'Profile', href: '/profile', icon: User } as const
 
 export function accountNavLinks(
   role: number | undefined,
   security: boolean,
   wallet: boolean
 ) {
-  if (role === ROLE.CHANNEL_ADMIN) return channelAdminNavLinks
+  if (role === ROLE.CHANNEL_ADMIN) return [profileLink, securityLink]
   return [
-    { title: 'Profile', href: '/profile', icon: User },
+    profileLink,
     ...(security ? [securityLink] : []),
     ...(wallet ? [{ title: 'Wallet', href: '/wallet', icon: Wallet }] : []),
   ]

@@ -28,7 +28,6 @@ import { Skeleton } from '@/components/ui/skeleton'
 import useDialogState from '@/hooks/use-dialog'
 import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
 import { useUserDisplay } from '@/hooks/use-user-display'
-import { ROLE } from '@/lib/roles'
 import type { AuthUser } from '@/stores/auth-store'
 
 import { accountNavLinks } from '../config/top-nav.config'
@@ -199,7 +198,6 @@ export function MobileDrawer({
   user,
 }: MobileDrawerProps) {
   const { t } = useTranslation()
-  const isChannelAdmin = user?.role === ROLE.CHANNEL_ADMIN
   return (
     <AnimatePresence>
       {isOpen && (
@@ -229,7 +227,7 @@ export function MobileDrawer({
               {/* Header with logo and close button */}
               <div className='flex items-center justify-between'>
                 <BrandLogo
-                  homeUrl={isChannelAdmin ? '/my-channels' : homeUrl}
+                  homeUrl={homeUrl}
                   displayLogo={displayLogo}
                   displaySiteName={displaySiteName}
                   loading={loading}
@@ -248,40 +246,36 @@ export function MobileDrawer({
               </div>
 
               {/* Navigation links */}
-              {!isChannelAdmin && (
-                <motion.div
-                  className='border-border mb-4 flex flex-col rounded-md border text-sm'
-                  variants={{ hidden: { opacity: 0 }, visible: { opacity: 1 } }}
-                >
-                  {loading ? (
-                    <div className='flex flex-col gap-1 p-2'>
-                      {Array.from({ length: 4 }, (_, i) => (
-                        <Skeleton key={i} className='h-8 w-full' />
-                      ))}
-                    </div>
-                  ) : (
-                    <AnimatePresence>
-                      {mobileLinksList.map((link) => (
-                        <motion.div
-                          key={link.href}
-                          className='border-border border-b p-2.5 last:border-b-0'
-                          variants={
-                            MOBILE_DRAWER_ANIMATION.menuItem as Variants
-                          }
+              <motion.div
+                className='border-border mb-4 flex flex-col rounded-md border text-sm'
+                variants={{ hidden: { opacity: 0 }, visible: { opacity: 1 } }}
+              >
+                {loading ? (
+                  <div className='flex flex-col gap-1 p-2'>
+                    {Array.from({ length: 4 }, (_, i) => (
+                      <Skeleton key={i} className='h-8 w-full' />
+                    ))}
+                  </div>
+                ) : (
+                  <AnimatePresence>
+                    {mobileLinksList.map((link) => (
+                      <motion.div
+                        key={link.href}
+                        className='border-border border-b p-2.5 last:border-b-0'
+                        variants={MOBILE_DRAWER_ANIMATION.menuItem as Variants}
+                      >
+                        <Link
+                          to={link.href}
+                          className='text-primary/60 hover:text-primary/80 transition-colors'
+                          onClick={onClose}
                         >
-                          <Link
-                            to={link.href}
-                            className='text-primary/60 hover:text-primary/80 transition-colors'
-                            onClick={onClose}
-                          >
-                            {link.title}
-                          </Link>
-                        </motion.div>
-                      ))}
-                    </AnimatePresence>
-                  )}
-                </motion.div>
-              )}
+                          {link.title}
+                        </Link>
+                      </motion.div>
+                    ))}
+                  </AnimatePresence>
+                )}
+              </motion.div>
 
               {/* User profile section */}
               {showAuthButtons &&

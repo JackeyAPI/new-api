@@ -55,6 +55,7 @@ import { type SubmitErrorHandler, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   sideDrawerContentClassName,
   sideDrawerFooterClassName,
@@ -106,6 +107,12 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import {
+  getOwnedChannelDefaultBaseURLs,
+  getOwnedChannelKeys,
+} from '@/features/owned-channels/api'
+import { OwnedKeyListPanel } from '@/features/owned-channels/components/owned-key-list'
+import type { OwnedChannel } from '@/features/owned-channels/types'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -157,6 +164,7 @@ import {
   FIELD_PLACEHOLDERS,
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
+  OWNED_CHANNEL_TYPES,
 } from '../../constants'
 import { useChannelKeyDisclosure } from '../../hooks/use-channel-key-disclosure'
 import {
@@ -174,6 +182,7 @@ import {
   channelFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
+  parseAdvancedCustomConfig,
   transformChannelToFormDefaults,
   type ChannelFormValues,
   deduplicateKeys,
@@ -195,6 +204,13 @@ import {
   type ChannelConfigurationSection,
   type ChannelProviderTarget,
 } from '../../lib/channel-configuration'
+import {
+  changesOwnedAddress,
+  changesOwnedUpstream,
+  OWNED_CHANNEL_FORM_DEFAULT_VALUES,
+  ownedChannelFormSchema,
+  transformOwnedChannelToFormDefaults,
+} from '../../lib/channel-form'
 import {
   getChannelPluginExtensions,
   supportsChannelPluginExtensions,
@@ -258,8 +274,10 @@ import {
 type ChannelMutateDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
-  currentRow?: Channel | null
-}
+} & (
+  | { scope?: 'platform'; currentRow?: Channel | null; ownedRow?: never }
+  | { scope: 'owned'; ownedRow?: OwnedChannel | null; currentRow?: never }
+)
 
 type ModelMappingGuardrail = {
   invalidJson: boolean
@@ -442,31 +460,60 @@ function SubHeading(props: {
 /** Stable empty list so memoized consumers do not re-run on every render. */
 const NO_UPSTREAM_MODELS: string[] = []
 
-export function ChannelMutateDrawer({
+export function ChannelMutateDrawer(props: ChannelMutateDrawerProps) {
+  if (props.scope === 'owned') return <ChannelMutateDrawerContent {...props} />
+  return <PlatformChannelMutateDrawer {...props} />
+}
+
+function PlatformChannelMutateDrawer(
+  props: Exclude<ChannelMutateDrawerProps, { scope: 'owned' }>
+) {
+  const { setOpen } = useChannels()
+  const closePlatformDialog = useCallback(() => setOpen(null), [setOpen])
+  return (
+    <ChannelMutateDrawerContent
+      {...props}
+      closePlatformDialog={closePlatformDialog}
+    />
+  )
+}
+
+function ChannelMutateDrawerContent({
   open,
   onOpenChange,
   currentRow,
-}: ChannelMutateDrawerProps) {
+  scope,
+  ownedRow,
+  closePlatformDialog,
+}: ChannelMutateDrawerProps & { closePlatformDialog?: () => void }) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
-  const { setOpen } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
-  const canEditSensitive = hasPermission(
+  const isOwned = scope === 'owned'
+  const lockedOwnedConfig = Boolean(
+    isOwned && ownedRow && ownedRow.owned_approved_at > 0
+  )
+  const canEditPlatformSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const canEditSensitive = isOwned
+    ? !lockedOwnedConfig
+    : canEditPlatformSensitive
   const canOperateChannel = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.OPERATE
   )
-  const canBindTaskPlugin = hasPermission(
-    currentUser,
-    ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
-    ADMIN_PERMISSION_ACTIONS.BIND
-  )
-  const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
+  const canBindTaskPlugin =
+    !isOwned &&
+    hasPermission(
+      currentUser,
+      ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
+      ADMIN_PERMISSION_ACTIONS.BIND
+    )
+  const canRevealChannelKey = !isOwned && currentUser?.role === ROLE.SUPER_ADMIN
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
   const initialModelsRef = useRef<string[]>([])
@@ -506,7 +553,7 @@ export function ChannelMutateDrawer({
     plugin: PluginIconInput
   } | null>(null)
 
-  const isEditing = Boolean(currentRow)
+  const isEditing = Boolean(isOwned ? ownedRow : currentRow)
   const requestedSide = isEditing ? 'left' : 'right'
   const [drawerSide, setDrawerSide] = useState<'left' | 'right'>(requestedSide)
   // The parent clears currentRow as soon as closing starts. Keep the last
@@ -514,7 +561,7 @@ export function ChannelMutateDrawer({
   if (open && drawerSide !== requestedSide) {
     setDrawerSide(requestedSide)
   }
-  const channelId = currentRow?.id ?? null
+  const channelId = (isOwned ? ownedRow?.id : currentRow?.id) ?? null
   const sensitiveLocked = isEditing && !canEditSensitive
   const [providerTarget, setProviderTarget] =
     useState<ChannelProviderTarget | null>(null)
@@ -578,9 +625,15 @@ export function ChannelMutateDrawer({
   } | null>(null)
 
   const { data: defaultBaseURLs } = useQuery({
-    queryKey: channelsQueryKeys.defaultBaseURLs(),
+    queryKey: isOwned
+      ? ['owned-channel-default-base-urls']
+      : channelsQueryKeys.defaultBaseURLs(),
     // Optional hints must not trigger the global error-page redirect.
-    queryFn: () => getChannelDefaultBaseURLs().catch(() => null),
+    queryFn: () =>
+      (isOwned
+        ? getOwnedChannelDefaultBaseURLs()
+        : getChannelDefaultBaseURLs()
+      ).catch(() => null),
     enabled: open,
     staleTime: 5 * 60 * 1000,
   })
@@ -593,46 +646,63 @@ export function ChannelMutateDrawer({
     error: channelError,
     refetch: refetchChannel,
   } = useQuery({
-    queryKey: channelsQueryKeys.detail(channelId || 0),
+    queryKey: isOwned
+      ? ['owned-channel-drawer-disabled', channelId]
+      : channelsQueryKeys.detail(channelId || 0),
     queryFn: async () => requireServerSuccess(await getChannel(channelId || 0)),
-    enabled: open && isEditing && Boolean(channelId),
+    enabled: !isOwned && open && isEditing && Boolean(channelId),
     meta: { errorToast: false },
   })
+
+  const ownedKeyQueryKey = ['owned-channel-keys', currentUser?.id, channelId]
+  const ownedKeysQuery = useQuery({
+    queryKey: ownedKeyQueryKey,
+    queryFn: () => getOwnedChannelKeys(channelId || 0),
+    enabled: isOwned && open && Boolean(channelId),
+    meta: { errorToast: false },
+  })
+  const ownedKeyList = ownedKeysQuery.data
+
+  const detailsReady = Boolean(isOwned ? ownedRow : channelData?.data)
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
-    enabled: open && !showProviderPicker,
+    enabled: !isOwned && open && !showProviderPicker,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
     queryKey: ['channel_models'],
     queryFn: async () => requireServerSuccess(await getAllModels()),
-    enabled: open && !showProviderPicker,
+    enabled: !isOwned && open && !showProviderPicker,
   })
 
   // Fetch prefill model groups
   const { data: prefillGroupsData } = useQuery({
     queryKey: ['prefill_groups', 'model'],
     queryFn: async () => requireServerSuccess(await getPrefillGroups('model')),
-    enabled: open && !showProviderPicker,
+    enabled: !isOwned && open && !showProviderPicker,
   })
 
   const { copyToClipboard } = useCopyToClipboard()
 
   const { channelKey, isChannelKeyLoading, handleRevealKey, verification } =
-    useChannelKeyDisclosure(open, channelId)
+    useChannelKeyDisclosure(open && !isOwned, isOwned ? null : channelId)
 
   // Check if this is a multi-key channel
-  const isMultiKeyChannel =
-    isEditing && channelData?.data?.channel_info?.is_multi_key === true
+  const isMultiKeyChannel = isOwned
+    ? ownedKeyList?.multi_key === true
+    : isEditing && channelData?.data?.channel_info?.is_multi_key === true
 
   // Form setup
+  const defaultsForCreate = isOwned
+    ? OWNED_CHANNEL_FORM_DEFAULT_VALUES
+    : CHANNEL_FORM_DEFAULT_VALUES
   const form = useForm<ChannelFormValues>({
-    resolver: zodResolver(channelFormSchema),
-    defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
+    resolver: zodResolver(isOwned ? ownedChannelFormSchema : channelFormSchema),
+    defaultValues: defaultsForCreate,
   })
 
   // Watch values once for conditional fields and configuration indicators.
@@ -656,9 +726,18 @@ export function ChannelMutateDrawer({
   const currentTaskExtendPluginKeys = formValues.task_extend_plugin_keys
   const currentKey = formValues.key
   const currentModels = formValues.models
+  const needsOwnedKey = Boolean(
+    isOwned && ownedRow && changesOwnedUpstream(ownedRow, formValues)
+  )
+  const ownedAddressChanged = Boolean(
+    isOwned && ownedRow && changesOwnedAddress(ownedRow, formValues)
+  )
   const currentModelMapping = formValues.model_mapping
   const awsKeyType = formValues.aws_key_type
   const vertexKeyType = formValues.vertex_key_type
+  const vertexAPIKeyHint = isOwned
+    ? t('One API key per line')
+    : t('API Key mode (does not support batch creation)')
   const upstreamModelUpdateCheckEnabled =
     formValues.upstream_model_update_check_enabled
   const currentSettings = formValues.settings
@@ -748,9 +827,10 @@ export function ChannelMutateDrawer({
   // Helper computed values
   const isBatchMode =
     multiKeyMode === 'batch' || multiKeyMode === 'multi_to_single'
-  const isChannelDetailLoading = isEditing && isChannelLoading
+  const isChannelDetailLoading = !isOwned && isEditing && isChannelLoading
   const supportsMultiKeyAddMode =
-    currentType !== 57 && !(currentType === 41 && vertexKeyType === 'api_key')
+    currentType !== 57 &&
+    (isOwned || !(currentType === 41 && vertexKeyType === 'api_key'))
   const addModeOptions = useMemo(
     () =>
       supportsMultiKeyAddMode
@@ -778,8 +858,11 @@ export function ChannelMutateDrawer({
 
   // Get all models list
   const allModelsList = useMemo(
-    () => allModelsData?.data?.map((model) => model.id).filter(Boolean) || [],
-    [allModelsData]
+    () =>
+      isOwned
+        ? []
+        : allModelsData?.data?.map((model) => model.id).filter(Boolean) || [],
+    [isOwned, allModelsData]
   )
 
   // Get basic models for the current channel type
@@ -796,19 +879,19 @@ export function ChannelMutateDrawer({
 
   // Get prefill groups
   const prefillGroups = useMemo(
-    () => prefillGroupsData?.data || [],
-    [prefillGroupsData]
+    () => (isOwned ? [] : prefillGroupsData?.data || []),
+    [isOwned, prefillGroupsData]
   )
 
   // Transform groups to multi-select options
   const groupOptions = useMemo(() => {
-    if (!groupsData?.data) return []
+    if (isOwned || !groupsData?.data) return []
     const allGroups = new Set([...groupsData.data, ...(currentGroups || [])])
     return [...allGroups].map((group) => ({
       value: group,
       label: group,
     }))
-  }, [groupsData, currentGroups])
+  }, [isOwned, groupsData, currentGroups])
 
   // Parse current models as array
   const currentModelsArray = useMemo(
@@ -886,6 +969,12 @@ export function ChannelMutateDrawer({
     (target: ChannelProviderTarget) => {
       if (!canEditSensitive) return
       if (
+        isOwned &&
+        (target.kind !== 'builtin' || !OWNED_CHANNEL_TYPES.has(target.type))
+      ) {
+        return
+      }
+      if (
         (target.kind === 'builtin' &&
           providerTarget?.kind === 'builtin' &&
           target.type === providerTarget.type) ||
@@ -948,7 +1037,24 @@ export function ChannelMutateDrawer({
         ) {
           return
         }
+        if (isOwned && target.type !== form.getValues('type')) {
+          form.setValue('key', '', { shouldDirty: true })
+          if (
+            [33, 41].includes(target.type) ||
+            [33, 41].includes(form.getValues('type'))
+          ) {
+            form.setValue('base_url', '', { shouldDirty: true })
+          }
+          let providerParameter = ''
+          if (target.type === 3) providerParameter = '2025-04-01-preview'
+          if (target.type === 41) providerParameter = 'global'
+          form.setValue('other', providerParameter, { shouldDirty: true })
+        }
         form.setValue('type', target.type, { shouldDirty: true })
+        if (isOwned && !form.getValues('base_url')?.trim()) {
+          const providerDefault = defaultBaseURLs?.[target.type]
+          if (providerDefault) form.setValue('base_url', providerDefault)
+        }
         if (!isEditing && !providerTarget && !form.getValues('name').trim()) {
           const label = CHANNEL_TYPE_OPTIONS.find(
             (option) => option.value === target.type
@@ -962,6 +1068,8 @@ export function ChannelMutateDrawer({
     [
       canBindTaskPlugin,
       canEditSensitive,
+      isOwned,
+      defaultBaseURLs,
       providerTarget,
       isEditing,
       form,
@@ -982,7 +1090,8 @@ export function ChannelMutateDrawer({
     formValues,
     formErrors,
     isEditing || pluginLogin,
-    boundTaskPlugin
+    boundTaskPlugin,
+    isOwned
   )
 
   // Extract redirect models from model_mapping (target values)
@@ -1066,6 +1175,9 @@ export function ChannelMutateDrawer({
       ? modelMappingGuardrail.entries.length - 3
       : 0
   const mappingCount = modelMappingGuardrail.entries.length
+  let mappingAction = 'Set up model redirects'
+  if (isOwned) mappingAction = 'View mapping'
+  else if (mappingCount > 0) mappingAction = 'Edit mapping'
   const upstreamAliases = useMemo(() => {
     const aliases: Record<string, string> = {}
     for (const entry of modelMappingGuardrail.entries) {
@@ -1131,7 +1243,7 @@ export function ChannelMutateDrawer({
   useEffect(() => {
     if (!open) {
       setModelConfiguration(null)
-      form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      form.reset(defaultsForCreate)
       loadedForm.current = null
       setProviderTarget(null)
       setChoosingProvider(true)
@@ -1140,7 +1252,14 @@ export function ChannelMutateDrawer({
       resetModelMappingSync()
       return
     }
-    if (isEditing && channelData?.data) {
+    const platformRow = isOwned ? undefined : channelData?.data
+    let defaults
+    if (ownedRow) {
+      defaults = transformOwnedChannelToFormDefaults(ownedRow, ownedKeyList)
+    } else if (platformRow) {
+      defaults = transformChannelToFormDefaults(platformRow)
+    }
+    if (isEditing && channelId !== null && defaults) {
       const isNewChannel = loadedForm.current?.channelId !== channelId
       // Model selectors also change values without setting RHF's dirty flag.
       // Refresh untouched forms, while retaining every kind of unsaved input.
@@ -1150,11 +1269,10 @@ export function ChannelMutateDrawer({
       ) {
         return
       }
-      const defaults = transformChannelToFormDefaults(channelData.data)
       form.reset(defaults)
       resetModelMappingSync(defaults.model_mapping, defaults.models)
       loadedForm.current = {
-        channelId: channelData.data.id,
+        channelId,
         snapshot: JSON.stringify(form.getValues()),
         initial: defaults,
       }
@@ -1170,20 +1288,28 @@ export function ChannelMutateDrawer({
         setPendingErrorFocus(null)
       }
       // Store initial values for comparison
-      initialModelsRef.current = parseModelsString(
-        channelData.data.models || ''
-      )
-      initialModelMappingRef.current = channelData.data.model_mapping || ''
-      initialStatusCodeMappingRef.current =
-        channelData.data.status_code_mapping || ''
+      initialModelsRef.current = parseModelsString(defaults.models)
+      initialModelMappingRef.current = defaults.model_mapping || ''
+      initialStatusCodeMappingRef.current = defaults.status_code_mapping || ''
     } else if (!isEditing) {
-      form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      form.reset(defaultsForCreate)
       resetModelMappingSync()
       initialModelsRef.current = []
       initialModelMappingRef.current = ''
       initialStatusCodeMappingRef.current = ''
     }
-  }, [isEditing, channelId, channelData, form, open, resetModelMappingSync])
+  }, [
+    isEditing,
+    channelId,
+    channelData,
+    form,
+    open,
+    resetModelMappingSync,
+    isOwned,
+    ownedRow,
+    ownedKeyList,
+    defaultsForCreate,
+  ])
 
   // Handle type change - set default values for specific types
   useEffect(() => {
@@ -1304,13 +1430,17 @@ export function ChannelMutateDrawer({
   // Ordinary edits use the saved channel. Advanced Custom retains its existing
   // preview path, which reuses the saved credential on the server.
   const previewModels =
+    isOwned ||
     !isEditing ||
     (currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && canEditSensitive)
-  const canDiscoverModels = previewModels ? canEditSensitive : canOperateChannel
+  const canDiscoverModels =
+    (previewModels ? canEditSensitive : canOperateChannel) &&
+    !(isOwned && ownedRow?.platform_blocked)
   // A plugin channel lists models when its plugin has relay routes. A plugin
   // that logs in has no credential before the channel is saved.
   const modelFetchable =
     MODEL_FETCHABLE_TYPES.has(currentType) ||
+    (isOwned && currentType === 3) ||
     (boundTaskPlugin?.provider === true && (isEditing || !pluginLogin))
   const previewKey = isEditing ? undefined : currentKey
   const previewRequest = useMemo<ChannelModelDiscoveryRequest>(
@@ -1346,13 +1476,40 @@ export function ChannelMutateDrawer({
     () => ({ kind: 'saved', channelId: channelId || 0 }),
     [channelId]
   )
+  const ownedDiscoveryKey = currentKey.trim() || undefined
+  const ownedRequest = useMemo<ChannelModelDiscoveryRequest>(
+    () => ({
+      kind: 'owned',
+      data: {
+        channel_id: channelId ?? undefined,
+        type: currentType,
+        base_url: currentBaseUrl?.trim() ?? '',
+        key: ownedDiscoveryKey,
+        ...(currentType === CHANNEL_TYPE_ADVANCED_CUSTOM
+          ? {
+              advanced_custom:
+                parseAdvancedCustomConfig(currentAdvancedCustom) ?? undefined,
+            }
+          : {}),
+      },
+    }),
+    [
+      channelId,
+      currentType,
+      currentBaseUrl,
+      ownedDiscoveryKey,
+      currentAdvancedCustom,
+    ]
+  )
+  let discoveryRequest = previewModels ? previewRequest : savedRequest
+  if (isOwned) discoveryRequest = ownedRequest
   const discovery = useChannelModelDiscovery({
     enabled:
       open &&
       canDiscoverModels &&
       modelFetchable &&
-      (!isEditing || Boolean(channelData?.data)),
-    request: previewModels ? previewRequest : savedRequest,
+      (!isEditing || detailsReady),
+    request: discoveryRequest,
   })
   const upstreamModelList =
     discovery.status === 'success' ? discovery.models : NO_UPSTREAM_MODELS
@@ -1371,9 +1528,15 @@ export function ChannelMutateDrawer({
       toast.error(t("You don't have necessary permission"))
       return
     }
+    if (isOwned && !form.getValues('base_url')?.trim()) {
+      form.setError('base_url', { type: 'manual', message: 'Invalid base URL' })
+      setConfigurationSection('connection')
+      setPendingErrorFocus('base_url')
+      return
+    }
     if (
-      !isEditing &&
-      type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
+      (!isEditing || (isOwned && ownedAddressChanged)) &&
+      (isOwned || type !== CHANNEL_TYPE_ADVANCED_CUSTOM) &&
       !form.getValues('key')?.trim()
     ) {
       form.setError('key', {
@@ -1387,6 +1550,8 @@ export function ChannelMutateDrawer({
     await fetchDiscoveredModels()
   }, [
     isEditing,
+    isOwned,
+    ownedAddressChanged,
     canDiscoverModels,
     modelFetchable,
     form,
@@ -1623,15 +1788,31 @@ export function ChannelMutateDrawer({
 
   // Handle successful submission
   const handleSuccess = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-    if (channelId) {
-      queryClient.invalidateQueries({
-        queryKey: channelsQueryKeys.detail(channelId),
+    if (isOwned) {
+      void queryClient.invalidateQueries({ queryKey: ['owned-channels'] })
+      void queryClient.invalidateQueries({
+        queryKey: ['owned-channel-keys', currentUser?.id, channelId],
       })
+    } else {
+      void queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.lists(),
+      })
+      if (channelId) {
+        void queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.detail(channelId),
+        })
+      }
     }
     onOpenChange(false)
-    setOpen(null)
-  }, [channelId, queryClient, onOpenChange, setOpen])
+    closePlatformDialog?.()
+  }, [
+    channelId,
+    currentUser?.id,
+    queryClient,
+    onOpenChange,
+    closePlatformDialog,
+    isOwned,
+  ])
 
   // Show missing models confirmation dialog
   const confirmMissingModelMappings = useCallback(
@@ -1715,6 +1896,7 @@ export function ChannelMutateDrawer({
 
   const channelMutation = useChannelMutateForm({
     currentRow,
+    owned: isOwned ? { row: ownedRow, locked: lockedOwnedConfig } : undefined,
     getInitialForm: () => loadedForm.current?.initial,
     isEditing,
     isMultiKeyChannel,
@@ -1724,11 +1906,82 @@ export function ChannelMutateDrawer({
 
   const isSubmitting = channelMutation.isPending || form.formState.isSubmitting
 
+  const [ownedReplacement, setOwnedReplacement] =
+    useState<ChannelFormValues | null>(null)
+  const submitOwned = useCallback(
+    async (data: ChannelFormValues) => {
+      try {
+        await channelMutation.mutateAsync(data)
+      } catch {
+        // Keep the form open so the supplier can correct a rejected credential.
+      } finally {
+        channelMutation.reset()
+      }
+    },
+    [channelMutation]
+  )
+
   // Submit handler
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
-      if (isEditing && !channelData?.data) return
+      if (isEditing && !detailsReady) return
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
+      if (isOwned) {
+        if (
+          lockedOwnedConfig &&
+          !data.key.trim() &&
+          !form.formState.dirtyFields.multi_key_type
+        ) {
+          return
+        }
+        if (
+          !isEditing &&
+          data.multi_key_mode === 'single' &&
+          !(data.type === 41 && data.vertex_key_type === 'json') &&
+          data.key
+            .trim()
+            .split('\n')
+            .filter((line) => line.trim()).length > 1
+        ) {
+          form.setError('key', {
+            type: 'manual',
+            message: 'Select a batch add mode to submit more than one API key',
+          })
+          setConfigurationSection('connection')
+          setPendingErrorFocus('key')
+          return
+        }
+        if ((!isEditing || needsOwnedKey) && !data.key.trim()) {
+          form.setError('key', {
+            type: 'manual',
+            message: needsOwnedKey
+              ? 'Changing upstream requires new credentials'
+              : ERROR_MESSAGES.REQUIRED_KEY,
+          })
+          setConfigurationSection('connection')
+          setPendingErrorFocus('key')
+          return
+        }
+        if (isEditing && data.key.trim() && !data.models.trim()) {
+          form.setError('models', {
+            type: 'manual',
+            message: ERROR_MESSAGES.REQUIRED_MODELS,
+          })
+          setConfigurationSection('connection')
+          setPendingErrorFocus('models')
+          return
+        }
+        if (
+          ownedRow?.service_state === 'ready' &&
+          data.key.trim() &&
+          data.key_mode === 'replace'
+        ) {
+          setOwnedReplacement(data)
+          return
+        }
+        await submitOwned(data)
+        return
+      }
       // Validate key is required when creating
       if (!isEditing && !pluginLogin && !data.key?.trim()) {
         form.setError('key', {
@@ -1887,7 +2140,12 @@ export function ChannelMutateDrawer({
       providerTarget,
       canEditSensitive,
       sensitiveLocked,
-      channelData,
+      detailsReady,
+      isOwned,
+      lockedOwnedConfig,
+      needsOwnedKey,
+      ownedRow?.service_state,
+      submitOwned,
       form,
       confirmMissingModelMappings,
       confirmStatusCodeRisk,
@@ -1946,11 +2204,18 @@ export function ChannelMutateDrawer({
       }
       onOpenChange(v)
       if (!v) {
-        form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+        form.reset(defaultsForCreate)
         setClipboardConnectionInfo(null)
       }
     },
-    [onOpenChange, form, isSubmitting, showProviderPicker, providerTarget]
+    [
+      onOpenChange,
+      form,
+      isSubmitting,
+      showProviderPicker,
+      providerTarget,
+      defaultsForCreate,
+    ]
   )
 
   const proxyFields = (
@@ -2182,7 +2447,11 @@ export function ChannelMutateDrawer({
             <FormItem>
               <FormLabel>{t('Tag')}</FormLabel>
               <FormControl>
-                <Input placeholder={t(FIELD_PLACEHOLDERS.TAG)} {...field} />
+                <Input
+                  placeholder={t(FIELD_PLACEHOLDERS.TAG)}
+                  {...field}
+                  disabled={isOwned}
+                />
               </FormControl>
               <FormDescription>{t(FIELD_DESCRIPTIONS.TAG)}</FormDescription>
               <FormMessage />
@@ -2201,6 +2470,7 @@ export function ChannelMutateDrawer({
                   placeholder={t(FIELD_PLACEHOLDERS.REMARK)}
                   rows={2}
                   {...field}
+                  disabled={lockedOwnedConfig}
                 />
               </FormControl>
               <FormDescription>{t(FIELD_DESCRIPTIONS.REMARK)}</FormDescription>
@@ -2647,11 +2917,11 @@ export function ChannelMutateDrawer({
               <ModelMappingEditor
                 value={field.value || ''}
                 onChange={field.onChange}
-                disabled={isSubmitting}
+                disabled={isOwned || isSubmitting}
                 sourceModelOptions={currentModelsArray}
                 targetModelOptions={modelOptions.map((option) => option.value)}
                 onBatchAdd={
-                  canBatchMap
+                  !isOwned && canBatchMap
                     ? () =>
                         setBatchMapping({
                           source: batchMappingSource,
@@ -2671,44 +2941,45 @@ export function ChannelMutateDrawer({
                 </AlertDescription>
               </Alert>
             )}
-            {modelMappingGuardrail.missingSourceModels.length > 0 && (
-              <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
-                <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-                  <span>
-                    {t('Add')}{' '}
-                    {formatModelNames(
-                      modelMappingGuardrail.missingSourceModels
-                    )}{' '}
-                    {t(
-                      'to the Models list so users can use them before the mapping sends traffic upstream.'
-                    )}
-                  </span>
-                  <div className='flex shrink-0 flex-wrap gap-2'>
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='sm'
-                      onClick={() => {
-                        updateModels([
-                          ...currentModelsArray,
-                          ...modelMappingGuardrail.missingSourceModels,
-                        ])
-                      }}
-                    >
-                      {t('Add missing models')}
-                    </Button>
-                    <Button
-                      type='button'
-                      variant='ghost'
-                      size='sm'
-                      onClick={() => setConfigurationSection('connection')}
-                    >
-                      {t('View models')}
-                    </Button>
-                  </div>
-                </AlertDescription>
-              </Alert>
-            )}
+            {!isOwned &&
+              modelMappingGuardrail.missingSourceModels.length > 0 && (
+                <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
+                  <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+                    <span>
+                      {t('Add')}{' '}
+                      {formatModelNames(
+                        modelMappingGuardrail.missingSourceModels
+                      )}{' '}
+                      {t(
+                        'to the Models list so users can use them before the mapping sends traffic upstream.'
+                      )}
+                    </span>
+                    <div className='flex shrink-0 flex-wrap gap-2'>
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        onClick={() => {
+                          updateModels([
+                            ...currentModelsArray,
+                            ...modelMappingGuardrail.missingSourceModels,
+                          ])
+                        }}
+                      >
+                        {t('Add missing models')}
+                      </Button>
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='sm'
+                        onClick={() => setConfigurationSection('connection')}
+                      >
+                        {t('View models')}
+                      </Button>
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              )}
             <FormMessage />
           </FormItem>
         )}
@@ -2734,6 +3005,13 @@ export function ChannelMutateDrawer({
     </Alert>
   )
 
+  let organizationDescription: string = FIELD_DESCRIPTIONS.OPENAI_ORG
+  if (isOwned) {
+    organizationDescription =
+      'Contact the platform to change this configuration.'
+  } else if (sensitiveLocked) {
+    organizationDescription = 'No permission to perform this action'
+  }
   const basicSection = (
     <div className='scroll-mt-4'>
       <ChannelBasicSection>
@@ -2745,7 +3023,12 @@ export function ChannelMutateDrawer({
               <FormItem>
                 <FormLabel required>{t('Name')}</FormLabel>
                 <FormControl>
-                  <Input placeholder={t(FIELD_PLACEHOLDERS.NAME)} {...field} />
+                  <Input
+                    placeholder={t(FIELD_PLACEHOLDERS.NAME)}
+                    {...field}
+                    disabled={lockedOwnedConfig}
+                    maxLength={isOwned ? 100 : undefined}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -2762,11 +3045,16 @@ export function ChannelMutateDrawer({
                 <div className='flex flex-col gap-0.5'>
                   <FormLabel>{t('Enabled')}</FormLabel>
                   <FormDescription className='text-xs'>
-                    {t('Enable or disable this channel')}
+                    {t(
+                      isOwned
+                        ? 'An enabled channel receives traffic only after the platform assigns a routing group and sets a weight greater than zero.'
+                        : 'Enable or disable this channel'
+                    )}
                   </FormDescription>
                 </div>
                 <FormControl>
                   <Switch
+                    disabled={isOwned}
                     checked={field.value === 1}
                     onCheckedChange={(checked) =>
                       field.onChange(checked ? 1 : 2)
@@ -2779,7 +3067,10 @@ export function ChannelMutateDrawer({
         )}
 
         {currentType === 1 && (
-          <fieldset disabled={sensitiveLocked} className='disabled:opacity-60'>
+          <fieldset
+            disabled={isOwned || sensitiveLocked}
+            className='disabled:opacity-60'
+          >
             <FormField
               control={form.control}
               name='openai_organization'
@@ -2790,9 +3081,7 @@ export function ChannelMutateDrawer({
                     <Input placeholder={t('org-...')} {...field} />
                   </FormControl>
                   <FormDescription>
-                    {sensitiveLocked
-                      ? t('No permission to perform this action')
-                      : t(FIELD_DESCRIPTIONS.OPENAI_ORG)}
+                    {t(organizationDescription)}
                   </FormDescription>
                   <FormMessage />
                 </FormItem>
@@ -2835,7 +3124,7 @@ export function ChannelMutateDrawer({
               <JsonEditor
                 value={field.value || ''}
                 onChange={field.onChange}
-                disabled={isSubmitting}
+                disabled={isOwned || isSubmitting}
                 keyPlaceholder='400'
                 valuePlaceholder='500'
                 keyLabel='Original Code'
@@ -2933,7 +3222,7 @@ export function ChannelMutateDrawer({
                   name={field.name}
                   onBlur={field.onBlur}
                   textareaRef={field.ref}
-                  disabled={sensitiveLocked || isSubmitting}
+                  disabled={isOwned || sensitiveLocked || isSubmitting}
                   placeholder={t(
                     'Override request parameters. Cannot override stream parameter.'
                   )}
@@ -2967,7 +3256,7 @@ export function ChannelMutateDrawer({
                   <ChannelRequestPluginsField
                     value={field.value ?? []}
                     onChange={field.onChange}
-                    disabled={sensitiveLocked || isSubmitting}
+                    disabled={isOwned || sensitiveLocked || isSubmitting}
                   />
                 </FormControl>
                 <FormMessage />
@@ -3042,7 +3331,7 @@ export function ChannelMutateDrawer({
                   name={field.name}
                   onBlur={field.onBlur}
                   textareaRef={field.ref}
-                  disabled={sensitiveLocked || isSubmitting}
+                  disabled={isOwned || sensitiveLocked || isSubmitting}
                   placeholder={t('Enter JSON to override request headers')}
                   heightClassName='h-40 min-h-40 max-h-40'
                 />
@@ -3354,7 +3643,7 @@ export function ChannelMutateDrawer({
                 >
                   <div className='flex items-start justify-between gap-3'>
                     <div className='min-w-0 space-y-1'>
-                      <FormLabel required>{t('Models')}</FormLabel>
+                      <FormLabel required={!isOwned}>{t('Models')}</FormLabel>
                       <FormDescription>
                         {t(FIELD_DESCRIPTIONS.MODELS)}
                       </FormDescription>
@@ -3365,10 +3654,11 @@ export function ChannelMutateDrawer({
                       size='sm'
                       onClick={() => setModelConfiguration({})}
                       disabled={
-                        currentModelsArray.length === 0 &&
-                        !pluginExtensions.some(
-                          (plugin) => plugin.models.length > 0
-                        )
+                        lockedOwnedConfig ||
+                        (currentModelsArray.length === 0 &&
+                          !pluginExtensions.some(
+                            (plugin) => plugin.models.length > 0
+                          ))
                       }
                     >
                       <Settings className='mr-2 h-4 w-4' aria-hidden='true' />
@@ -3381,6 +3671,7 @@ export function ChannelMutateDrawer({
                       selected={currentModelsArray}
                       onChange={handleModelsChange}
                       placeholder={t('Select models or add custom ones')}
+                      disabled={lockedOwnedConfig}
                       allowCreate
                       createLabel='Add custom model "{{value}}"'
                       maxVisibleChips={8}
@@ -3403,9 +3694,7 @@ export function ChannelMutateDrawer({
                       className='h-auto p-0 text-xs'
                       onClick={() => setConfigurationSection('routing')}
                     >
-                      {mappingCount > 0
-                        ? t('Edit mapping')
-                        : t('Set up model redirects')}
+                      {t(mappingAction)}
                     </Button>
                   </div>
                   {canBindTaskPlugin &&
@@ -3436,48 +3725,49 @@ export function ChannelMutateDrawer({
                         />
                       </>
                     )}
-                  {modelMappingGuardrail.exposedTargetModels.length > 0 && (
-                    <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
-                      <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-                        <span>
-                          {t('The mapped upstream model(s)')}{' '}
-                          {formatModelNames(
-                            modelMappingGuardrail.exposedTargetModels
-                          )}{' '}
-                          {t(
-                            'are also listed here. Remove them from Models to keep the `/v1/models` response user-friendly and hide vendor-specific names.'
-                          )}
-                        </span>
-                        <div className='flex shrink-0 flex-wrap gap-2'>
-                          <Button
-                            type='button'
-                            variant='outline'
-                            size='sm'
-                            onClick={() => {
-                              const hiddenTargets = new Set(
-                                modelMappingGuardrail.exposedTargetModels
-                              )
-                              updateModels(
-                                currentModelsArray.filter(
-                                  (model) => !hiddenTargets.has(model)
+                  {!isOwned &&
+                    modelMappingGuardrail.exposedTargetModels.length > 0 && (
+                      <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
+                        <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+                          <span>
+                            {t('The mapped upstream model(s)')}{' '}
+                            {formatModelNames(
+                              modelMappingGuardrail.exposedTargetModels
+                            )}{' '}
+                            {t(
+                              'are also listed here. Remove them from Models to keep the `/v1/models` response user-friendly and hide vendor-specific names.'
+                            )}
+                          </span>
+                          <div className='flex shrink-0 flex-wrap gap-2'>
+                            <Button
+                              type='button'
+                              variant='outline'
+                              size='sm'
+                              onClick={() => {
+                                const hiddenTargets = new Set(
+                                  modelMappingGuardrail.exposedTargetModels
                                 )
-                              )
-                            }}
-                          >
-                            {t('Remove mapped targets')}
-                          </Button>
-                          <Button
-                            type='button'
-                            variant='ghost'
-                            size='sm'
-                            onClick={() => setConfigurationSection('routing')}
-                          >
-                            {t('View mapping')}
-                          </Button>
-                        </div>
-                      </AlertDescription>
-                    </Alert>
-                  )}
+                                updateModels(
+                                  currentModelsArray.filter(
+                                    (model) => !hiddenTargets.has(model)
+                                  )
+                                )
+                              }}
+                            >
+                              {t('Remove mapped targets')}
+                            </Button>
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='sm'
+                              onClick={() => setConfigurationSection('routing')}
+                            >
+                              {t('View mapping')}
+                            </Button>
+                          </div>
+                        </AlertDescription>
+                      </Alert>
+                    )}
                   <FormMessage />
                 </FormItem>
               )}
@@ -3556,48 +3846,52 @@ export function ChannelMutateDrawer({
                         showChanges={isEditing}
                         redirectModels={redirectModelList}
                         redirectSourceModels={redirectModelKeyList}
-                        onRedirectModel={handleFetchedRedirect}
+                        onRedirectModel={
+                          isOwned ? undefined : handleFetchedRedirect
+                        }
                         aliases={upstreamAliases}
                       />
-                      <div className='flex flex-wrap items-center justify-between gap-2'>
-                        <p className='text-muted-foreground text-xs'>
-                          {t(
-                            'Redirect fetched upstream names to the names your users call.'
-                          )}
-                        </p>
-                        <div className='flex flex-wrap gap-2'>
-                          {viewportWide && (
+                      {!isOwned && (
+                        <div className='flex flex-wrap items-center justify-between gap-2'>
+                          <p className='text-muted-foreground text-xs'>
+                            {t(
+                              'Redirect fetched upstream names to the names your users call.'
+                            )}
+                          </p>
+                          <div className='flex flex-wrap gap-2'>
+                            {viewportWide && (
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                onClick={
+                                  redirectPanelOpen
+                                    ? closeRedirectPanel
+                                    : openRedirectPanel
+                                }
+                              >
+                                <PanelLeftOpen aria-hidden='true' />
+                                {redirectPanelOpen
+                                  ? t('Hide redirect panel')
+                                  : t('Redirect panel')}
+                              </Button>
+                            )}
                             <Button
                               type='button'
                               variant='outline'
                               size='sm'
-                              onClick={
-                                redirectPanelOpen
-                                  ? closeRedirectPanel
-                                  : openRedirectPanel
+                              onClick={() =>
+                                setBatchMapping({
+                                  source: 'upstream',
+                                })
                               }
                             >
-                              <PanelLeftOpen aria-hidden='true' />
-                              {redirectPanelOpen
-                                ? t('Hide redirect panel')
-                                : t('Redirect panel')}
+                              <ArrowRightLeft aria-hidden='true' />
+                              {t('Batch redirect')}
                             </Button>
-                          )}
-                          <Button
-                            type='button'
-                            variant='outline'
-                            size='sm'
-                            onClick={() =>
-                              setBatchMapping({
-                                source: 'upstream',
-                              })
-                            }
-                          >
-                            <ArrowRightLeft aria-hidden='true' />
-                            {t('Batch redirect')}
-                          </Button>
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   )}
                 {isEditing && !previewModels && (
@@ -3675,7 +3969,9 @@ export function ChannelMutateDrawer({
                   variant='ghost'
                   size='sm'
                   onClick={handleClearModels}
-                  disabled={currentModelsArray.length === 0}
+                  disabled={
+                    lockedOwnedConfig || currentModelsArray.length === 0
+                  }
                 >
                   <Eraser className='mr-2 h-4 w-4' aria-hidden='true' />
                   {t('Clear All')}
@@ -3709,11 +4005,17 @@ export function ChannelMutateDrawer({
               render={({ field }) => (
                 <FormItem className='space-y-3'>
                   <div className='space-y-1'>
-                    <FormLabel required={!currentRow?.owner_user_id}>
+                    <FormLabel
+                      required={!isOwned && !currentRow?.owner_user_id}
+                    >
                       {t('Groups')}
                     </FormLabel>
                     <FormDescription>
-                      {t(FIELD_DESCRIPTIONS.GROUP)}
+                      {t(
+                        isOwned
+                          ? 'Contact the platform to change this configuration.'
+                          : FIELD_DESCRIPTIONS.GROUP
+                      )}
                     </FormDescription>
                   </div>
                   <FormControl>
@@ -3725,6 +4027,7 @@ export function ChannelMutateDrawer({
                         selected={field.value}
                         onChange={field.onChange}
                         placeholder={t(FIELD_PLACEHOLDERS.GROUP)}
+                        disabled={isOwned}
                       />
                     )}
                   </FormControl>
@@ -3738,6 +4041,73 @@ export function ChannelMutateDrawer({
     </div>
   )
 
+  const vertexCredentialFileField = currentType === 41 && (
+    <FormItem>
+      <FormLabel>{t('Service account JSON file(s)')}</FormLabel>
+      <FormControl>
+        <Input
+          type='file'
+          accept='.json,application/json'
+          disabled={isOwned && isEditing && !ownedKeyList}
+          multiple={isBatchMode || (isOwned && isEditing)}
+          onChange={async (e) => {
+            const fileList = e.target.files
+            const files = fileList ? [...fileList] : []
+            // allow re-selecting the same file
+            e.target.value = ''
+
+            if (files.length === 0) {
+              toast.info(t('Please upload key file(s)'))
+              return
+            }
+
+            const keys: unknown[] = []
+            for (const file of files) {
+              try {
+                const txt = await file.text()
+                keys.push(JSON.parse(txt))
+              } catch {
+                toast.error(
+                  t('Failed to parse JSON file: {{name}}', {
+                    name: file.name,
+                  })
+                )
+                return
+              }
+            }
+
+            if (keys.length === 0) {
+              toast.info(t('Please upload key file(s)'))
+              return
+            }
+
+            const keyValue =
+              isBatchMode || (isOwned && isEditing)
+                ? JSON.stringify(keys)
+                : JSON.stringify(keys[0])
+
+            form.setValue('key', keyValue, {
+              shouldDirty: true,
+              shouldValidate: true,
+            })
+
+            toast.success(
+              t('Parsed {{count}} service account file(s)', {
+                count: keys.length,
+              })
+            )
+          }}
+        />
+      </FormControl>
+      <FormDescription>
+        {isBatchMode || (isOwned && isEditing)
+          ? t('Upload multiple JSON files in batch modes')
+          : t('Upload a single service account JSON file')}
+      </FormDescription>
+      <FormMessage />
+    </FormItem>
+  )
+
   const connectionSection = (
     <div className='scroll-mt-4'>
       <ChannelApiAccessSection>
@@ -3749,7 +4119,7 @@ export function ChannelMutateDrawer({
           </Alert>
         )}
 
-        {sensitiveLocked && (
+        {sensitiveLocked && !isOwned && (
           <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
             <AlertDescription>
               {t('No permission to perform this action')}
@@ -4155,7 +4525,7 @@ export function ChannelMutateDrawer({
                       <FormDescription>
                         {field.value === 'json'
                           ? t('JSON format supports service account JSON files')
-                          : t('API Key mode (does not support batch creation)')}
+                          : vertexAPIKeyHint}
                       </FormDescription>
                       <FormMessage />
                     </FormItem>
@@ -4211,70 +4581,9 @@ export function ChannelMutateDrawer({
                     )}
                   />
                 )}
-                {vertexKeyType === 'json' && (
-                  <FormItem>
-                    <FormLabel>{t('Service account JSON file(s)')}</FormLabel>
-                    <FormControl>
-                      <Input
-                        type='file'
-                        accept='.json,application/json'
-                        multiple={isBatchMode}
-                        onChange={async (e) => {
-                          const fileList = e.target.files
-                          const files = fileList ? [...fileList] : []
-                          // allow re-selecting the same file
-                          e.target.value = ''
-
-                          if (files.length === 0) {
-                            toast.info(t('Please upload key file(s)'))
-                            return
-                          }
-
-                          const keys: unknown[] = []
-                          for (const file of files) {
-                            try {
-                              const txt = await file.text()
-                              keys.push(JSON.parse(txt))
-                            } catch {
-                              toast.error(
-                                t('Failed to parse JSON file: {{name}}', {
-                                  name: file.name,
-                                })
-                              )
-                              return
-                            }
-                          }
-
-                          if (keys.length === 0) {
-                            toast.info(t('Please upload key file(s)'))
-                            return
-                          }
-
-                          const keyValue = isBatchMode
-                            ? JSON.stringify(keys)
-                            : JSON.stringify(keys[0])
-
-                          form.setValue('key', keyValue, {
-                            shouldDirty: true,
-                            shouldValidate: true,
-                          })
-
-                          toast.success(
-                            t('Parsed {{count}} service account file(s)', {
-                              count: keys.length,
-                            })
-                          )
-                        }}
-                      />
-                    </FormControl>
-                    <FormDescription>
-                      {isBatchMode
-                        ? t('Upload multiple JSON files in batch modes')
-                        : t('Upload a single service account JSON file')}
-                    </FormDescription>
-                    <FormMessage />
-                  </FormItem>
-                )}
+                {!isOwned &&
+                  vertexKeyType === 'json' &&
+                  vertexCredentialFileField}
                 <FormField
                   control={form.control}
                   name='other'
@@ -4291,11 +4600,20 @@ export function ChannelMutateDrawer({
                         />
                       </FormControl>
                       <FormDescription>
-                        {t('Enter deployment region or JSON mapping:')} {'{'}
-                        {t(
-                          '"default": "us-central1", "claude-3-5-sonnet-20240620": "europe-west1"'
+                        {isOwned ? (
+                          t(
+                            'The Google Cloud endpoint is derived from this region.'
+                          )
+                        ) : (
+                          <>
+                            {t('Enter deployment region or JSON mapping:')}{' '}
+                            {'{'}
+                            {t(
+                              '"default": "us-central1", "claude-3-5-sonnet-20240620": "europe-west1"'
+                            )}
+                            {'}'}
+                          </>
                         )}
-                        {'}'}
                       </FormDescription>
                       <FormMessage />
                     </FormItem>
@@ -4414,6 +4732,7 @@ export function ChannelMutateDrawer({
                   <FormItem>
                     <FormLabel
                       required={
+                        (isOwned && currentType !== 33 && currentType !== 41) ||
                         currentType === CHANNEL_TYPE_TASK_PLUGIN ||
                         currentType === CHANNEL_TYPE_VLLM ||
                         currentType === CHANNEL_TYPE_SGLANG
@@ -4422,9 +4741,36 @@ export function ChannelMutateDrawer({
                       {t('Base URL')}
                     </FormLabel>
                     <FormControl>
-                      <Input placeholder={baseUrlPlaceholder} {...field} />
+                      <Input
+                        placeholder={
+                          isOwned && (currentType === 33 || currentType === 41)
+                            ? t('Derived from the selected provider and region')
+                            : baseUrlPlaceholder
+                        }
+                        {...field}
+                        readOnly={
+                          isOwned && (currentType === 33 || currentType === 41)
+                        }
+                        autoComplete={isOwned ? 'off' : undefined}
+                      />
                     </FormControl>
-                    {currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+                    {isOwned &&
+                      currentType !== 33 &&
+                      currentType !== 41 &&
+                      defaultBaseURLs?.[currentType] && (
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='link'
+                          className='h-auto px-0'
+                          onClick={() =>
+                            field.onChange(defaultBaseURLs[currentType])
+                          }
+                        >
+                          {defaultBaseURLs[currentType]}
+                        </Button>
+                      )}
+                    {!isOwned && currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
                       <FormDescription>
                         {t(
                           'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
@@ -4550,8 +4896,13 @@ export function ChannelMutateDrawer({
                 )}
               />
             )}
-
+          </fieldset>
+          <fieldset
+            disabled={sensitiveLocked && !isOwned}
+            className='mt-4 min-w-0 disabled:opacity-60'
+          >
             <ChannelAuthSection>
+              {isOwned && vertexKeyType === 'json' && vertexCredentialFileField}
               {!isEditing && (
                 <FormField
                   control={form.control}
@@ -4675,14 +5026,39 @@ export function ChannelMutateDrawer({
                         'Enter one API key per line for batch creation'
                       )
                     }
+                    if (isOwned && isEditing) {
+                      keyDescription = t(
+                        needsOwnedKey
+                          ? 'Changing upstream requires new credentials'
+                          : 'Enter new key to update, or leave empty to keep current key'
+                      )
+                      keyDescription = (
+                        <>
+                          {keyDescription}{' '}
+                          {currentType === 41 && vertexKeyType === 'json'
+                            ? t(
+                                'Upload a service account JSON file or paste its contents.'
+                              )
+                            : t('One API key per line')}{' '}
+                          {t('New credentials are tested before saving.')}
+                        </>
+                      )
+                    }
                     return (
                       <FormItem>
-                        <FormLabel required>{t('API Key')}</FormLabel>
+                        <FormLabel
+                          required={!isOwned || !isEditing || needsOwnedKey}
+                        >
+                          {t('API Key')}
+                        </FormLabel>
                         <FormControl>
                           <Textarea
                             placeholder={keyPlaceholder}
                             rows={isBatchMode ? 8 : 4}
                             {...field}
+                            disabled={isOwned && isEditing && !ownedKeyList}
+                            autoComplete={isOwned ? 'off' : undefined}
+                            spellCheck={isOwned ? false : undefined}
                           />
                         </FormControl>
                         <FormDescription>
@@ -4813,58 +5189,61 @@ export function ChannelMutateDrawer({
                 </div>
               )}
 
-              {isEditing && isMultiKeyChannel && !pluginLogin && (
-                <FormField
-                  control={form.control}
-                  name='key_mode'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Key Update Mode')}</FormLabel>
-                      <Select
-                        disabled={sensitiveLocked}
-                        items={[
-                          {
-                            value: 'append',
-                            label: t('Append to existing keys'),
-                          },
-                          {
-                            value: 'replace',
-                            label: t('Replace all existing keys'),
-                          },
-                        ]}
-                        onValueChange={field.onChange}
-                        value={field.value}
-                      >
-                        <FormControl>
-                          <SelectTrigger>
-                            <SelectValue />
-                          </SelectTrigger>
-                        </FormControl>
-                        <SelectContent alignItemWithTrigger={false}>
-                          <SelectGroup>
-                            <SelectItem value='append'>
-                              {t('Append to existing keys')}
-                            </SelectItem>
-                            <SelectItem value='replace'>
-                              {t('Replace all existing keys')}
-                            </SelectItem>
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                      <FormDescription>
-                        {field.value === 'replace'
-                          ? t(
-                              'Replace mode: Will completely replace all existing keys'
-                            )
-                          : t(
-                              'Append mode: New keys will be added to the end of the existing key list'
-                            )}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              )}
+              {isEditing &&
+                isMultiKeyChannel &&
+                !pluginLogin &&
+                (!isOwned || !ownedAddressChanged) && (
+                  <FormField
+                    control={form.control}
+                    name='key_mode'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Key Update Mode')}</FormLabel>
+                        <Select
+                          disabled={sensitiveLocked && !isOwned}
+                          items={[
+                            {
+                              value: 'append',
+                              label: t('Append to existing keys'),
+                            },
+                            {
+                              value: 'replace',
+                              label: t('Replace all existing keys'),
+                            },
+                          ]}
+                          onValueChange={field.onChange}
+                          value={field.value}
+                        >
+                          <FormControl>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                          </FormControl>
+                          <SelectContent alignItemWithTrigger={false}>
+                            <SelectGroup>
+                              <SelectItem value='append'>
+                                {t('Append to existing keys')}
+                              </SelectItem>
+                              <SelectItem value='replace'>
+                                {t('Replace all existing keys')}
+                              </SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                        <FormDescription>
+                          {field.value === 'replace'
+                            ? t(
+                                'Replace mode: Will completely replace all existing keys'
+                              )
+                            : t(
+                                'Append mode: New keys will be added to the end of the existing key list'
+                              )}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                )}
 
               {(isMultiKeyChannel ||
                 (!isEditing && multiKeyMode === 'multi_to_single')) && (
@@ -4875,7 +5254,7 @@ export function ChannelMutateDrawer({
                     <FormItem>
                       <FormLabel>{t('Multi-Key Strategy')}</FormLabel>
                       <Select
-                        disabled={sensitiveLocked}
+                        disabled={sensitiveLocked && !isOwned}
                         items={[
                           {
                             value: 'random',
@@ -4923,6 +5302,16 @@ export function ChannelMutateDrawer({
                   )}
                 />
               )}
+              {isOwned && ownedRow && (
+                <OwnedKeyListPanel
+                  channel={ownedRow}
+                  list={ownedKeyList}
+                  isLoading={ownedKeysQuery.isPending}
+                  error={ownedKeysQuery.error}
+                  retry={() => void ownedKeysQuery.refetch()}
+                  disabled={isSubmitting}
+                />
+              )}
             </ChannelAuthSection>
           </fieldset>
         </div>
@@ -4957,15 +5346,24 @@ export function ChannelMutateDrawer({
 
   let submitLabel = t('Create Channel')
   if (isEditing) {
-    submitLabel = t('Update Channel')
+    submitLabel =
+      isOwned && isSubmitting && currentKey.trim()
+        ? t('Verifying new credentials...')
+        : t('Update Channel')
   } else if (pluginLogin) {
     submitLabel = t('Save and log in')
   }
 
+  const managedByPlatform = (
+    <p className='text-muted-foreground text-sm'>
+      {t('Contact the platform to change this configuration.')}
+    </p>
+  )
+
   let formContent: ReactNode
   if (!isEditing && !providerTarget) {
     formContent = null
-  } else if (isEditing && isChannelError && !channelData?.data) {
+  } else if (isEditing && isChannelError && !detailsReady) {
     formContent = (
       <ErrorState
         title={t('Failed to load channel')}
@@ -5000,7 +5398,7 @@ export function ChannelMutateDrawer({
         }
         models={modelsSection}
         quickOptions={
-          viewportWide ? null : (
+          viewportWide || isOwned ? null : (
             <ChannelQuickOptions
               channelType={currentType}
               modelFetchable={modelFetchable}
@@ -5013,12 +5411,22 @@ export function ChannelMutateDrawer({
         }
         routing={
           <>
+            {isOwned && managedByPlatform}
             {redirectPanelActive ? redirectPanelNotice : modelMappingFields}
-            {routingFields}
+            <fieldset
+              disabled={isOwned}
+              className='min-w-0 disabled:opacity-60'
+            >
+              {routingFields}
+            </fieldset>
           </>
         }
         request={
-          <>
+          <fieldset
+            disabled={isOwned}
+            className='min-w-0 space-y-4 disabled:opacity-60'
+          >
+            {isOwned && managedByPlatform}
             {overrideFields}
             <div
               role='group'
@@ -5051,7 +5459,7 @@ export function ChannelMutateDrawer({
               </fieldset>
             </div>
             {fieldPassthroughFields}
-          </>
+          </fieldset>
         }
         other={
           <>
@@ -5068,8 +5476,9 @@ export function ChannelMutateDrawer({
                 title={t('Channel Extra Settings')}
                 icon={<Settings className='size-4' />}
               />
+              {isOwned && managedByPlatform}
               <fieldset
-                disabled={sensitiveLocked}
+                disabled={isOwned || sensitiveLocked}
                 className='space-y-4 disabled:opacity-60'
               >
                 {taskPollingFields}
@@ -5079,7 +5488,12 @@ export function ChannelMutateDrawer({
                 {tlsInsecureSkipVerifyFields}
               </fieldset>
             </div>
-            {upstreamModelDetectionFields}
+            <fieldset
+              disabled={isOwned}
+              className='min-w-0 disabled:opacity-60'
+            >
+              {upstreamModelDetectionFields}
+            </fieldset>
             {notesFields}
           </>
         }
@@ -5134,8 +5548,7 @@ export function ChannelMutateDrawer({
                       disabled={
                         isSubmitting ||
                         (!showProviderPicker &&
-                          (!canEditSensitive ||
-                            (isEditing && !channelData?.data)))
+                          (!canEditSensitive || (isEditing && !detailsReady)))
                       }
                       onClick={() => setChoosingProvider(!showProviderPicker)}
                     >
@@ -5183,7 +5596,7 @@ export function ChannelMutateDrawer({
               </div>
               <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
                 <div className='flex min-w-0 flex-wrap items-center gap-2 sm:flex-1'>
-                  {isEditing && channelData?.data && (
+                  {isEditing && detailsReady && (
                     <Badge variant='secondary' className='shrink-0'>
                       {t(
                         CHANNEL_STATUS_LABELS[
@@ -5205,7 +5618,8 @@ export function ChannelMutateDrawer({
                     {description}
                   </SheetDescription>
                 </div>
-                {viewportWide &&
+                {!isOwned &&
+                  viewportWide &&
                   !showProviderPicker &&
                   !channelError &&
                   !isChannelDetailLoading && (
@@ -5231,6 +5645,7 @@ export function ChannelMutateDrawer({
               plugins={taskPluginOptionsQuery.data ?? []}
               currentProvider={providerTarget}
               canBindPlugin={canBindTaskPlugin}
+              allowedTypes={isOwned ? OWNED_CHANNEL_TYPES : undefined}
               loading={taskPluginOptionsQuery.isLoading}
               failed={taskPluginOptionsQuery.isError}
               disabled={isSubmitting || !canEditSensitive}
@@ -5254,7 +5669,7 @@ export function ChannelMutateDrawer({
               </Alert>
             )}
 
-          {sensitiveLocked && (
+          {!isOwned && sensitiveLocked && (
             <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
               <AlertDescription>
                 {t(
@@ -5267,6 +5682,15 @@ export function ChannelMutateDrawer({
             </Alert>
           )}
 
+          {lockedOwnedConfig && (
+            <Alert>
+              <AlertDescription>
+                {t(
+                  'Production channel configuration requires platform approval'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           {!isEditing && !showProviderPicker && clipboardConnectionInfo && (
             <Alert>
               <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
@@ -5300,8 +5724,7 @@ export function ChannelMutateDrawer({
               className={sideDrawerFormClassName(
                 cn(
                   'gap-5',
-                  (!isEditing ||
-                    (!isChannelDetailLoading && channelData?.data)) &&
+                  (!isEditing || (!isChannelDetailLoading && detailsReady)) &&
                     'overflow-hidden',
                   showProviderPicker && 'hidden'
                 )
@@ -5335,8 +5758,15 @@ export function ChannelMutateDrawer({
                 type='submit'
                 disabled={
                   isSubmitting ||
+                  (lockedOwnedConfig &&
+                    !currentKey.trim() &&
+                    !form.formState.dirtyFields.multi_key_type) ||
+                  (isOwned &&
+                    isEditing &&
+                    Boolean(currentKey.trim()) &&
+                    !ownedKeyList) ||
                   (!isEditing && !canEditSensitive) ||
-                  (isEditing && !channelData?.data)
+                  (isEditing && !detailsReady)
                 }
               >
                 {isSubmitting && (
@@ -5390,7 +5820,9 @@ export function ChannelMutateDrawer({
             if (!nextOpen) setModelConfiguration(null)
           }}
           onApply={handleModelsChange}
-          onRedirect={(model) => requestMappingDraft(model, '')}
+          onRedirect={
+            isOwned ? undefined : (model) => requestMappingDraft(model, '')
+          }
         />
       )}
 
@@ -5425,12 +5857,44 @@ export function ChannelMutateDrawer({
         <AdvancedCustomEditorDialog
           open={advancedCustomEditorOpen}
           value={formValues.advanced_custom || ''}
+          owned={isOwned}
           onOpenChange={setAdvancedCustomEditorOpen}
           onSave={(nextValue) => {
             form.setValue('advanced_custom', nextValue, {
               shouldDirty: true,
               shouldValidate: true,
             })
+          }}
+        />
+      )}
+
+      {ownedReplacement && (
+        <ConfirmDialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen && !isSubmitting) setOwnedReplacement(null)
+          }}
+          title={t('Replace all existing keys')}
+          desc={
+            <div className='space-y-2'>
+              <p className='text-destructive'>
+                {t(
+                  'After verification, new requests on this live channel will use the replacement keys.'
+                )}
+              </p>
+              <p>
+                {t(
+                  'All new keys must pass verification before replacing the current keys. A failed test keeps the current keys in service.'
+                )}
+              </p>
+            </div>
+          }
+          destructive
+          confirmText={t('Verify and replace')}
+          isLoading={isSubmitting}
+          handleConfirm={async () => {
+            await submitOwned(ownedReplacement)
+            setOwnedReplacement(null)
           }}
         />
       )}

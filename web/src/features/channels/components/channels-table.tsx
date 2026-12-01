@@ -541,6 +541,7 @@ export function ChannelsTable() {
             <ChannelCard
               row={row}
               isSelected={isSelected}
+              sensitiveVisible={sensitiveVisible}
               reorderEnabled={reorderActive}
             />
           )}

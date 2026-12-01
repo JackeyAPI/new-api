@@ -17,18 +17,66 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { ColumnDef, PaginationState } from '@tanstack/react-table'
-import { FileText, Key, Plus } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import type {
+  ColumnDef,
+  ColumnFiltersState,
+  PaginationState,
+} from '@tanstack/react-table'
+import {
+  Download,
+  FileText,
+  Gauge,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  PlugZap,
+  Plus,
+  Power,
+  PowerOff,
+  RefreshCw,
+} from 'lucide-react'
+import { useContext, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { TruncatedCell } from '@/components/data-table'
+import {
+  DataTablePage,
+  TruncatedCell,
+  useDataTable,
+  useDataTableViewMode,
+  useDebouncedColumnFilter,
+} from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
+import { ProviderBadge } from '@/components/provider-badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
-import { CHANNEL_STATUS } from '@/features/channels/constants'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { ChannelCard } from '@/features/channels/components/channel-card'
+import { ChannelRowActionsLayoutContext } from '@/features/channels/components/channel-row-actions-context'
+import { ChannelTypeLogo } from '@/features/channels/components/channel-type-badge'
+import { OwnedChannelTestDialog } from '@/features/channels/components/dialogs/channel-test-dialog'
+import { OwnedFetchModelsDialog } from '@/features/channels/components/dialogs/fetch-models-dialog'
+import { ChannelMutateDrawer } from '@/features/channels/components/drawers/channel-mutate-drawer'
+import {
+  CHANNEL_STATUS,
+  CHANNEL_STATUS_OPTIONS,
+  OWNED_CHANNEL_TYPE_OPTIONS,
+} from '@/features/channels/constants'
+import { getChannelTypeLabel } from '@/features/channels/lib'
 import { formatTimestamp } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
@@ -38,17 +86,13 @@ import {
   setOwnedChannelStatus,
   testOwnedChannel,
 } from './api'
-import { ConsumptionDialog } from './components/consumption-dialog'
-import { CreateChannelDialog } from './components/create-channel-dialog'
-import { KeyDialog } from './components/key-dialog'
-import { ResultsTable } from './components/results-table'
 import { ServiceStatus } from './components/status'
 import type { OwnedChannel } from './types'
 
 type ActiveDialog =
   | { type: 'create' }
   | {
-      type: 'keys' | 'consumption' | 'pause' | 'enable' | 'edit' | 'test'
+      type: 'pause' | 'enable' | 'edit' | 'test' | 'models'
       channel: OwnedChannel
     }
 
@@ -60,12 +104,39 @@ export function OwnedChannels() {
     pageSize: 20,
   })
   const [dialog, setDialog] = useState<ActiveDialog | null>(null)
-  const [search, setSearch] = useState('')
   const [name, setName] = useState('')
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
+  const [viewMode, setViewMode] = useDataTableViewMode({
+    storageKey: 'channels:view-mode',
+    defaultMode: 'card',
+  })
+  const modelFilter = useDebouncedColumnFilter({
+    columnFilters,
+    columnId: 'model',
+    onColumnFiltersChange: (change) => {
+      setColumnFilters(change)
+      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+    },
+  })
+  const type = (
+    columnFilters.find((filter) => filter.id === 'type')?.value as
+      | string[]
+      | undefined
+  )?.[0]
+  const status = (
+    columnFilters.find((filter) => filter.id === 'status')?.value as
+      | string[]
+      | undefined
+  )?.[0]
+  const filters = {
+    ...(modelFilter.value.trim() ? { model: modelFilter.value.trim() } : {}),
+    ...(type && type !== 'all' ? { type } : {}),
+    ...(status && status !== 'all' ? { status } : {}),
+  }
   const queryClient = useQueryClient()
   const query = useQuery({
-    queryKey: ['owned-channels', userId, pagination, name],
-    queryFn: () => getOwnedChannels(pagination, name),
+    queryKey: ['owned-channels', userId, pagination, name, filters],
+    queryFn: () => getOwnedChannels(pagination, name, filters),
   })
   const pause = useMutation({
     mutationFn: setOwnedChannelStatus,
@@ -79,30 +150,42 @@ export function OwnedChannels() {
       })
     },
   })
-  const probe = useMutation({
-    mutationFn: testOwnedChannel,
-    meta: { errorToast: false },
-    onError: (error) => handleServerError(error),
-    onSuccess: () => {
-      setDialog(null)
-      toast.success(t('All enabled keys passed connectivity checks'))
-    },
-  })
   const columns = useMemo<ColumnDef<OwnedChannel>[]>(
     () => [
       {
+        accessorKey: 'id',
+        header: t('ID'),
+        meta: { mobileHidden: true },
+        size: 80,
+      },
+      {
+        accessorKey: 'type',
+        header: t('Type'),
+        cell: ({ row }) => (
+          <ProviderBadge
+            label={t(getChannelTypeLabel(row.original.type))}
+            iconNode={<ChannelTypeLogo type={row.original.type} size={16} />}
+          />
+        ),
+      },
+      {
         accessorKey: 'name',
         header: t('Name'),
+        meta: { mobileTitle: true },
         cell: ({ row }) => (
           <div>
-            <span>{row.original.name}</span>
+            <span className='font-medium'>{row.original.name}</span>
+            {row.original.remark && (
+              <div className='text-muted-foreground text-xs'>
+                {row.original.remark}
+              </div>
+            )}
             {row.original.owned_approved_at > 0 && (
               <details className='text-muted-foreground text-xs'>
                 <summary className='cursor-pointer'>
                   {t('Approved configuration')}
                 </summary>
                 <p className='max-w-64 break-all'>{row.original.base_url}</p>
-                {row.original.remark && <p>{row.original.remark}</p>}
                 <p>{t('Contact the platform to change this configuration.')}</p>
               </details>
             )}
@@ -149,144 +232,157 @@ export function OwnedChannels() {
       {
         id: 'actions',
         header: t('Actions'),
-        cell: ({ row }) => {
-          const channel = row.original
-          return (
-            <div className='flex min-w-40 flex-wrap items-center gap-1.5'>
-              {!(channel.owned_approved_at > 0) && (
-                <Button
-                  size='sm'
-                  variant='outline'
-                  onClick={() => setDialog({ type: 'edit', channel })}
-                >
-                  {t('Edit')}
-                </Button>
-              )}
-              <Button
-                size='sm'
-                variant='outline'
-                onClick={() => setDialog({ type: 'test', channel })}
-              >
-                {t('Test connection')}
-              </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                onClick={() => setDialog({ type: 'keys', channel })}
-              >
-                <Key aria-hidden='true' />
-                {t('Manage Keys')}
-              </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                onClick={() => setDialog({ type: 'consumption', channel })}
-              >
-                <FileText aria-hidden='true' />
-                {t('Usage Logs')}
-              </Button>
-              {channel.status === CHANNEL_STATUS.ENABLED ? (
-                <Button
-                  size='sm'
-                  variant='ghost'
-                  onClick={() => setDialog({ type: 'pause', channel })}
-                >
-                  {t('Pause Channel')}
-                </Button>
-              ) : (
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={channel.platform_blocked}
-                  onClick={() => setDialog({ type: 'enable', channel })}
-                >
-                  {t(
-                    channel.platform_blocked ? 'Blocked by platform' : 'Enable'
-                  )}
-                </Button>
-              )}
-            </div>
-          )
-        },
+        meta: { mobileAction: true },
+        enableHiding: false,
+        cell: ({ row }) => (
+          <OwnedChannelActions channel={row.original} open={setDialog} />
+        ),
       },
     ],
     [t]
   )
 
+  const { table } = useDataTable({
+    data: query.data?.items ?? [],
+    columns,
+    totalCount: query.data?.total ?? 0,
+    pagination,
+    onPaginationChange: setPagination,
+    globalFilter: name,
+    onGlobalFilterChange: (change) => {
+      setName((previous) =>
+        (typeof change === 'function' ? change(previous) : change).trim()
+      )
+      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+    },
+    columnFilters,
+    onColumnFiltersChange: (change) => {
+      setColumnFilters(change)
+      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+    },
+    getRowId: (channel) => String(channel.id),
+    enableRowSelection: false,
+    manualFiltering: true,
+    manualPagination: true,
+    manualSorting: true,
+  })
+
   return (
     <>
-      <SectionPageLayout>
-        <SectionPageLayout.Title>{t('My Channels')}</SectionPageLayout.Title>
+      <SectionPageLayout fixedContent>
+        <SectionPageLayout.Title>{t('Channels')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           <Button onClick={() => setDialog({ type: 'create' })}>
-            <Plus aria-hidden='true' />
+            <Plus className='h-4 w-4' aria-hidden='true' />
             {t('Create Channel')}
           </Button>
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
-          <form
-            className='mb-4 flex items-center gap-2'
-            onSubmit={(event) => {
-              event.preventDefault()
-              setName(search.trim())
-              setPagination((prev) => ({ ...prev, pageIndex: 0 }))
-            }}
-          >
-            <Input
-              className='max-w-xs'
-              aria-label={t('Name')}
-              placeholder={t('Name')}
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
+          {query.isError ? (
+            <ErrorState
+              onRetry={() => {
+                void query.refetch()
+              }}
             />
-            <Button type='submit' variant='outline'>
-              {t('Search')}
-            </Button>
-          </form>
-          <ResultsTable
-            columns={columns}
-            data={query.data?.items ?? []}
-            total={query.data?.total ?? 0}
-            pagination={pagination}
-            onPaginationChange={setPagination}
-            loading={query.isPending}
-            failed={query.isError}
-            onRetry={() => {
-              void query.refetch()
-            }}
-            emptyTitle={t('No channels found')}
-          />
+          ) : (
+            <DataTablePage
+              table={table}
+              columns={columns}
+              isLoading={query.isPending}
+              isFetching={query.isFetching}
+              emptyTitle={t('No Channels Found')}
+              emptyDescription={t(
+                'No channels available. Create your first channel to get started.'
+              )}
+              skeletonKeyPrefix='owned-channel-skeleton'
+              enableCardView
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              renderCard={(row, { isSelected }) => (
+                <ChannelCard row={row} isSelected={isSelected} owned />
+              )}
+              cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
+              applyHeaderSize
+              toolbarProps={{
+                collapsibleOnMobile: true,
+                searchPlaceholder: t('Filter by name or ID...'),
+                searchDebounceMs: 500,
+                onReset: modelFilter.resetInput,
+                additionalSearch: (
+                  <Input
+                    aria-label={t('Filter by model...')}
+                    placeholder={t('Filter by model...')}
+                    value={modelFilter.inputValue}
+                    onChange={modelFilter.onChange}
+                    onCompositionStart={modelFilter.onCompositionStart}
+                    onCompositionEnd={modelFilter.onCompositionEnd}
+                    className='w-full sm:w-[150px] lg:w-[180px]'
+                  />
+                ),
+                filters: [
+                  {
+                    columnId: 'status',
+                    title: t('Status'),
+                    options: [...CHANNEL_STATUS_OPTIONS],
+                    singleSelect: true,
+                  },
+                  {
+                    columnId: 'type',
+                    title: t('Type'),
+                    options: [
+                      { label: 'All Types', value: 'all' },
+                      ...OWNED_CHANNEL_TYPE_OPTIONS.map((option) => ({
+                        label: t(option.label),
+                        value: String(option.value),
+                      })),
+                    ],
+                    singleSelect: true,
+                  },
+                ],
+                preActions: (
+                  <Button
+                    variant='ghost'
+                    size='icon'
+                    onClick={() => void query.refetch()}
+                    aria-label={t('Refresh')}
+                    aria-busy={query.isFetching}
+                    className='text-muted-foreground hover:text-foreground size-8'
+                  >
+                    <RefreshCw aria-hidden />
+                  </Button>
+                ),
+              }}
+            />
+          )}
         </SectionPageLayout.Content>
       </SectionPageLayout>
 
       {(dialog?.type === 'create' || dialog?.type === 'edit') && (
-        <CreateChannelDialog
-          channel={dialog.type === 'edit' ? dialog.channel : undefined}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.type === 'keys' && (
-        <KeyDialog channel={dialog.channel} onClose={() => setDialog(null)} />
-      )}
-      {dialog?.type === 'consumption' && (
-        <ConsumptionDialog
-          channel={dialog.channel}
-          onClose={() => setDialog(null)}
+        <ChannelMutateDrawer
+          scope='owned'
+          ownedRow={dialog.type === 'edit' ? dialog.channel : undefined}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDialog(null)
+          }}
         />
       )}
       {dialog?.type === 'test' && (
-        <ConfirmDialog
+        <OwnedChannelTestDialog
           open
-          title={t('Test connection')}
-          desc={t(
-            'Send a short upstream request for each enabled key and model. Tests are excluded from usage statements.'
-          )}
-          confirmText={t('Run test')}
-          isLoading={probe.isPending}
+          currentRow={dialog.channel}
           onOpenChange={(open) => {
-            if (!open && !probe.isPending) setDialog(null)
+            if (!open) setDialog(null)
           }}
-          handleConfirm={() => probe.mutate(dialog.channel.id)}
+        />
+      )}
+      {dialog?.type === 'models' && (
+        <OwnedFetchModelsDialog
+          open
+          channel={dialog.channel}
+          onOpenChange={(open) => {
+            if (!open) setDialog(null)
+          }}
         />
       )}
       {(dialog?.type === 'pause' || dialog?.type === 'enable') && (
@@ -317,5 +413,176 @@ export function OwnedChannels() {
         />
       )}
     </>
+  )
+}
+
+function OwnedChannelActions({
+  channel,
+  open,
+}: {
+  channel: OwnedChannel
+  open: (dialog: ActiveDialog) => void
+}) {
+  const { t } = useTranslation()
+  const layout = useContext(ChannelRowActionsLayoutContext)
+  const enabled = channel.status === CHANNEL_STATUS.ENABLED
+  let statusLabel = enabled ? 'Pause Channel' : 'Enable'
+  if (channel.platform_blocked) statusLabel = 'Blocked by platform'
+  const edit = () => open({ type: 'edit', channel })
+  const test = () => open({ type: 'test', channel })
+  const probe = useMutation({
+    mutationFn: (model: string) => testOwnedChannel(channel.id, [model]),
+    meta: { errorToast: false },
+    onError: (error) => handleServerError(error),
+    onSuccess: ([result]) => {
+      if (result?.error) toast.error(result.error)
+      else if (result) {
+        toast.success(t('All enabled keys passed connectivity checks'))
+      }
+    },
+  })
+  function quickTest() {
+    const model = channel.models.split(',')[0]?.trim()
+    if (model) probe.mutate(model)
+    else test()
+  }
+
+  return (
+    <div className='-ml-1.5 flex items-center gap-1'>
+      {layout !== 'card' && (
+        <OwnedChannelActionButton label={t('Edit')} onClick={edit}>
+          <Pencil className='size-4' />
+        </OwnedChannelActionButton>
+      )}
+      <OwnedChannelActionButton
+        label={t('Test Connection')}
+        disabled={probe.isPending}
+        onClick={quickTest}
+      >
+        {probe.isPending ? (
+          <Loader2 className='size-4 animate-spin' />
+        ) : (
+          <Gauge className='size-4' />
+        )}
+      </OwnedChannelActionButton>
+      {layout === 'card' && (
+        <OwnedChannelActionButton
+          label={t('Test Channel Connection')}
+          onClick={test}
+        >
+          <PlugZap className='size-4' />
+        </OwnedChannelActionButton>
+      )}
+      <OwnedChannelActionButton
+        label={t(statusLabel)}
+        disabled={channel.platform_blocked}
+        className={
+          enabled
+            ? 'text-destructive hover:text-destructive'
+            : 'text-success hover:text-success'
+        }
+        onClick={() => open({ type: enabled ? 'pause' : 'enable', channel })}
+      >
+        {enabled ? (
+          <PowerOff className='size-4' />
+        ) : (
+          <Power className='size-4' />
+        )}
+      </OwnedChannelActionButton>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              variant='ghost'
+              className='data-popup-open:bg-muted flex h-8 w-8 p-0'
+            />
+          }
+        >
+          <MoreHorizontal aria-hidden className='h-4 w-4' />
+          <span className='sr-only'>{t('Open menu')}</span>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align='end' className='w-48'>
+          {layout === 'card' && (
+            <DropdownMenuItem onClick={edit}>
+              {t('Edit')}
+              <DropdownMenuShortcut>
+                <Pencil size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem onClick={test}>
+            {t('Test Connection')}
+            <DropdownMenuShortcut>
+              <PlugZap size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={
+              channel.owned_approved_at > 0 ||
+              channel.platform_blocked ||
+              channel.type === 33 ||
+              channel.type === 41
+            }
+            onClick={() => open({ type: 'models', channel })}
+          >
+            {t('Fetch Models')}
+            <DropdownMenuShortcut>
+              <Download size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            render={
+              <Link
+                to='/usage-logs/$section'
+                params={{ section: 'common' }}
+                search={{ channel: channel.id }}
+              />
+            }
+          >
+            {t('Usage Logs')}
+            <DropdownMenuShortcut>
+              <FileText size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  )
+}
+
+function OwnedChannelActionButton({
+  label,
+  onClick,
+  children,
+  disabled,
+  className,
+}: {
+  label: string
+  onClick: () => void
+  children: React.ReactNode
+  disabled?: boolean
+  className?: string
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            aria-label={label}
+            disabled={disabled}
+            className={className}
+            onClick={(event) => {
+              event.stopPropagation()
+              onClick()
+            }}
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   )
 }

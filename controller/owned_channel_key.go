@@ -47,7 +47,11 @@ func ownedChannelKeyID(channelID int, key string) string {
 }
 
 func parseOwnedChannelKeys(input string) ([]string, error) {
-	if len(input) > maxOwnedChannelKeys*513 {
+	return parseOwnedKeyLines(input, 512, maxOwnedChannelKeys)
+}
+
+func parseOwnedKeyLines(input string, keyBytes, keyLimit int) ([]string, error) {
+	if len(input) > keyLimit*(keyBytes+1) {
 		return nil, common.NewMessage("Invalid parameters")
 	}
 	keys := make([]string, 0)
@@ -57,7 +61,7 @@ func parseOwnedChannelKeys(input string) ([]string, error) {
 		if key == "" {
 			continue
 		}
-		if len(key) > 512 || strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) >= 0 ||
+		if len(key) > keyBytes || strings.IndexFunc(key, func(r rune) bool { return r < '!' || r > '~' }) >= 0 ||
 			strings.HasPrefix(key, "{") || strings.HasPrefix(key, "[") {
 			return nil, common.NewMessage("Invalid parameters")
 		}
@@ -65,7 +69,7 @@ func parseOwnedChannelKeys(input string) ([]string, error) {
 			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
-		if len(keys) > maxOwnedChannelKeys {
+		if len(keys) > keyLimit {
 			return nil, common.NewMessage("Invalid parameters")
 		}
 	}
@@ -96,7 +100,7 @@ func GetOwnedChannelKeys(c *gin.Context) {
 	keys := channel.GetKeys()
 	result := make([]ownedChannelKey, 0, len(keys))
 	for index, key := range keys {
-		hint := ownedKeyHint(key)
+		hint := ownedCredentialHint(channel.Type, key)
 		status := common.ChannelStatusEnabled
 		if savedStatus, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists {
 			status = savedStatus
@@ -132,7 +136,7 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 			return
 		}
 		var err error
-		submitted, err = parseOwnedChannelKeys(request.Keys)
+		submitted, err = parseOwnedCredentials(*request.ExpectedType, request.Keys)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -217,10 +221,17 @@ func updateOwnedChannelKeys(channel *model.Channel, request ownedChannelKeyReque
 				}
 			}
 		}
-		if len(next) > maxOwnedChannelKeys {
+		limit := maxOwnedChannelKeys
+		if isOwnedCloudChannel(channel.Type) {
+			limit = maxOwnedCloudCredentials
+		}
+		if len(next) > limit {
 			return common.NewMessage("Invalid parameters")
 		}
 		setOwnedChannelKeys(channel, keys, next)
+		if request.Strategy != "" {
+			return updateOwnedChannelKeys(channel, ownedChannelKeyRequest{Action: "strategy", Strategy: request.Strategy}, nil)
+		}
 	case "strategy":
 		if !info.IsMultiKey || (request.Strategy != constant.MultiKeyModeRandom && request.Strategy != constant.MultiKeyModePolling) {
 			return common.NewMessage("Invalid parameters")

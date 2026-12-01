@@ -28,6 +28,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { OwnedChannels } from '@/features/owned-channels'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
@@ -39,6 +40,13 @@ import { ChannelsProvider } from './components/channels-provider'
 import { ChannelsTable } from './components/channels-table'
 
 export function Channels() {
+  const isChannelAdmin = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.CHANNEL_ADMIN
+  )
+  return isChannelAdmin ? <OwnedChannels /> : <PlatformChannels />
+}
+
+function PlatformChannels() {
   const { t } = useTranslation()
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN

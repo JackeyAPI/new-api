@@ -30,8 +30,12 @@ import (
 
 type matrixProbeTransport struct{}
 
-func (matrixProbeTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`))}, nil
+func (matrixProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := `{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`
+	if req.Method == http.MethodGet && req.URL.Path == "/v1/models" {
+		body = `{"data":[{"id":"supplier-inventory-model"}]}`
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
 type matrixSession struct {
@@ -191,6 +195,9 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	const keyB = "private-fixture-for-owner-b-B222"
 	ca, cb := create(a, "only-a", keyA), create(b, "only-b", keyB)
 	prefix := func(id int) string { return "/api/owned-channel/" + strconv.Itoa(id) }
+	previewModel := func(id int) string {
+		return fmt.Sprintf(`{"channel_id":%d,"type":1,"base_url":"https://1.1.1.1"}`, id)
+	}
 	for _, scenario := range []struct {
 		s            *matrixSession
 		own, other   int
@@ -203,6 +210,20 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		search := m.call(s, "GET", "/api/owned-channel/?name="+scenario.theirs, "", "", 200, true)
 		require.Contains(t, string(search), `"total":0`)
 		require.Contains(t, string(m.call(s, "GET", "/api/owned-channel/?name="+scenario.mine, "", "", 200, true)), scenario.mine)
+		without := []string{fmt.Sprint(scenario.other) + "&type=1", fmt.Sprint(scenario.own) + "&type=14", fmt.Sprint(scenario.own) + "&model=%25", fmt.Sprint(scenario.own) + "&status=enabled"}
+		for _, query := range without {
+			result := m.call(s, "GET", "/api/owned-channel/?name="+query, "", "", 200, true)
+			require.Contains(t, string(result), `"total":0`)
+		}
+		filtered := m.call(s, "GET", fmt.Sprintf("/api/owned-channel/?name=%d&type=1&model=alpha&status=disabled", scenario.own), "", "", 200, true)
+		require.Contains(t, string(filtered), scenario.mine)
+		require.NotContains(t, string(filtered), scenario.theirs)
+		defaults := m.call(s, "GET", "/api/owned-channel/default_base_urls", "", "", 200, true)
+		require.Contains(t, string(defaults), "https://api.openai.com")
+		require.NotContains(t, string(defaults), "localhost")
+		inventory := m.call(s, "POST", "/api/owned-channel/fetch_models", previewModel(scenario.own), "", 200, true)
+		require.JSONEq(t, `["supplier-inventory-model"]`, string(inventory))
+		m.call(s, "POST", "/api/owned-channel/fetch_models", previewModel(scenario.other), "", 404, false)
 		m.call(s, "POST", prefix(scenario.own)+"/test", "{}", "", 200, true)
 		for _, op := range []struct{ method, suffix, body string }{{"POST", "/test", "{}"}, {"GET", "/keys", ""}, {"GET", "/consumption", ""}, {"PATCH", "", "{\"name\":\"cross\"}"}, {"POST", "/status", `{"status":1}`}, {"POST", "/pause", "{}"}, {"PATCH", "/keys", `{"action":"replace","keys":"cross-key","expected_base_url":"https://1.1.1.1","expected_type":1}`}} {
 			m.call(s, op.method, prefix(scenario.other)+op.suffix, op.body, "", 404, false)
@@ -238,7 +259,14 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		row.CreatedAt = time.Now().Unix()
 		row.Quota = 90219
 		row.Username = "end-customer-secret"
-		row.Other = `{"cache_tokens":0}`
+		row.Other = `{"cache_tokens":0,"frt":310,"reasoning_tokens":8,"root_info":{"price":"root-only-rate"}}`
+		row.IsStream = true
+		row.UseTime = 2
+		row.RequestId = "platform-trace-" + row.ModelName
+		row.Content = "customer-prompt-secret"
+		row.TokenName = "customer-token-secret"
+		row.Group = "customer-group-secret"
+		row.Ip = "customer-ip-secret"
 		require.NoError(t, model.DB.Create(&row).Error)
 	}
 	statementPath := "/statement?month=" + time.Now().UTC().Format("2006-01")
@@ -259,15 +287,25 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	m.call(b, "GET", prefix(ca)+statementPath, "", "", 404, false)
 	m.call(a, "GET", "/api/channel/"+strconv.Itoa(cb)+statementPath, "", "", 403, false)
 	usage := string(m.call(a, "GET", prefix(ca)+"/consumption", "", "", 200, true))
-	for _, field := range []string{"usage-a-one", "usage-a-two", `"cache_read_tokens":0`, `"cache_creation_tokens":null`} {
+	for _, field := range []string{"usage-a-one", "usage-a-two", `"cache_read_tokens":0`, `"cache_creation_tokens":null`, `"is_stream":true`, `"use_time":2`, `"frt":310`, `"reasoning_tokens":8`, "platform-trace-usage-a-one"} {
 		require.Contains(t, usage, field)
 	}
-	for _, field := range []string{"usage-b-only", "quota", "end-customer-secret", "90219"} {
+	for _, field := range []string{"usage-b-only", "quota", "end-customer-secret", "90219", "customer-prompt-secret", "customer-token-secret", "customer-group-secret", "customer-ip-secret", "root-only-rate", `"content"`, `"other"`} {
 		require.NotContains(t, usage, field)
 	}
 	require.Contains(t, string(m.call(b, "GET", prefix(cb)+"/consumption", "", "", 200, true)), "usage-b-only")
+	selfAudit := string(m.call(a, "GET", "/api/audit/self?category=operation&username=supplier-b", "", "", 200, true))
+	require.Contains(t, selfAudit, `"action":"channel.create"`)
+	require.Contains(t, selfAudit, `"username":"supplier-a"`)
+	require.NotContains(t, selfAudit, "supplier-b")
+	require.NotContains(t, selfAudit, "root_info")
+	require.NotContains(t, selfAudit, "rotated-A-only-R444")
+	m.call(a, "GET", "/api/audit", "", "", 403, false)
+	m.call(a, "GET", "/api/audit/self?channel_id="+strconv.Itoa(cb), "", "", 200, false)
 	for _, s := range []*matrixSession{admin, root} {
 		m.call(s, "GET", "/api/owned-channel/", "", "", 403, false)
+		m.call(s, "GET", "/api/owned-channel/default_base_urls", "", "", 403, false)
+		m.call(s, "POST", "/api/owned-channel/fetch_models", previewModel(ca), "", 403, false)
 		for _, id := range []int{ca, cb} {
 			path := "/api/channel/" + strconv.Itoa(id)
 			data := string(m.call(s, "GET", path, "", "", 200, true))
@@ -293,6 +331,7 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	}{{ca, a}, {cb, b}} {
 		m.call(admin, "PUT", "/api/channel/", fmt.Sprintf(`{"id":%d,"group":"review-group","models":"shared-reviewed-model","weight":20}`, pair.id), "", 200, true)
 		m.call(pair.owner, "PATCH", prefix(pair.id), `{"models":"unreviewed"}`, "", 200, false)
+		m.call(pair.owner, "POST", "/api/owned-channel/fetch_models", previewModel(pair.id), "", 200, false)
 		m.call(pair.owner, "POST", prefix(pair.id)+"/pause", "{}", "", 200, true)
 		m.call(pair.owner, "PATCH", prefix(pair.id), `{"name":"unlock-after-pause"}`, "", 200, false)
 		m.call(pair.owner, "POST", prefix(pair.id)+"/status", `{"status":1}`, "", 200, true)

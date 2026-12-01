@@ -61,6 +61,7 @@ type ChannelProviderPickerProps = {
   plugins: TaskPluginOption[]
   currentProvider?: ChannelProviderTarget | null
   canBindPlugin: boolean
+  allowedTypes?: ReadonlySet<number>
   loading: boolean
   failed: boolean
   disabled: boolean
@@ -114,7 +115,14 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
       badge?: ChannelProviderPresentation['badge']
       searchText: string
     }> = []
-    for (const option of CHANNEL_TYPE_OPTIONS) {
+    const allowedTypes = props.allowedTypes
+    const builtinOptions = allowedTypes
+      ? [
+          ...CHANNEL_TYPE_OPTIONS.filter((option) => allowedTypes.has(option.value)),
+          ...CHANNEL_TYPE_OPTIONS.filter((option) => !allowedTypes.has(option.value)),
+        ]
+      : CHANNEL_TYPE_OPTIONS
+    for (const option of builtinOptions) {
       if (option.value === CHANNEL_TYPE_TASK_PLUGIN) {
         if (!props.canBindPlugin || (filter !== 'all' && filter !== 'plugin')) {
           continue
@@ -185,6 +193,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
     i18n.language,
     keyword,
     props.isCreating,
+    props.allowedTypes,
     props.canBindPlugin,
     props.currentProvider,
     props.loading,
@@ -195,6 +204,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
 
   const customType = Number(search.trim())
   const canUseCustomType =
+    !props.allowedTypes &&
     (filter === 'all' || filter === 'custom') &&
     /^\d+$/.test(search.trim()) &&
     Number.isSafeInteger(customType) &&
@@ -284,7 +294,11 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
                       .filter(Boolean)
                       .join(' · ') || undefined
                   }
-                  disabled={props.disabled}
+                  disabled={
+                    props.disabled ||
+                    (option.target.kind === 'builtin' &&
+                      props.allowedTypes?.has(option.target.type) === false)
+                  }
                   onSelect={() => props.onSelect(option.target)}
                   className='data-selected:border-primary/50 data-selected:bg-primary/5 min-h-24 flex-col items-stretch justify-between gap-2.5 rounded-lg border p-3 md:min-h-32 [&>svg]:hidden'
                 >

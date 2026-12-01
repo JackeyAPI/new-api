@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -70,8 +71,25 @@ func ValidateOwnedChannelBaseURL(ctx context.Context, rawURL string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = ownedTargets(ctx, net.DefaultResolver, host)
+	var resolver ssrfResolver = net.DefaultResolver
+	if testing.Testing() {
+		if lookup, ok := ctx.Value(ownedChannelTestDNSKey{}).(ssrfResolver); ok {
+			resolver = lookup
+		}
+	}
+	_, err = ownedTargets(ctx, resolver, host)
 	return err
+}
+
+type ownedChannelTestDNSKey struct{}
+
+// WithOwnedChannelTestDNS makes provider fixtures deterministic. Validation of
+// the resolved addresses still runs. Production always uses its system DNS.
+func WithOwnedChannelTestDNS(ctx context.Context, resolver ssrfResolver) context.Context {
+	if testing.Testing() {
+		return context.WithValue(ctx, ownedChannelTestDNSKey{}, resolver)
+	}
+	return ctx
 }
 
 type ownedDialFunc func(context.Context, string, string) (net.Conn, error)
