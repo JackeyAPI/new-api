@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "Estimation des tokens en entrée pour GPT",
+    "Exact tokenization": "Tokenisation exacte",
+    "Fast estimation": "Estimation rapide",
+    "Disable estimation": "Désactiver l’estimation",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "Ce réglage concerne les nouvelles requêtes GPT Chat et Responses. Le mode rapide réduit la charge CPU en estimant le nombre de tokens en entrée. La facturation finale se base sur les données d’utilisation du fournisseur lorsqu’elles sont disponibles.",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "Sans estimation, les tokens en entrée risquent de ne pas être facturés si le flux prend fin sans données d’utilisation.",
     "After verification, new requests on this live channel will use the replacement keys.": "Après vérification, les nouveaux appels sur ce canal actif utiliseront les nouvelles clés.",
     "Preparing statement through {{date}} UTC": "Calcul en cours, données traitées jusqu’au {{date}} UTC",
     "Connectivity test budget unavailable; retry shortly": "Budget de test indisponible, réessayez plus tard",

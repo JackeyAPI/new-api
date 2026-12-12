@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "GPT 輸入 Token 預估",
+    "Exact tokenization": "精確分詞",
+    "Fast estimation": "快速估算",
+    "Disable estimation": "關閉預估",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "僅適用於新的 GPT Chat 和 Responses 請求。快速模式透過估算輸入 Token 數降低 CPU 用量。上游回傳完整用量時，按實際用量結算。",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "關閉預估後，若串流中斷且未回傳用量，可能漏計輸入費用。",
     "After verification, new requests on this live channel will use the replacement keys.": "此管道已接入流量。驗證通過後，新請求將使用更換後的金鑰。",
     "Preparing statement through {{date}} UTC": "正在彙總，已處理至 {{date}} UTC",
     "Connectivity test budget unavailable; retry shortly": "測試額度服務暫不可用，請稍後再試",

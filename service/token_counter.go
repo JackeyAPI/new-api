@@ -15,6 +15,7 @@ import (
 	constant2 "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/gin-gonic/gin"
@@ -45,18 +46,33 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 	return tokenkit.ImageTokens(model, img), nil
 }
 
-func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
-	// 是否统计token
-	if !constant.CountToken {
+// RequestTokenEstimationMode uses the client model before any channel-specific
+// deployment mapping. Other protocols retain the original CountToken behavior.
+func RequestTokenEstimationMode(info *relaycommon.RelayInfo) operation_setting.TokenEstimationMode {
+	if info.RelayMode == constant2.RelayModeChatCompletions || info.RelayMode == constant2.RelayModeResponses {
+		model := strings.ToLower(info.OriginModelName)
+		if (strings.Contains(model, "gpt-") || strings.Contains(model, "chatgpt")) && tokenkit.ModelFamily(model) == tokenkit.FamilyOpenAI {
+			return operation_setting.GPTTokenEstimationMode()
+		}
+	}
+	return operation_setting.DefaultTokenEstimationMode()
+}
+
+func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo, mode operation_setting.TokenEstimationMode) (int, error) {
+	if mode == operation_setting.EstimateOff {
 		return 0, nil
 	}
-	return CountRequestToken(c, meta, info)
+	return countRequestToken(c, meta, info, mode)
 }
 
 // CountRequestToken counts request tokens regardless of the billing estimation
 // switch. Utility endpoints such as Claude's messages/count_tokens must remain
 // available even when operators disable request-token estimation for relays.
 func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	return countRequestToken(c, meta, info, operation_setting.EstimateExact)
+}
+
+func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo, mode operation_setting.TokenEstimationMode) (int, error) {
 	if meta == nil {
 		return 0, errors.New("token count meta is nil")
 	}
@@ -99,6 +115,8 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 
 	if meta.TokenType == types.TokenTypeTextNumber {
 		tkm += utf8.RuneCountInString(meta.CombineText)
+	} else if mode == operation_setting.EstimateFast {
+		tkm += tokenkit.Estimate(model, meta.CombineText)
 	} else {
 		tkm += tokenkit.Count(model, meta.CombineText)
 	}

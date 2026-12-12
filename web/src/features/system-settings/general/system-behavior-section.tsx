@@ -26,8 +26,10 @@ import {
   FormControl,
   FormDescription,
   FormField,
+  FormItem,
   FormLabel,
 } from '@/components/ui/form'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 
 import {
@@ -44,6 +46,7 @@ const behaviorSchema = z.object({
   DefaultCollapseSidebar: z.boolean(),
   DemoSiteEnabled: z.boolean(),
   SelfUseModeEnabled: z.boolean(),
+  GPTTokenEstimationMode: z.enum(['exact', 'fast', 'off']),
 })
 
 type BehaviorFormValues = z.infer<typeof behaviorSchema>
@@ -143,6 +146,49 @@ export function SystemBehaviorSection({
                   />
                 </FormControl>
               </SettingsSwitchItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name='GPTTokenEstimationMode'
+            render={({ field }) => (
+              <FormItem
+                data-settings-form-span='full'
+                className='py-2.5 sm:grid-cols-[1fr_auto] sm:items-center sm:gap-4'
+              >
+                <SettingsSwitchContent>
+                  <FormLabel>{t('GPT input token estimation')}</FormLabel>
+                  <FormDescription aria-live='polite'>
+                    {t(
+                      'Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.'
+                    )}
+                    {field.value === 'off' && (
+                      <span className='text-destructive block'>
+                        {t(
+                          'With estimation off, input tokens may go unbilled if a stream ends without usage data.'
+                        )}
+                      </span>
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <NativeSelect
+                    {...field}
+                    disabled={updateOption.isPending}
+                    className='w-full sm:w-fit'
+                  >
+                    <NativeSelectOption value='exact'>
+                      {t('Exact tokenization')}
+                    </NativeSelectOption>
+                    <NativeSelectOption value='fast'>
+                      {t('Fast estimation')}
+                    </NativeSelectOption>
+                    <NativeSelectOption value='off'>
+                      {t('Disable estimation')}
+                    </NativeSelectOption>
+                  </NativeSelect>
+                </FormControl>
+              </FormItem>
             )}
           />
         </SettingsForm>
