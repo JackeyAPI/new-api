@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "GPT 输入 Token 预估",
+    "Exact tokenization": "精确分词",
+    "Fast estimation": "快速估算",
+    "Disable estimation": "关闭预估",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "仅对新的 GPT Chat 和 Responses 请求生效。快速模式通过估算输入 Token 数节省 CPU。上游返回完整用量时，按实际用量结算。",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "关闭预估后，若流式请求断开且未返回用量，可能漏计输入费用。",
     "Change email": "更改邮箱",
     "Request details": "请求详情",
     "First token latency": "首字延迟",

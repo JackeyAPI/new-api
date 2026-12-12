@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "GPT input token estimation",
+    "Exact tokenization": "Exact tokenization",
+    "Fast estimation": "Fast estimation",
+    "Disable estimation": "Disable estimation",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "With estimation off, input tokens may go unbilled if a stream ends without usage data.",
     "Change email": "Change email",
     "Request details": "Request details",
     "First token latency": "First token latency",

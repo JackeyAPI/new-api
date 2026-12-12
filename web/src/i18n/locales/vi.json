@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "Ước tính token đầu vào GPT",
+    "Exact tokenization": "Tách token chính xác",
+    "Fast estimation": "Ước tính nhanh",
+    "Disable estimation": "Tắt ước tính",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "Áp dụng cho các yêu cầu GPT Chat và Responses mới. Chế độ nhanh ước tính số token đầu vào để giảm tải CPU. Phí cuối cùng được tính theo mức sử dụng do nhà cung cấp trả về nếu có.",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "Khi tắt ước tính, token đầu vào có thể không được tính phí nếu luồng kết thúc mà không trả về dữ liệu sử dụng.",
     "After verification, new requests on this live channel will use the replacement keys.": "Sau khi xác minh, yêu cầu mới trên kênh đang hoạt động sẽ dùng khóa thay thế.",
     "Preparing statement through {{date}} UTC": "Đang tổng hợp, đã xử lý đến {{date}} UTC",
     "Connectivity test budget unavailable; retry shortly": "Chưa thể kiểm tra hạn mức, hãy thử lại sau",

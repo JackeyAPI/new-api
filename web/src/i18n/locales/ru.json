@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "Оценка входных токенов GPT",
+    "Exact tokenization": "Точная токенизация",
+    "Fast estimation": "Быстрая оценка",
+    "Disable estimation": "Отключить оценку",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "Применяется к новым запросам GPT Chat и Responses. Быстрая оценка числа входных токенов снижает нагрузку на процессор. Для итогового расчёта используются данные поставщика, если они доступны.",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "Если оценка отключена и поток завершится без данных об использовании, входные токены могут остаться неоплаченными.",
     "After verification, new requests on this live channel will use the replacement keys.": "После проверки новые запросы на этом рабочем канале будут использовать новые ключи.",
     "Preparing statement through {{date}} UTC": "Отчёт формируется, обработано до {{date}} UTC",
     "Connectivity test budget unavailable; retry shortly": "Сервис лимитов временно недоступен",

@@ -1,5 +1,11 @@
 {
   "translation": {
+    "GPT input token estimation": "GPT 入力トークンの見積もり",
+    "Exact tokenization": "正確なトークン化",
+    "Fast estimation": "高速見積もり",
+    "Disable estimation": "見積もりを無効化",
+    "Applies to new GPT Chat and Responses requests. Fast mode reduces CPU use by approximating input tokens. Final charges use upstream usage when available.": "新規の GPT Chat と Responses リクエストに適用します。高速モードは入力トークン数を概算して CPU 負荷を抑えます。上流から使用量が返された場合は、その値で精算します。",
+    "With estimation off, input tokens may go unbilled if a stream ends without usage data.": "見積もりを無効にすると、使用量が返されずにストリームが終了した場合、入力トークンが課金されないことがあります。",
     "After verification, new requests on this live channel will use the replacement keys.": "検証後、この運用中のチャネルへの新規要求は新しいキーを使用します。",
     "Preparing statement through {{date}} UTC": "集計中（{{date}} UTC まで処理済み）",
     "Connectivity test budget unavailable; retry shortly": "テスト枠を確認できません。後で再試行してください",
