@@ -425,6 +425,12 @@ func (r *replayableBodyReader) Close() error {
 	return err
 }
 
+// JSONFields reads selected fields without moving the transport cursor or
+// loading an entire disk-backed request into memory.
+func (r *replayableBodyReader) JSONFields(paths ...string) ([]ojson.Result, error) {
+	return ReadBodyJSONFields(r.storage, paths...)
+}
+
 func (r *replayableBodyReader) Size() int64 {
 	return r.storage.Size()
 }

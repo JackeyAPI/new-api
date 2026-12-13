@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
 	"github.com/gin-gonic/gin"
 )
@@ -23,18 +24,30 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	}
 }
 
+// UpstreamRequestID keeps the same ID in the database and in stream diagnostics.
+func UpstreamRequestID(headers http.Header) string {
+	for _, name := range []string{"apim-request-id", "x-ms-request-id", "x-request-id", common.RequestIdKey} {
+		if id := relaycommon.UpstreamLogID(headers.Get(name)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // ShouldCopyUpstreamHeader checks whether a given upstream response header
 // should be copied to the client response. It returns false for Content-Length
 // (managed separately) and X-Oneapi-Request-Id (to preserve the local instance
 // ID). When the upstream header is X-Oneapi-Request-Id, the value is captured
-// into the Gin context for later logging.
+// into the Gin context unless the HTTP transport already captured a preferred ID.
 func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 	if strings.EqualFold(k, "Content-Length") {
 		return false
 	}
 	if strings.EqualFold(k, common.RequestIdKey) {
-		if c != nil && len(v) > 0 {
-			c.Set(common.UpstreamRequestIdKey, v[0])
+		if c != nil && len(v) > 0 && c.GetString(common.UpstreamRequestIdKey) == "" {
+			if id := relaycommon.UpstreamLogID(v[0]); id != "" {
+				c.Set(common.UpstreamRequestIdKey, id)
+			}
 		}
 		return false
 	}

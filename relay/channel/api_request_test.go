@@ -2,15 +2,121 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHTTPAttemptEvidenceSurvivesRetry(t *testing.T) {
+	service.InitHttpClient()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(common.RequestIdKey, "legacy-id")
+		w.Header().Set("x-ms-request-id", "azure-b")
+		if r.URL.Path == "/limited" {
+			w.Header().Set("apim-request-id", "azure-a")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("apim-request-id", "bad id?secret=foo")
+	}))
+	defer upstream.Close()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	state := service.RequestPolicy(c)
+	ch := &model.Channel{Id: 42, Type: constant.ChannelTypeAzure}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	var beforeRetry []service.PolicyEvent
+	for i, path := range []string{"/limited", "/succeeded"} {
+		state.BeginAttempt(ch, "default")
+		require.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+		req, err := http.NewRequest(http.MethodPost, upstream.URL+path, nil)
+		require.NoError(t, err)
+		resp, err := doRequest(c, req, info)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.False(t, service.ShouldCopyUpstreamHeader(c, common.RequestIdKey, resp.Header.Values(common.RequestIdKey)))
+		if i == 0 {
+			require.Equal(t, "azure-a", c.GetString(common.UpstreamRequestIdKey))
+			beforeRetry = state.Events()
+			state.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "retry"}})
+		}
+	}
+	events := state.Events()
+	require.Len(t, events, 3)
+	assert.Equal(t, "sent", events[0].UpstreamDispatched)
+	assert.Equal(t, 429, events[0].UpstreamHTTPStatus)
+	assert.Equal(t, "azure-a", events[0].UpstreamRequestID)
+	assert.Empty(t, beforeRetry[0].UpstreamRequestID, "a retry must not mutate earlier log snapshots")
+	assert.Empty(t, events[1].UpstreamDispatched)
+	assert.Equal(t, 200, events[2].UpstreamHTTPStatus)
+	assert.Equal(t, "azure-b", c.GetString(common.UpstreamRequestIdKey))
+	assert.Empty(t, events[2].UpstreamRequestID, "the last ID is already in the log column")
+
+	state.BeginAttempt(ch, "default")
+	assert.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+	assert.Equal(t, "not_sent", state.Events()[3].UpstreamDispatched)
+	for _, credential := range []string{"sk-mock-secret", "sK-PrOj-mock", "eYj.mock.mock", "mGk_LiVe_mock", "NaP_mock", "resp_sK-mock", "chatcmpl-nAp_mock"} {
+		assert.False(t, service.ShouldCopyUpstreamHeader(c, common.RequestIdKey, []string{credential}))
+		assert.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+		h := make(http.Header)
+		h.Set("apim-request-id", credential)
+		h.Set("x-ms-request-id", "azure-safe-fallback")
+		assert.Equal(t, "azure-safe-fallback", service.UpstreamRequestID(h))
+	}
+}
+
+type interruptedTransport func(*httptrace.ClientTrace)
+
+func (interrupt interruptedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	interrupt(httptrace.ContextClientTrace(req.Context()))
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestHTTPAttemptWithoutResponse(t *testing.T) {
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	prev := client.Transport
+	t.Cleanup(func() { client.Transport = prev })
+	for _, tc := range []struct {
+		name      string
+		interrupt interruptedTransport
+		want      string
+	}{
+		{"dial failed", func(trace *httptrace.ClientTrace) { trace.GetConn("local") }, "not_sent"},
+		{"partial write", func(trace *httptrace.ClientTrace) {
+			trace.GotConn(httptrace.GotConnInfo{})
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: io.ErrUnexpectedEOF})
+		}, "unknown"},
+		{"write completed", func(trace *httptrace.ClientTrace) { trace.WroteRequest(httptrace.WroteRequestInfo{}) }, "sent"},
+		{"no trace hooks", func(*httptrace.ClientTrace) {}, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.Transport = tc.interrupt
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			state := service.RequestPolicy(c)
+			state.BeginAttempt(&model.Channel{Id: 42, Type: constant.ChannelTypeAzure}, "default")
+			req, err := http.NewRequest(http.MethodPost, "https://upstream.test/", nil)
+			require.NoError(t, err)
+			_, err = doRequest(c, req, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}})
+			require.Error(t, err)
+			event := state.Events()[0]
+			assert.Equal(t, tc.want, event.UpstreamDispatched)
+			assert.Zero(t, event.UpstreamHTTPStatus)
+		})
+	}
+}
 
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()

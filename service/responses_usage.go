@@ -27,6 +27,7 @@ type ResponsesUsageAccumulator struct {
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
+	info.UsageEvidence.Observed = true
 	return &ResponsesUsageAccumulator{info: info, usage: &dto.Usage{}}
 }
 
@@ -38,11 +39,15 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
+		if a.info.UsageEvidence.ResponseID == "" {
+			a.info.UsageEvidence.ResponseID = relaycommon.UpstreamLogID(event.Response.ID)
+		}
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		a.info.UsageEvidence.ObserveResponses(raw, true, event.Response)
 		if event.Response != nil {
 			ApplyResponsesUsage(a.usage, event.Response.Usage)
 			if a.outputText.Len() == 0 {
@@ -70,7 +75,14 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 		// Every delta kind here is generated output that upstream bills as
 		// output tokens, so all of them feed the missing-usage estimate.
+		if event.Type == "response.refusal.delta" {
+			a.info.UsageEvidence.Refusal = true
+		}
 		a.outputText.WriteString(event.Delta)
+	case "error", "response.error":
+		a.info.UsageEvidence.ObserveResponsesError(raw, event.Response)
+	case "response.refusal.done":
+		a.info.UsageEvidence.Refusal = true
 	case dto.ResponsesOutputTypeItemDone:
 		if event.Item == nil {
 			return
@@ -99,6 +111,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	}
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
+			a.info.UsageEvidence.EstimatedOutput = true
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
 		}
 	}
@@ -108,6 +121,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.info.UsageEvidence.EstimatedInput = a.usage.PromptTokens > 0
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	if a.usage.BillingUsage != nil {
@@ -146,12 +160,17 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 			}
 			errorType = oaiErr.Type
 		}
+		if code == "content_filter" || errorType == "content_filter" {
+			info.UsageEvidence.ContentFilter = true
+		}
 		info.StreamStatus.MarkFailed(code, errorType, 0)
 	case event.Type == "response.incomplete" || responseStatus == "incomplete":
 		reason := ""
 		if event.Response != nil && event.Response.IncompleteDetails != nil {
 			reason = event.Response.IncompleteDetails.Reason
 		}
+		info.UsageEvidence.Incomplete = true
+		info.UsageEvidence.IncompleteReason = relaycommon.StreamDiagnosticToken(reason)
 		info.StreamStatus.MarkIncomplete(reason)
 	case event.Type == "response.cancelled" || event.Type == "response.canceled" || responseStatus == "cancelled":
 		info.StreamStatus.MarkCancelled()

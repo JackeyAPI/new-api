@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -23,16 +24,19 @@ type PolicyDecision struct {
 }
 
 type PolicyEvent struct {
-	Attempt     int            `json:"attempt"`
-	ChannelID   int            `json:"channel_id,omitempty"`
-	Group       string         `json:"group,omitempty"`
-	Rule        string         `json:"rule,omitempty"`
-	Status      int            `json:"status,omitempty"`
-	ErrorCode   string         `json:"error_code,omitempty"`
-	ErrorSource string         `json:"error_source,omitempty"`
-	ElapsedMS   int64          `json:"elapsed_ms"`
-	Decision    PolicyDecision `json:"decision"`
-	Health      string         `json:"health,omitempty"`
+	Attempt            int            `json:"attempt"`
+	UpstreamDispatched string         `json:"upstream_dispatched,omitempty"`
+	UpstreamHTTPStatus int            `json:"upstream_http_status,omitempty"`
+	UpstreamRequestID  string         `json:"upstream_request_id,omitempty"`
+	ChannelID          int            `json:"channel_id,omitempty"`
+	Group              string         `json:"group,omitempty"`
+	Rule               string         `json:"rule,omitempty"`
+	Status             int            `json:"status,omitempty"`
+	ErrorCode          string         `json:"error_code,omitempty"`
+	ErrorSource        string         `json:"error_source,omitempty"`
+	ElapsedMS          int64          `json:"elapsed_ms"`
+	Decision           PolicyDecision `json:"decision"`
+	Health             string         `json:"health,omitempty"`
 }
 
 // RequestPolicyState records how one request was routed so administrators can
@@ -52,6 +56,8 @@ type RequestPolicyState struct {
 	rateLimitRetryAt time.Time
 	mu               sync.Mutex
 	events           []PolicyEvent
+	ctx              *gin.Context
+	attemptIndex     int
 }
 
 func RequestPolicy(c *gin.Context) *RequestPolicyState {
@@ -60,7 +66,7 @@ func RequestPolicy(c *gin.Context) *RequestPolicyState {
 			return value.(*RequestPolicyState)
 		}
 	}
-	state := &RequestPolicyState{StartedAt: time.Now()}
+	state := &RequestPolicyState{StartedAt: time.Now(), ctx: c}
 	if c != nil {
 		c.Set(requestPolicyContextKey, state)
 	}
@@ -78,6 +84,9 @@ func (s *RequestPolicyState) AddEvent(event PolicyEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.events) < 512 {
+		if event.Decision.Action == "attempt" {
+			s.attemptIndex = len(s.events)
+		}
 		s.events = append(s.events, event)
 	}
 }
@@ -89,12 +98,60 @@ func (s *RequestPolicyState) Events() []PolicyEvent {
 }
 
 func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) {
+	// The current ID lives in logs.upstream_request_id. Only copy it into the
+	// previous attempt on retry, before even a local failure can reuse it.
+	if s.ctx != nil && s.Attempts > 0 {
+		if id := s.ctx.GetString(common.UpstreamRequestIdKey); id != "" {
+			s.mu.Lock()
+			if e := s.currentAttemptLocked(); e != nil {
+				e.UpstreamRequestID = id
+			}
+			s.mu.Unlock()
+			s.ctx.Set(common.UpstreamRequestIdKey, "")
+		}
+	}
 	s.Attempts++
 	s.rateLimitRetryAt = time.Time{}
 	s.Successful = false
 	s.OutcomeRecorded = false
 	s.SelectedGroup = group
-	s.AddEvent(PolicyEvent{ChannelID: channel.Id, Decision: PolicyDecision{Action: "attempt", Reason: "channel_selected", Source: "routing"}})
+	event := PolicyEvent{ChannelID: channel.Id, Decision: PolicyDecision{Action: "attempt", Reason: "channel_selected", Source: "routing"}}
+	// These HTTP requests always go through the instrumented transport.
+	// Do not infer missing sends for WebSockets or other providers.
+	if s.ctx != nil && s.ctx.Request != nil && s.ctx.Request.URL != nil && s.ctx.Request.Method == http.MethodPost &&
+		(channel.Type == constant.ChannelTypeOpenAI || channel.Type == constant.ChannelTypeAzure) &&
+		(s.ctx.Request.URL.Path == "/v1/responses" || s.ctx.Request.URL.Path == "/v1/chat/completions") {
+		event.UpstreamDispatched = "not_sent"
+	}
+	s.AddEvent(event)
+}
+
+func (s *RequestPolicyState) currentAttemptLocked() *PolicyEvent {
+	if s.attemptIndex >= len(s.events) {
+		return nil
+	}
+	e := &s.events[s.attemptIndex]
+	if e.Attempt != s.Attempts || e.Decision.Action != "attempt" {
+		return nil // the event cap may have been reached
+	}
+	return e
+}
+
+// RecordUpstreamHTTP records transport facts once per routing attempt, before
+// any status remapping. A successful write does not imply billable processing.
+func (s *RequestPolicyState) RecordUpstreamHTTP(resp *http.Response, dispatched string) {
+	status := 0
+	if resp != nil {
+		dispatched, status = "sent", resp.StatusCode
+		if id := UpstreamRequestID(resp.Header); id != "" && s.ctx != nil {
+			s.ctx.Set(common.UpstreamRequestIdKey, id)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.currentAttemptLocked(); e != nil {
+		e.UpstreamDispatched, e.UpstreamHTTPStatus = dispatched, status
+	}
 }
 
 // RecordPolicyFailure appends the failed attempt and the retry decision made

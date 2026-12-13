@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -42,6 +43,53 @@ func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin
 	return c, recorder, resp, info
 }
 
+func TestChatUsageEvidenceBeforeFallback(t *testing.T) {
+	body := `{"id":"chatcmpl_partial","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"refusal","refusal":null}}],"usage":{"prompt_tokens":0,"completion_tokens":11}}`
+	c, recorder, resp, info := newResponsesChatTestContext(t, body, false)
+	info.SetEstimatePromptTokens(70)
+	usage, err := OpenaiHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 70, usage.PromptTokens)
+	assert.Equal(t, 11, usage.CompletionTokens)
+	assert.Contains(t, recorder.Body.String(), `"completion_tokens":11`)
+	log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1).Snapshot()
+	admin, ok := log["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "estimated_input", admin["usage_source"])
+	assert.NotContains(t, admin, "refusal")
+	assert.Equal(t, "length", info.UsageEvidence.IncompleteReason)
+}
+
+func TestChatStreamEvidenceUsesUpstreamFrameWithoutSavingRefusalBody(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"id":"chatcmpl_refusal","choices":[{"delta":{"refusal":"private-refusal-body"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}`,
+		`data: {"choices":[]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+	info.RelayMode = relayconstant.RelayModeChatCompletions
+	usage, err := OaiStreamHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 52, usage.TotalTokens)
+	assert.Contains(t, recorder.Body.String(), "private-refusal-body")
+	assert.Equal(t, "chatcmpl_refusal", info.UsageEvidence.ResponseID)
+	log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1)
+	admin, ok := log.Snapshot()["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "upstream", admin["usage_source"])
+	assert.Equal(t, true, admin["refusal"])
+	assert.Equal(t, true, admin["content_filter"])
+	assert.NotContains(t, log.JSONString(), "private-refusal-body")
+}
+
 func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)
@@ -69,6 +117,8 @@ func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	require.Equal(t, 2, usage.PromptTokens)
 	require.Equal(t, 3, usage.CompletionTokens)
 	require.Equal(t, 5, usage.TotalTokens)
+	assert.Equal(t, "resp_1", info.UsageEvidence.ResponseID)
+	assert.Equal(t, "upstream", info.UsageEvidence.Source())
 
 	got := recorder.Body.String()
 	require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
@@ -307,6 +357,8 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 
 	_, err := OaiChatToResponsesStreamHandler(c, info, resp)
 	require.Nil(t, err)
+	assert.Equal(t, "chatcmpl_1", info.UsageEvidence.ResponseID)
+	assert.Equal(t, "estimated_both", info.UsageEvidence.Source())
 
 	got := recorder.Body.String()
 	assert.NotContains(t, got, `event: response.function_call_arguments`)
@@ -331,5 +383,23 @@ func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 		idx := strings.Index(s[offset:], part)
 		require.NotEqualf(t, -1, idx, "missing %q after byte offset %d", part, offset)
 		offset += idx + len(part)
+	}
+}
+
+func TestResponsesReconciliationConvertedError(t *testing.T) {
+	for _, eventType := range []string{"response.error", "error"} {
+		t.Run(eventType, func(t *testing.T) {
+			const frame = `{"response":{"id":"mGk_LiVe_fixture","usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":50}}}}`
+			var event dto.ResponsesStreamResponse
+			require.NoError(t, common.UnmarshalJsonStr(frame, &event))
+			event.Type = eventType
+			c, _, resp, info := newResponsesChatTestContext(t, "", true)
+			defer resp.Body.Close()
+			observeConvertedResponse(info, &event, frame)
+			other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1)
+			admin := other.Snapshot()["admin_info"].(map[string]any)
+			assert.NotContains(t, other.JSONString(), "mGk_LiVe_fixture")
+			assert.Equal(t, map[string]any{"input_tokens": 70, "output_tokens": 0, "cached_tokens": 50, "cache_write_tokens": nil}, admin["upstream_usage"])
+		})
 	}
 }

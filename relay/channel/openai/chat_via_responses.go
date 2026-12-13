@@ -37,6 +37,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
+	info.UsageEvidence.ObserveResponses(body, false, &responsesResp)
 	if oaiError := responsesResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
@@ -55,12 +56,37 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	return usage, nil
 }
 
+// Inspect the original Responses events before conversion can replace the
+// response ID or synthesize a terminal event and estimated usage.
+func observeConvertedResponse(info *relaycommon.RelayInfo, event *dto.ResponsesStreamResponse, data string) {
+	if r := event.Response; r != nil {
+		info.ObserveResponseModel(r.Model)
+		if info.UsageEvidence.ResponseID == "" {
+			info.UsageEvidence.ResponseID = relaycommon.UpstreamLogID(r.ID)
+		}
+	}
+	switch event.Type {
+	case "response.refusal.delta", "response.refusal.done":
+		info.UsageEvidence.Refusal = true
+	case "error", "response.error":
+		info.UsageEvidence.ObserveResponsesError(common.StringToByteSlice(data), event.Response)
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+		if event.Type == "response.incomplete" {
+			info.UsageEvidence.Incomplete = true
+		}
+		if event.Response != nil {
+			info.UsageEvidence.ObserveResponses(common.StringToByteSlice(data), true, event.Response)
+		}
+	}
+}
+
 func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.UsageEvidence.Observed = true
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	accumulator := relayconvert.NewResponsesBufferedAccumulator()
@@ -89,9 +115,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			break
 		}
-		if streamResp.Response != nil {
-			info.ObserveResponseModel(streamResp.Response.Model)
-		}
+		observeConvertedResponse(info, &streamResp, data)
 		service.ObserveResponsesOutcome(info, &streamResp)
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
@@ -154,6 +178,8 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 
 	usage := relayconvert.UsageFromResponsesUsage(response.Usage)
 	if usage == nil || usage.TotalTokens == 0 {
+		info.UsageEvidence.EstimatedInput = true
+		info.UsageEvidence.EstimatedOutput = true
 		text := service.ExtractOutputTextFromResponses(response)
 		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
 		response.Usage = relayconvert.UsageFromChatUsage(usage)
@@ -176,6 +202,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.UsageEvidence.Observed = true
 	responseId := helper.GetResponseID(c)
 	createAt := time.Now().Unix()
 	state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAIResponses, info.RelayFormat, relayconvert.ResponseStreamOptions{
@@ -276,9 +303,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Response != nil {
-			info.ObserveResponseModel(streamResp.Response.Model)
-		}
+		observeConvertedResponse(info, &streamResp, data)
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			upstreamFailed = true
 			if streamResp.Response != nil {
@@ -321,6 +346,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			usage = state.Usage()
 		}
 		if usage == nil || usage.TotalTokens == 0 {
+			info.UsageEvidence.EstimatedInput = true
+			info.UsageEvidence.EstimatedOutput = true
 			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		} else if usage.CompletionTokens == 0 || usage.PromptTokens == 0 {
 			// As in the native Responses accumulator, reported usage that
@@ -328,9 +355,11 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			// the delivered output and the prompt.
 			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 			if usage.CompletionTokens == 0 {
+				info.UsageEvidence.EstimatedOutput = true
 				usage.CompletionTokens = estimate.CompletionTokens
 			}
 			if usage.PromptTokens == 0 {
+				info.UsageEvidence.EstimatedInput = true
 				usage.PromptTokens = estimate.PromptTokens
 			}
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
@@ -350,6 +379,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
+		info.UsageEvidence.EstimatedInput = true
+		info.UsageEvidence.EstimatedOutput = true
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
 	}

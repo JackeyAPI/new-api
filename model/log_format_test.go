@@ -23,9 +23,10 @@ func TestFormatUserLogsStripsQuotaSaturation(t *testing.T) {
 			},
 		},
 	})
-	logs := []*Log{{Other: other}}
+	logs := []*Log{{Other: other, UpstreamRequestId: "private-trace"}}
 
 	formatUserLogs(logs, 0)
+	require.Empty(t, logs[0].UpstreamRequestId)
 
 	parsed, err := common.StrToMap(logs[0].Other)
 	require.NoError(t, err)

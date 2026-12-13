@@ -68,11 +68,16 @@ func appendRequestPath(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other
 // AppendRelayLogAdminInfo records relay routing and conversion diagnostics in
 // the admin-only scope shared by successful and failed request logs.
 func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
+	appendRelayLogAdminInfo(ctx, relayInfo, other, model.LogTypeConsume)
+}
+
+func appendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther, logType int) {
 	if ctx == nil || other == nil {
 		return
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
+		appendUsageEvidence(other, &relayInfo.UsageEvidence, logType)
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}
@@ -98,6 +103,85 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	if events := RequestPolicy(ctx).Events(); len(events) > 0 {
 		other.SetAdmin("request_policy", events)
 	}
+}
+
+// Only log the difference from the usual settlement fields. A null object
+// means no provider usage was seen. Within an object null means unreported,
+// while 0 is an explicit upstream zero. Never persist response content.
+func appendUsageEvidence(other *model.LogOther, e *relaycommon.UsageEvidence, logType int) {
+	if e.ContentFilter || e.IncompleteReason == "content_filter" {
+		other.SetAdmin("content_filter", true)
+	}
+	if e.Refusal {
+		other.SetAdmin("refusal", true)
+	}
+	if e.IsIncomplete() {
+		// Reject free-form/provider-defined reasons that may include customer text.
+		switch e.IncompleteReason {
+		case "content_filter", "max_output_tokens", "length", "max_tokens", "max_completion_tokens", "context_length_exceeded":
+			other.SetAdmin("incomplete_reason", e.IncompleteReason)
+		case "":
+			other.SetAdmin("incomplete_reason", "unknown")
+		default:
+			other.SetAdmin("incomplete_reason", "other")
+		}
+		if e.LimitKnown {
+			other.SetAdmin("max_output_tokens", e.Limit)
+			if (e.ClientLimit == nil) != (e.Limit == nil) || e.ClientLimit != nil && *e.ClientLimit != *e.Limit {
+				other.SetAdmin("client_max_output_tokens", e.ClientLimit)
+			}
+		}
+	}
+	if !e.Observed {
+		return
+	}
+	source := e.Source()
+	other.SetAdmin("usage_source", source)
+	// Error rows always have zero settlement columns, and an SSE error
+	// frame may report usage even when the final bill is empty or estimated.
+	keepCounters := logType == model.LogTypeError || e.ErrorFrame
+	if e.ResponseID != "" && (keepCounters || source != "upstream" || e.IsIncomplete() || e.Refusal || e.ContentFilter) {
+		other.SetAdmin("response_id", e.ResponseID)
+	}
+	if !e.HasUsage {
+		other.SetAdmin("upstream_usage", nil)
+		return
+	}
+	if keepCounters {
+		other.SetAdmin("upstream_usage", map[string]any{
+			"input_tokens":       originalCount(e.Input),
+			"output_tokens":      originalCount(e.Output),
+			"cached_tokens":      originalCount(e.Cached),
+			"cache_write_tokens": originalCount(e.Write),
+		})
+		return
+	}
+	if source == "upstream" && e.Cached >= 0 && e.Write != 0 {
+		return
+	}
+	diff := make(map[string]any, 3)
+	if e.EstimatedInput || e.Input < 0 {
+		diff["input_tokens"] = originalCount(e.Input)
+	}
+	if e.EstimatedOutput || e.Output < 0 {
+		diff["output_tokens"] = originalCount(e.Output)
+	}
+	// cache_tokens is always present in existing logs, cache_write_tokens
+	// only when positive. Keep their different zero/absence semantics.
+	if e.Cached < 0 || e.EstimatedInput {
+		diff["cached_tokens"] = originalCount(e.Cached)
+	}
+	if e.Write == 0 || e.EstimatedInput && e.Write > 0 {
+		diff["cache_write_tokens"] = e.Write
+	}
+	other.SetAdmin("upstream_usage", diff)
+}
+
+func originalCount(n int) any {
+	if n < 0 {
+		return nil
+	}
+	return n
 }
 
 func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelRatio, groupRatio, completionRatio float64,
