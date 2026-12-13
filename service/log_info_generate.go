@@ -172,16 +172,25 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		return
 	}
 	ss := relayInfo.StreamStatus
+	outcome := ss.OutcomeSnapshot()
 	status := "ok"
-	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() {
+	if !ss.IsNormalEnd() || outcome.HasErrors || outcome.Response == relaycommon.ResponseOutcomeFailed {
 		status = "error"
 	}
 	streamInfo := map[string]any{
 		"status":     status,
-		"end_reason": string(ss.EndReason),
+		"end_reason": string(outcome.EndReason),
 	}
-	if outcome := ss.ResponseOutcome(); outcome != "" {
-		streamInfo["response_status"] = outcome
+	if outcome.Response != relaycommon.ResponseOutcomeUnknown {
+		streamInfo["response_status"] = string(outcome.Response)
+	}
+	if outcome.Response == relaycommon.ResponseOutcomeFailed {
+		if code := relaycommon.StreamDiagnosticToken(outcome.ErrorCode); code != "" {
+			streamInfo["error_code"] = code
+		}
+		if errorType := relaycommon.StreamDiagnosticToken(outcome.ErrorType); errorType != "" {
+			streamInfo["error_type"] = errorType
+		}
 	}
 	if ss.EndError != nil {
 		streamInfo["end_error"] = ss.EndError.Error()

@@ -8,6 +8,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/tokenkit"
 )
 
@@ -129,13 +130,21 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 	switch {
 	case event.Type == "error" || event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed":
 		code, errorType := event.Code, ""
+		var oaiErr *types.OpenAIError
 		if event.Response != nil {
-			if oaiErr := event.Response.GetOpenAIError(); oaiErr != nil {
-				if oaiErr.Code != nil {
-					code = fmt.Sprint(oaiErr.Code)
-				}
-				errorType = oaiErr.Type
+			oaiErr = event.Response.GetOpenAIError()
+		}
+		if oaiErr == nil && len(event.Error) > 0 {
+			var eventError types.OpenAIError
+			if common.Unmarshal(event.Error, &eventError) == nil {
+				oaiErr = &eventError
 			}
+		}
+		if oaiErr != nil {
+			if oaiErr.Code != nil {
+				code = fmt.Sprint(oaiErr.Code)
+			}
+			errorType = oaiErr.Type
 		}
 		info.StreamStatus.MarkFailed(code, errorType, 0)
 	case event.Type == "response.incomplete" || responseStatus == "incomplete":

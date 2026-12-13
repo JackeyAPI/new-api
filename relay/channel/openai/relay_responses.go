@@ -75,6 +75,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var responseID string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -86,6 +87,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		if streamResponse.Response != nil {
+			if id := relaycommon.StreamDiagnosticToken(streamResponse.Response.ID); id != "" {
+				responseID = id
+			}
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
@@ -101,6 +105,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if outcome := info.StreamStatus.OutcomeSnapshot(); outcome.Response == relaycommon.ResponseOutcomeFailed {
+		var upstreamRequestID string
+		for _, header := range []string{"apim-request-id", "x-ms-request-id", "x-request-id", common.RequestIdKey} {
+			if upstreamRequestID = relaycommon.StreamDiagnosticToken(resp.Header.Get(header)); upstreamRequestID != "" {
+				break
+			}
+		}
+		logger.LogWarn(c, "responses_stream_failed channel_id=%d upstream_http_status=%d end_reason=%q error_code=%q error_type=%q upstream_request_id=%q response_id=%q",
+			info.GetChannelID(), resp.StatusCode, outcome.EndReason, relaycommon.StreamDiagnosticToken(outcome.ErrorCode),
+			relaycommon.StreamDiagnosticToken(outcome.ErrorType), upstreamRequestID, responseID)
+	}
 	return accumulator.Finish(), nil
 }
 

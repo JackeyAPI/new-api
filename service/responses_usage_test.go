@@ -121,6 +121,8 @@ func TestObserveResponsesOutcomeRecordsProtocolFacts(t *testing.T) {
 		wantIncompl string
 	}{
 		{"flat sse error", `{"type":"error","code":"context_length_exceeded","message":"too long"}`, relaycommon.ResponseOutcomeFailed, "context_length_exceeded", "", ""},
+		{"nested sse error", `{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"try again"}}`, relaycommon.ResponseOutcomeFailed, "rate_limit_exceeded", "rate_limit_error", ""},
+		{"non-object sse error preserves flat code", `{"type":"error","code":"server_error","error":"detail"}`, relaycommon.ResponseOutcomeFailed, "server_error", "", ""},
 		{"done with failed status", `{"type":"response.done","response":{"status":"failed","error":{"code":"invalid_api_key","type":"invalid_request_error","message":"bad key"}}}`, relaycommon.ResponseOutcomeFailed, "invalid_api_key", "invalid_request_error", ""},
 		{"incomplete keeps reason", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, relaycommon.ResponseOutcomeIncomplete, "", "", "max_output_tokens"},
 		{"in progress is not terminal", `{"type":"response.created","response":{"status":"in_progress"}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
