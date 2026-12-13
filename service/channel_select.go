@@ -52,6 +52,7 @@ type RetryParam struct {
 	ModelName    string
 	RequestPath  string
 	Retry        *int
+	ReuseChannel bool
 	resetNextTry bool
 }
 

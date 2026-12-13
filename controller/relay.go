@@ -256,12 +256,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if decision.Action == "retry" && newAPIError.StatusCode == http.StatusTooManyRequests {
+			decision = retryParam.PrepareRateLimitRetry(decision)
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
 		if decision.Action != "retry" {
 			break
 		}
+		retryParam.ReuseChannel = decision.Reason == service.RetrySameChannel429
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -328,7 +332,9 @@ var upgrader = websocket.Upgrader{
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if info.ChannelMeta == nil {
+	// Reuse the distributor's context on replay. Running channel setup again
+	// would rotate credentials on a multi-key channel.
+	if info.ChannelMeta == nil || retryParam.ReuseChannel {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {

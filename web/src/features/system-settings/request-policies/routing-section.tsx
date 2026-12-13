@@ -92,6 +92,9 @@ function RoutingPolicyEditor(props: { config: PolicyConfig }) {
     const delta = Object.fromEntries(
       Object.entries(next).filter(([key, value]) => {
         const previous = props.config.options[key]
+        if (key === 'channel_affinity_setting.retry_same_channel_429') {
+          return value !== (previous ?? 'false')
+        }
         if (key === 'channel_affinity_setting.rules') {
           return (
             JSON.stringify(JSON.parse(value)) !==

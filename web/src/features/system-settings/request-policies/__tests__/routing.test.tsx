@@ -195,6 +195,56 @@ it('session rules sit between the session defaults and the retry budget', async 
     screen.queryByRole('complementary', { name: 'Policy preview' })
   ).not.toBeInTheDocument()
 })
+it('saves a same-channel 429 retry with its budget without changing the session rules', async () => {
+  currentOptions.RetryTimes = '0'
+  currentOptions.AutomaticRetryStatusCodes = '500-503'
+  show()
+  const toggle = await screen.findByRole('switch', {
+    name: 'Retry the same channel once on 429',
+  })
+  expect(toggle).not.toBeChecked()
+  expect(toggle).toHaveAccessibleDescription(/at least 1/)
+  toggle.focus()
+  await userEvent.keyboard(' ')
+  expect(toggle).toBeChecked()
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Maximum retries' }),
+    { target: { value: '1' } }
+  )
+  expect(toggle).toHaveAccessibleDescription(/include 429/)
+  fireEvent.change(
+    screen.getByRole('textbox', { name: 'Auto-retry status codes' }),
+    { target: { value: '409-499' } }
+  )
+  expect(toggle).toHaveAccessibleDescription(/Chat and Responses/)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+  expect(vi.mocked(api.patch).mock.calls[0][1]).toEqual({
+    options: {
+      RetryTimes: '1',
+      AutomaticRetryStatusCodes: '409-499',
+      'channel_affinity_setting.retry_same_channel_429': 'true',
+    },
+  })
+  expect(toggle).toBeChecked()
+})
+
+it('allows a saved same-channel retry to be turned off even when retries are zero', async () => {
+  currentOptions.RetryTimes = '0'
+  currentOptions['channel_affinity_setting.retry_same_channel_429'] = 'true'
+  show()
+  const toggle = await screen.findByRole('switch', {
+    name: 'Retry the same channel once on 429',
+  })
+  expect(toggle).toBeChecked()
+  await userEvent.click(toggle)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+  expect(vi.mocked(api.patch).mock.calls[0][1]).toEqual({
+    options: { 'channel_affinity_setting.retry_same_channel_429': 'false' },
+  })
+})
+
 it('editing a rule and retries saves one draft without dropping transforms or extension fields', async () => {
   show()
   const retries = await screen.findByRole('spinbutton', {

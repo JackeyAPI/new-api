@@ -48,8 +48,10 @@ type RequestPolicyState struct {
 	RuleName          string
 	Successful        bool
 	OutcomeRecorded   bool
-	mu                sync.Mutex
-	events            []PolicyEvent
+	// Set only on a real upstream HTTP 429, before any status remapping.
+	rateLimitRetryAt time.Time
+	mu               sync.Mutex
+	events           []PolicyEvent
 }
 
 func RequestPolicy(c *gin.Context) *RequestPolicyState {
@@ -88,6 +90,7 @@ func (s *RequestPolicyState) Events() []PolicyEvent {
 
 func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) {
 	s.Attempts++
+	s.rateLimitRetryAt = time.Time{}
 	s.Successful = false
 	s.OutcomeRecorded = false
 	s.SelectedGroup = group

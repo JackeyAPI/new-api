@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useFormContext } from 'react-hook-form'
+import { useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -28,14 +28,25 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { parseHttpStatusCodeRules } from '@/lib/http-status-code-rules'
 
 import { SettingsCard } from '../components/settings-card'
+import { SettingsSwitchField } from '../components/settings-form-layout'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import type { RoutingPolicyFormValues } from './routing-form'
 
 export function RetrySection() {
   const { t } = useTranslation()
   const form = useFormContext<RoutingPolicyFormValues>()
+  const [retries, codes] = useWatch({
+    control: form.control,
+    name: ['RetryTimes', 'AutomaticRetryStatusCodes'],
+  })
+  const canRetry429 =
+    retries > 0 &&
+    parseHttpStatusCodeRules(codes).ranges.some(
+      ({ start, end }) => start <= 429 && end >= 429
+    )
   return (
     <SettingsCard title={t('Retry budget')} className='shadow-none'>
       <div className='space-y-4'>
@@ -78,6 +89,27 @@ export function RetrySection() {
               </FormDescription>
               <FormMessage />
             </FormItem>
+          )}
+        />
+        <FormField
+          control={form.control}
+          name='channel_affinity_setting.retry_same_channel_429'
+          render={({ field }) => (
+            <SettingsSwitchField
+              controlId={field.name}
+              label={t('Retry the same channel once on 429')}
+              description={
+                canRetry429
+                  ? t(
+                      'For HTTP Chat and Responses, an initial 429 uses one retry on the same channel, even in strict mode. Skip if Retry-After exceeds 2 seconds.'
+                    )
+                  : t(
+                      'Inactive. Set maximum retries to at least 1 and include 429 in the auto-retry status codes.'
+                    )
+              }
+              checked={field.value}
+              onCheckedChange={field.onChange}
+            />
           )}
         />
       </div>

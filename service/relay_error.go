@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,6 +21,13 @@ import (
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
+	}
+	// Strict affinity forbids switching. The opt-in 429 replay is the only
+	// exception to its retry veto and must retain the selected upstream key.
+	if err.StatusCode == http.StatusTooManyRequests && sameChannelRetryEnabled(c) {
+		if decision, handled := decideRateLimitRetry(c, err, retryTimes); handled {
+			return decision
+		}
 	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource

@@ -3,28 +3,196 @@ package controller
 import (
 	"errors"
 	"fmt"
-	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/i18n"
-	"github.com/QuantumNous/new-api/middleware"
-	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRelaySameChannel429(t *testing.T) {
+	const (
+		modelName = "gpt-6-astra"
+		quota     = 100000
+		responses = `{"model":"gpt-6-astra","input":"Hello","prompt_cache_key":"same-session","max_output_tokens":32,"stream":true}`
+		chat      = `{"model":"gpt-6-astra","messages":[{"role":"user","content":"Hello"}],"max_completion_tokens":32}`
+	)
+	affinity := operation_setting.GetChannelAffinitySetting()
+	oldAffinity, oldRetries := *affinity, common.RetryTimes
+	oldCodes := operation_setting.AutomaticRetryStatusCodeRanges
+	oldBatch, oldLogs := common.BatchUpdateEnabled, common.LogConsumeEnabled
+	oldTimeout, oldUnit := constant.StreamingTimeout, common.QuotaPerUnit
+	t.Cleanup(func() {
+		*affinity, common.RetryTimes = oldAffinity, oldRetries
+		operation_setting.AutomaticRetryStatusCodeRanges = oldCodes
+		common.BatchUpdateEnabled, common.LogConsumeEnabled = oldBatch, oldLogs
+		constant.StreamingTimeout, common.QuotaPerUnit = oldTimeout, oldUnit
+	})
+	common.BatchUpdateEnabled, common.LogConsumeEnabled = false, true
+	constant.StreamingTimeout, common.QuotaPerUnit = 30, 500000
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
+	for _, tc := range []struct {
+		name, mode, body            string
+		budget, failures, wantCalls int
+		disabled, wantFallback      bool
+		retryAfter                  string
+		changeBeforeRetry           map[string]any
+	}{
+		{name: "strict Responses recovers", mode: "strict", body: responses, budget: 1, failures: 1, wantCalls: 2},
+		{name: "Chat with no binding recovers", mode: "prefer", body: chat, budget: 1, failures: 1, wantCalls: 2},
+		{name: "second 429 exhausts budget", mode: "prefer", body: responses, budget: 1, failures: 2, wantCalls: 2},
+		{name: "strict only retries once", mode: "strict", body: responses, budget: 2, failures: 2, wantCalls: 2},
+		{name: "prefer switches after replay", mode: "prefer", body: responses, budget: 2, failures: 2, wantCalls: 3, wantFallback: true},
+		{name: "disabled preserves normal retry", mode: "prefer", body: responses, budget: 1, failures: 1, wantCalls: 2, disabled: true, wantFallback: true},
+		{name: "no retry budget", mode: "strict", body: responses, budget: 0, failures: 1, wantCalls: 1},
+		{name: "strict respects long Retry-After", mode: "strict", body: responses, budget: 1, failures: 1, wantCalls: 1, retryAfter: "60"},
+		{name: "channel withdrawn", mode: "prefer", body: chat, budget: 1, failures: 1, wantCalls: 1, changeBeforeRetry: map[string]any{"status": common.ChannelStatusManuallyDisabled}},
+		{name: "original key rotated", mode: "strict", body: responses, budget: 1, failures: 1, wantCalls: 1, changeBeforeRetry: map[string]any{"key": "replacement\nkey-a2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user, token := setupResponsesWSRequestTest(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+			require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+			t.Cleanup(func() { require.NoError(t, model.LOG_DB.Where("token_id = ?", token.Id).Delete(&model.Log{}).Error) })
+			require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": quota, "setting": `{"billing_preference":"wallet_only"}`}).Error)
+			require.NoError(t, model.DB.Model(token).Update("remain_quota", quota).Error)
+			common.RetryTimes = tc.budget
+			*affinity = operation_setting.ChannelAffinitySetting{
+				Enabled: true, RetrySameChannel429: !tc.disabled, DefaultTTLSeconds: 60,
+				Rules: []operation_setting.ChannelAffinityRule{{
+					Name: t.Name(), IncludeRuleName: true, ModelRegex: []string{"^gpt-.*$"}, SessionMode: tc.mode,
+					KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "prompt_cache_key"}},
+				}},
+			}
+			path := "/v1/responses"
+			var format types.RelayFormat = types.RelayFormatOpenAIResponses
+			reply := `{"type":"response.completed","response":{"id":"resp_local","object":"response","model":"gpt-6-astra","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`
+			if tc.body == chat {
+				path, format = "/v1/chat/completions", types.RelayFormatOpenAI
+				reply = `{"id":"chatcmpl-local","object":"chat.completion","model":"gpt-6-astra","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`
+			}
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := int(calls.Add(1))
+				wantKey := "key-a1"
+				if tc.wantFallback && attempt == tc.wantCalls {
+					wantKey = "key-b"
+				}
+				assert.Equal(t, wantKey, r.Header.Get("api-key"))
+				body, err := io.ReadAll(r.Body)
+				if assert.NoError(t, err) {
+					assert.JSONEq(t, tc.body, string(body))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if attempt <= tc.failures {
+					if tc.changeBeforeRetry != nil {
+						assert.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "A").Updates(tc.changeBeforeRetry).Error)
+					}
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"busy"}}`)
+					return
+				}
+				if tc.body == responses {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+					return
+				}
+				_, _ = io.WriteString(w, reply)
+			}))
+			t.Cleanup(upstream.Close)
+			// A normal retry would pick B. Re-selecting A's polling key would pick key-a2.
+			channels := []*model.Channel{
+				{Name: "A", Priority: new(int64(2)), Key: "key-a1\nkey-a2", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}},
+				{Name: "B", Priority: new(int64(1)), Key: "key-b"},
+			}
+			if tc.body == responses {
+				channels[1].Priority = new(int64(3)) // The bound channel wins over higher priority B.
+			}
+			for _, c := range channels {
+				c.Type, c.Status = constant.ChannelTypeAzure, common.ChannelStatusEnabled
+				c.Group, c.Models, c.BaseURL = "default", modelName, &upstream.URL
+				require.NoError(t, model.DB.Create(c).Error)
+				require.NoError(t, c.AddAbilities(model.DB))
+				t.Cleanup(func() {
+					require.NoError(t, model.DB.Where("channel_id = ?", c.Id).Delete(&model.Ability{}).Error)
+					require.NoError(t, model.DB.Delete(c).Error)
+				})
+			}
+			if tc.body == responses {
+				previous, _ := gin.CreateTestContext(httptest.NewRecorder())
+				previous.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+				service.GetPreferredChannelByAffinity(previous, modelName, "default")
+				service.RecordChannelAffinity(previous, channels[0].Id)
+				common.CleanupBodyStorage(previous)
+				t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(previous) })
+			}
+			gateway := gin.New()
+			gateway.POST(path, middleware.RequestId(), middleware.TokenAuth(), middleware.Distribute(), func(c *gin.Context) {
+				Relay(c, format)
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			resp := httptest.NewRecorder()
+			gateway.ServeHTTP(resp, req)
+			require.Equal(t, tc.wantCalls, int(calls.Load()), resp.Body.String())
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", resp.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&logs).Error)
+			remaining := quota
+			if tc.failures == tc.wantCalls {
+				assert.Equal(t, http.StatusTooManyRequests, resp.Code)
+				assert.Empty(t, logs)
+			} else {
+				require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+				if tc.body == responses {
+					assert.Contains(t, resp.Body.String(), reply)
+					assert.NotContains(t, resp.Body.String(), "rate_limit_exceeded")
+				} else {
+					assert.JSONEq(t, reply, resp.Body.String())
+				}
+				require.Len(t, logs, 1)
+				if !tc.disabled {
+					assert.Contains(t, logs[0].Other, service.RetrySameChannel429)
+				}
+				billed := channels[0]
+				if tc.wantFallback {
+					billed = channels[1]
+				}
+				assert.Equal(t, billed.Id, logs[0].ChannelId)
+				assert.Equal(t, 50, logs[0].Quota) // 5 input, 1 output, settled once.
+				remaining -= 50
+			}
+			// Failed requests refund the reservation asynchronously.
+			require.Eventually(t, func() bool {
+				balance, err := model.GetUserQuota(user.Id, true)
+				key, tokenErr := model.GetTokenById(token.Id)
+				return err == nil && tokenErr == nil && balance == remaining && key.RemainQuota == remaining
+			}, 2*time.Second, 10*time.Millisecond)
+		})
+	}
+}
 
 func TestShouldRetryHonorsPinRetryMode(t *testing.T) {
 	openaiErr := types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)

@@ -53,6 +53,7 @@ export interface CacheStats {
 export interface ChannelAffinitySettings {
   'channel_affinity_setting.enabled': boolean
   'channel_affinity_setting.session_mode'?: '' | SessionMode
+  'channel_affinity_setting.retry_same_channel_429': boolean
   'channel_affinity_setting.switch_on_success': boolean
   'channel_affinity_setting.keep_on_channel_disabled': boolean
   'channel_affinity_setting.max_entries': number

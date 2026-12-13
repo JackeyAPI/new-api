@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
@@ -229,6 +231,72 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			assert.Equal(t, tc.want.Action == "retry", ShouldRetryRelayError(c, tc.err, tc.retries))
 		})
 	}
+}
+
+func TestRateLimitWait(t *testing.T) {
+	now := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		wait    time.Duration
+		allowed bool
+	}{
+		{"no hint", nil, 0, true},
+		{"seconds", http.Header{"Retry-After": {"2"}}, 2 * time.Second, true},
+		{"date", http.Header{"Retry-After": {now.Add(time.Second).Format(http.TimeFormat)}}, time.Second, true},
+		{"longest hint", http.Header{"Retry-After": {"1"}, "Retry-After-Ms": {"1500"}}, 1500 * time.Millisecond, true},
+		{"long Azure cooldown", http.Header{"X-Ms-Retry-After-Ms": {"2001"}}, 0, false},
+		{"invalid", http.Header{"Retry-After": {"N/A"}}, 0, false},
+		{"overflow", http.Header{"Retry-After": {"18446744073709551615"}}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait, allowed := rateLimitWait(tc.headers, now)
+			assert.Equal(t, tc.allowed, allowed)
+			assert.Equal(t, tc.wait, wait)
+		})
+	}
+}
+
+func TestSameChannel429Safeguards(t *testing.T) {
+	affinity := operation_setting.GetChannelAffinitySetting()
+	before, codes := affinity.RetrySameChannel429, operation_setting.AutomaticRetryStatusCodeRanges
+	t.Cleanup(func() {
+		affinity.RetrySameChannel429, operation_setting.AutomaticRetryStatusCodeRanges = before, codes
+	})
+	affinity.RetrySameChannel429 = true
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
+	newAttempt := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		RequestPolicy(c).BeginAttempt(&model.Channel{Id: 7}, "default")
+		return c
+	}
+	err := types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded"}, http.StatusTooManyRequests)
+	c := newAttempt()
+	assert.Equal(t, "stop", DecideRelayRetry(c, err, 1).Action, "no genuine upstream 429")
+	RecordUpstreamRateLimit(c, nil)
+	decision := DecideRelayRetry(c, err, 1)
+	require.Equal(t, RetrySameChannel429, decision.Reason)
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	c.Request = c.Request.WithContext(ctx)
+	cancel()
+	assert.Equal(t, "stop", (&RetryParam{Ctx: c}).PrepareRateLimitRetry(decision).Action)
+
+	c = newAttempt()
+	RecordUpstreamRateLimit(c, nil)
+	assert.Equal(t, "stop", DecideRelayRetry(c, types.WithOpenAIError(types.OpenAIError{Type: "insufficient_quota"}, 429), 1).Action)
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, "stop", DecideRelayRetry(c, err, 1).Action, "no replay after committing a response")
+
+	c = newAttempt()
+	RecordUpstreamRateLimit(c, nil)
+	GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: 7, Source: dto.PinSourceToken, Rank: dto.PinRankToken, RetryMode: dto.PinRetrySingleAttempt})
+	assert.Equal(t, "stop", DecideRelayRetry(c, err, 1).Action)
+
+	c = newAttempt()
+	RecordUpstreamRateLimit(c, nil)
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("502-503"))
+	assert.Equal(t, "stop", DecideRelayRetry(c, err, 1).Action, "429 excluded from retry codes")
 }
 
 func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {

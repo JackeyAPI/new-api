@@ -53,7 +53,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				require.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}))
 				for k, v := range previousSnapshot.Options {
 					require.NoError(t, updateOptionMap(k, v))
 				}
@@ -66,7 +66,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 				initCol()
 				require.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}))
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -87,10 +87,22 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			LoadOptionsFromDatabase()
 			LoadOptionsFromDatabase()
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
-			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
+			const retrySetting = "channel_affinity_setting.retry_same_channel_429"
+			assert.False(t, CurrentRequestPolicy().Affinity.RetrySameChannel429)
+			before, err := GetLatestSyncRevisions()
+			require.NoError(t, err)
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict", retrySetting: "true"}))
+			after, err := GetLatestSyncRevisions()
+			require.NoError(t, err)
+			assert.Greater(t, after[SyncTopicOptions], before[SyncTopicOptions])
 			LoadOptionsFromDatabase()
 			LoadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode)
+			assert.True(t, CurrentRequestPolicy().Affinity.RetrySameChannel429)
+			assert.True(t, operation_setting.GetChannelAffinitySetting().RetrySameChannel429)
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{retrySetting: "false"}))
+			assert.False(t, operation_setting.GetChannelAffinitySetting().RetrySameChannel429)
+			require.Error(t, UpdateRequestPolicyOptions(map[string]string{retrySetting: "invalid"}))
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "a global mode never rewrites rule fields")
 			snapshot := CurrentRequestPolicy()
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "unknown"}))
