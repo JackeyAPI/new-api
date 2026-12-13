@@ -1,0 +1,296 @@
+diff --git a/index.py b/index.py
+--- a/index.py
++++ b/index.py
+@@ -24,5 +24,6 @@
+ HOUR = 3600
+ LINE_LIMIT = 2 * 1024 * 1024
+-MAX_ARCHIVE = 100 * 1024 * 1024
++MAX_ARCHIVE = 512 * 1024 * 1024
++MEMORY_PREFIX = 64 * 1024 * 1024
+ MAX_CATCHUP = 6
+ CURSOR = "state/next.json"
+@@ -31,4 +32,45 @@
+ class BackupError(Exception):
+     pass
++
++class ArchiveBuffer:
++    """Append once, then rewind for validation and PUT. One buffer per invocation.
++
++    Both RAM and temporary disk are 512 MiB. Hold the first 64 MiB in memory
++    and use at most 448 MiB of disk. Do not decode or re-encode the NDJSON.
++    """
++    def __init__(self, deadline):
++        self.deadline = deadline
++        self.prefix = io.BytesIO()
++        self.rest = tempfile.TemporaryFile()
++
++    def close(self):
++        self.prefix.close()
++        self.rest.close()
++
++    def tell(self):
++        return self.prefix.tell() + self.rest.tell()
++
++    def seek(self, offset):
++        if offset != 0:
++            raise ValueError("Only rewind is supported")
++        self.prefix.seek(0)
++        self.rest.seek(0)
++        return 0
++
++    def write(self, data):
++        if self.tell() + len(data) > MAX_ARCHIVE or time.monotonic() > self.deadline:
++            raise BackupError("Export size or time limit exceeded")
++        n = min(len(data), MEMORY_PREFIX - self.prefix.tell())
++        if n:
++            self.prefix.write(data[:n])
++        if n < len(data):
++            self.rest.write(data[n:])
++        return len(data)
++
++    def read(self, size):
++        if size < 0 or time.monotonic() > self.deadline:
++            raise BackupError("Unbounded read or archive deadline exceeded")
++        first = self.prefix.read(size)
++        return first if len(first) == size else first + self.rest.read(size - len(first))
+
+ class AWS(HTTPSConnection):
+@@ -134,4 +176,10 @@
+                 group=GROUP,source="AWS",type=2,object=hour_key(start)+".ndjson.gz")
+
++def validate_stored(store, archive, start, deadline):
++    with closing(ArchiveBuffer(deadline)) as data:
++        if store.read_chunks(archive, MAX_ARCHIVE, data.write) is None:
++            raise BackupError("Archive readback failed")
++        return validate(data, start, deadline)
++
+ def backup_hour(store, start, deadline, verify=False):
+     key = hour_key(start)
+@@ -143,31 +191,32 @@
+         if saved["start"] != stamp(start) or saved["object"] != archive or saved["group"] != GROUP:
+             raise BackupError("Unexpected completion manifest")
+-        if verify:
+-            payload = store.get(archive, MAX_ARCHIVE)
+-            if payload is None or validate(io.BytesIO(payload), start, deadline) != saved:
+-                raise BackupError("Stored archive verification failed")
++        if verify and validate_stored(store, archive, start, deadline) != saved:
++            raise BackupError("Stored archive verification failed")
+         return {**saved, "status": "verified" if verify else "already_saved"}
+     if verify:
+         raise BackupError("Missing completion manifest")
+-    with tempfile.TemporaryFile() as data:
++    with closing(ArchiveBuffer(deadline)) as data:
+         download(start, token_from(store), data, deadline)
+         manifest = validate(data, start, deadline)
+         created = store.put(archive, data,content_type="application/gzip")
+-        payload = store.get(archive, MAX_ARCHIVE)
+-        if payload is None:
+-            raise BackupError("Archive readback failed")
+-        if created:
+-            if len(payload) != manifest["bytes"] or hashlib.sha256(payload).hexdigest() != manifest["sha256"]:
+-                raise BackupError("Archive checksum mismatch")
+-        else:
+-            # Recover an interrupted write without replacing an existing financial record.
+-            old = validate(io.BytesIO(payload), start, deadline)
+-            if old["count"] != manifest["count"]:
+-                raise BackupError("Orphaned archive count mismatch")
+-            manifest = old
+-        raw = compact(manifest)
+-        if not store.put(marker, raw,content_type="application/json") and store.get(marker) != raw:
+-            raise BackupError("Completion record conflict")
+-        return {**manifest, "status":"saved" if created else "recovered"}
++    if created:
++        digest = hashlib.sha256()
++        def check(chunk):
++            if time.monotonic() > deadline:
++                raise BackupError("Archive readback deadline exceeded")
++            digest.update(chunk)
++        size = store.read_chunks(archive, MAX_ARCHIVE, check)
++        if size != manifest["bytes"] or digest.hexdigest() != manifest["sha256"]:
++            raise BackupError("Archive checksum mismatch")
++    else:
++        # Recover an interrupted write without replacing an existing financial record.
++        old = validate_stored(store, archive, start, deadline)
++        if old["count"] != manifest["count"]:
++            raise BackupError("Orphaned archive count mismatch")
++        manifest = old
++    raw = compact(manifest)
++    if not store.put(marker, raw,content_type="application/json") and store.get(marker) != raw:
++        raise BackupError("Completion record conflict")
++    return {**manifest, "status":"saved" if created else "recovered"}
+
+ def run(store, event, now, deadline):
+diff --git a/store.py b/store.py
+--- a/store.py
++++ b/store.py
+@@ -64,5 +64,5 @@
+         self._token = _credential(creds, "security_token", "securityToken", "SecurityToken")
+
+-    def _request(self, method, key, headers, body=None, limit=0):
++    def _request(self, method, key, headers, body=None, limit=0, consume=None):
+         if not key or key.startswith("/") or any(p in (".", "..") for p in key.split("/")):
+             raise StoreError("Invalid OSS object key")
+@@ -90,4 +90,15 @@
+                     if method == "PUT":
+                         return True
++                    if consume is not None:
++                        # Never allocate a buffer the size of an hourly backup.
++                        size = 0
++                        while chunk := res.read(min(256 * 1024, limit + 1 - size)):
++                            size += len(chunk)
++                            if size > limit:
++                                raise StoreError("OSS object exceeds read limit")
++                            consume(chunk)
++                        if res.getheader("Content-Length") not in (None, str(size)):
++                            raise StoreError("Incomplete OSS object")
++                        return size
+                     data = res.read(limit + 1)
+                     if len(data) > limit:
+@@ -105,4 +116,10 @@
+             raise StoreError("Invalid read limit")
+         return self._request("GET", key, {}, limit=limit)
++
++    def read_chunks(self, key, limit, consume):
++        """Pass bounded chunks to consume and return byte count, or None for absent."""
++        if not isinstance(limit, int) or limit < 0 or not callable(consume):
++            raise StoreError("Invalid read parameters")
++        return self._request("GET", key, {}, limit=limit, consume=consume)
+
+     def put(self, key, data, *, content_type="application/octet-stream", overwrite=False):
+diff --git a/test_hourly.py b/test_hourly.py
+--- a/test_hourly.py
++++ b/test_hourly.py
+@@ -1,4 +1,7 @@
+-import gzip,io,base64,json,time,unittest,os
++from contextlib import closing
++from email.message import Message
++import gzip,io,json,time,unittest
+ from unittest.mock import patch
++from urllib.parse import parse_qs, urlsplit
+ import index as b
+
+@@ -6,8 +9,14 @@
+     def __init__(self): self.objects={}
+     def get(self,k,limit=65536): return self.objects.get(k)
++    def read_chunks(self,k,limit,consume):
++        if k not in self.objects:return None
++        data=self.objects[k]
++        if len(data)>limit:raise b.StoreError('Too large')
++        for start in range(0,len(data),83):consume(data[start:start+83])
++        return len(data)
+     def put(self,k,v,overwrite=False,**kwargs):
+         if not overwrite and k in self.objects:return False
+         if not isinstance(v,bytes):
+-            v.seek(0);v=v.read()
++            v.seek(0);v=b''.join(iter(lambda:v.read(71),b''))
+         self.objects[k]=v
+         return True
+@@ -72,2 +81,77 @@
+         self.s.objects[key]=archive([dict(success=True,data=dict(count=0))])
+         with self.assertRaises(b.BackupError):self.run_at(event={'hour':'2026-12-12 15','verify':True})
++    def test_mismatch_never_commits_marker(self):
++        with patch.object(self.s, 'read_chunks', return_value=0):
++            with self.assertRaisesRegex(b.BackupError, 'checksum'):
++                b.backup_hour(self.s,b.START,time.monotonic()+10)
++        self.assertNotIn(b.CURSOR, self.s.objects)
++        self.assertNotIn(b.hour_key(b.START)+'.complete.json', self.s.objects)
++        self.assertEqual(self.run_at()['hours'][0]['status'], 'recovered')
++
++
++class ArchiveTest(unittest.TestCase):
++    def test_exact_size_and_overflow(self):
++        self.assertEqual(b.MAX_ARCHIVE, 512 * 1024 * 1024)
++        with patch.object(b,'MEMORY_PREFIX',5),patch.object(b,'MAX_ARCHIVE',10):
++            with closing(b.ArchiveBuffer(time.monotonic()+10)) as data:
++                data.write(b'123')
++                data.write(b'45678')
++                data.write(b'90')
++                self.assertEqual(data.tell(),10)
++                self.assertEqual(data.rest.tell(),5)
++                with self.assertRaises(b.BackupError):
++                    data.write(b'!')
++                for _ in range(2):
++                    data.seek(0)
++                    self.assertEqual(data.read(7),b'1234567')
++                    self.assertEqual(data.read(7),b'890')
++                    self.assertEqual(data.read(7),b'')
++                    self.assertEqual(data.tell(),10)
++    def test_deadline(self):
++        with closing(b.ArchiveBuffer(time.monotonic()-1)) as data:
++            with self.assertRaises(b.BackupError):data.write(b'x')
++            with self.assertRaises(b.BackupError):data.read(1)
++
++    @patch.object(b,'MEMORY_PREFIX',97)
++    @patch.object(b,'token_from',return_value='dummy')
++    @patch.object(b,'AWS')
++    def test_preserves_evidence(self, aws, _token):
++        rows=raw(b.START)
++        meta={
++            'stream_status':{'status':'ok','end_reason':'eof','response_status':'incomplete'},
++            'admin_info':{
++                'incomplete_reason':'content_filter','content_filter':True,
++                'usage_source':'estimated_input','upstream_usage':{'input_tokens':None,'cached_tokens':0},
++                'max_output_tokens':32,'client_max_output_tokens':64,'response_id':'resp_example',
++                'request_policy':[
++                    {'attempt':1,'upstream_dispatched':'sent','upstream_http_status':429,
++                     'upstream_request_id':'prior-example'},
++                    {'attempt':2,'upstream_dispatched':'sent','upstream_http_status':200},
++                ],
++            },
++        }
++        rows[0].update(upstream_request_id='final-example',other=json.dumps(meta))
++        rows[1].update(other=json.dumps({'admin_info':{
++            'usage_source':'none','upstream_usage':None,'refusal':True,'future_field':'keep-me'}}))
++        # Keep whitespace and key order deliberately distinct from compact().
++        source=b'\n'.join(json.dumps(row).encode() for row in rows)+b'\n'
++        for encoding in ('gzip','identity'):
++            with self.subTest(encoding=encoding):
++                store=Memory()
++                wire=gzip.compress(source) if encoding=='gzip' else source
++                response=io.BytesIO(wire)
++                response.status=200
++                response.headers=Message()
++                response.headers['Content-Type']='application/x-ndjson'
++                response.getheader=lambda *args:encoding
++                aws.return_value.getresponse.return_value=response
++                until=time.monotonic()+20
++                saved=b.backup_hour(store,b.START,until)
++                self.assertEqual(saved['count'],2)
++                query=parse_qs(urlsplit(aws.return_value.request.call_args.args[1]).query)
++                self.assertEqual(query,{'group':[b.GROUP],'type':['2'],
++                                        'start_timestamp':[str(b.START)],'end_timestamp':[str(b.START+3599)]})
++                payload=store.objects[saved['object']]
++                if encoding=='gzip':self.assertEqual(payload,wire)
++                self.assertEqual(gzip.decompress(payload),source)
++                self.assertEqual(b.backup_hour(store,b.START,until,verify=True)['status'],'verified')
+diff --git a/test_store.py b/test_store.py
+--- a/test_store.py
++++ b/test_store.py
+@@ -95,4 +95,27 @@
+         self.assertEqual(self.store.get("file", limit=3), b"abc")
+
++    def test_chunked_read(self):
++        data = b'x' * (256 * 1024 + 12)
++        self.res.read.side_effect = BytesIO(data).read
++        self.res.getheader.return_value = str(len(data))
++        received = []
++        self.assertEqual(self.store.read_chunks("bill", len(data), received.append), len(data))
++        self.assertEqual(list(map(len, received)), [256 * 1024, 12])
++        self.assertEqual(b''.join(received), data)
++        self.assertTrue(all(args.args[0] <= 256 * 1024 for args in self.res.read.call_args_list))
++
++    def test_chunked_read_strict_boundaries(self):
++        for data, expected, limit in [(b'abc', '4', 5), (b'abcd', '4', 3), (b'x', None, 0)]:
++            with self.subTest(expected=expected, limit=limit):
++                self.res.read.side_effect = BytesIO(data).read
++                self.res.getheader.return_value = expected
++                received = []
++                with self.assertRaises(StoreError):
++                    self.store.read_chunks("bill", limit, received.append)
++                self.assertLessEqual(sum(map(len, received)), limit)
++        self.res.status = 404
++        self.res.read.side_effect = BytesIO(b'<Error><Code>NoSuchKey</Code></Error>').read
++        self.assertIsNone(self.store.read_chunks("bill", 10, received.append))
++
+
+ if __name__ == "__main__":
