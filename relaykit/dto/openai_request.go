@@ -380,6 +380,11 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	return capabilities
 }
 
+// IsOpenAIGPT62AstraModel recognizes the base model and dated snapshots.
+func IsOpenAIGPT62AstraModel(modelName string) bool {
+	return isOpenAIModelSnapshot(modelName, "gpt-6.2-astra")
+}
+
 func isOpenAIModelSnapshot(modelName, baseModel string) bool {
 	if modelName == baseModel {
 		return true

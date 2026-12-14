@@ -78,6 +78,9 @@ func appendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
 		appendUsageEvidence(other, &relayInfo.UsageEvidence, logType)
+		if relayInfo.UsageEvidence.EstimatedInput && relayInfo.PromptRecounted() {
+			other.SetAdmin("input_recounted", true)
+		}
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}
@@ -148,6 +151,11 @@ func appendUsageEvidence(other *model.LogOther, e *relaycommon.UsageEvidence, lo
 		return
 	}
 	if keepCounters {
+		// These counters came from a standalone error. The settled quantities
+		// remain in the consumption columns, including a possible zero charge.
+		if e.ErrorFrame && (e.Input >= 0 || e.Output >= 0 || e.Cached >= 0 || e.Write >= 0) {
+			other.SetAdmin("usage_on_error_frame", true)
+		}
 		other.SetAdmin("upstream_usage", map[string]any{
 			"input_tokens":       originalCount(e.Input),
 			"output_tokens":      originalCount(e.Output),

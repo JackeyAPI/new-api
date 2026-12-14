@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -111,8 +112,8 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	}
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
-			a.info.UsageEvidence.EstimatedOutput = true
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+			a.info.UsageEvidence.EstimatedOutput = a.usage.CompletionTokens > 0
 		}
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
@@ -120,7 +121,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	// upstream reported an explicit failure.
 	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
-		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.usage.PromptTokens = a.info.FallbackPromptTokens()
 		a.info.UsageEvidence.EstimatedInput = a.usage.PromptTokens > 0
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
@@ -130,12 +131,35 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	return a.usage
 }
 
+// Some providers precede valid Responses deltas with an empty error envelope.
+// Infer an omitted event type only from meaningful error fields. Explicit error
+// events and failed response statuses are authoritative even without details.
+func hasUntypedResponsesError(event *dto.ResponsesStreamResponse) bool {
+	if len(event.Error) == 0 {
+		return false
+	}
+	raw := ojson.GetBytesNoCopy(event.Error, "@this")
+	if raw.Type == ojson.Null {
+		return false
+	}
+	meaningful := func(v ojson.Result) bool {
+		return v.Type == ojson.Number || v.Type == ojson.String && strings.TrimSpace(v.Str) != ""
+	}
+	return meaningful(raw) || strings.TrimSpace(event.Code) != "" || strings.TrimSpace(event.Message) != "" ||
+		raw.IsObject() && (meaningful(raw.Get("code")) || meaningful(raw.Get("type")) || meaningful(raw.Get("message")))
+}
+
 // ObserveResponsesOutcome records the protocol outcome of one Responses event
 // on the stream status for health classification. Only codes and types are
 // kept; messages never leave the event.
 func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesStreamResponse) {
 	if info == nil || info.StreamStatus == nil || event == nil {
 		return
+	}
+	// Some compatible endpoints omit the event type on a standalone error.
+	// Normalize once so downstream SSE conversion also sees an error event.
+	if event.Type == "" && hasUntypedResponsesError(event) {
+		event.Type = "error"
 	}
 	var responseStatus string
 	if event.Response != nil {

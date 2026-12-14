@@ -256,7 +256,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
-		if decision.Action == "retry" && newAPIError.StatusCode == http.StatusTooManyRequests {
+		if decision.Action == "retry" {
 			decision = retryParam.PrepareRateLimitRetry(decision)
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)

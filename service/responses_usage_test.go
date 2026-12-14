@@ -121,6 +121,16 @@ func TestObserveResponsesOutcomeRecordsProtocolFacts(t *testing.T) {
 		wantType    string
 		wantIncompl string
 	}{
+		{"untyped empty envelope", `{"error":{}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped blank details", `{"error":{"code":null,"type":" ","message":"\t"}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped blank string", `{"error":"  "}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped nested code", `{"error":{"code":0}}`, relaycommon.ResponseOutcomeFailed, "0", "", ""},
+		{"untyped type only", `{"error":{"type":"server_error"}}`, relaycommon.ResponseOutcomeFailed, "", "server_error", ""},
+		{"untyped message only", `{"error":{"message":"blocked"}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"untyped string", `{"error":"blocked"}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"untyped flat code", `{"code":"server_error","error":{}}`, relaycommon.ResponseOutcomeFailed, "server_error", "", ""},
+		{"typed empty error", `{"type":"error","error":{}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"failed status with empty envelope", `{"response":{"status":"failed"},"error":{}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
 		{"flat sse error", `{"type":"error","code":"context_length_exceeded","message":"too long"}`, relaycommon.ResponseOutcomeFailed, "context_length_exceeded", "", ""},
 		{"nested sse error", `{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"try again"}}`, relaycommon.ResponseOutcomeFailed, "rate_limit_exceeded", "rate_limit_error", ""},
 		{"non-object sse error preserves flat code", `{"type":"error","code":"server_error","error":"detail"}`, relaycommon.ResponseOutcomeFailed, "server_error", "", ""},

@@ -681,6 +681,11 @@ func (channel *Channel) GetWeight() int {
 
 func (channel *Channel) GetBaseURL() string {
 	if channel.BaseURL == nil {
+		// Relay and retry must resolve the same origin. Only native OpenAI
+		// opts into a default for NULL. Keep other providers fail-closed.
+		if channel.Type == constant.ChannelTypeOpenAI {
+			return constant.GetChannelBaseURL(channel.Type)
+		}
 		return ""
 	}
 	url := *channel.BaseURL

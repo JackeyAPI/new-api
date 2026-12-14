@@ -284,7 +284,9 @@ func TestSameChannel429Safeguards(t *testing.T) {
 
 	c = newAttempt()
 	RecordUpstreamRateLimit(c, nil)
-	assert.Equal(t, "stop", DecideRelayRetry(c, types.WithOpenAIError(types.OpenAIError{Type: "insufficient_quota"}, 429), 1).Action)
+	decision = DecideRelayRetry(c, types.WithOpenAIError(types.OpenAIError{Type: "insufficient_quota"}, 429), 1)
+	assert.Equal(t, RetryAlternateChannel429, decision.Reason)
+	assert.Equal(t, "stop", (&RetryParam{Ctx: c}).PrepareRateLimitRetry(decision).Action, "no independent backup")
 	c.Writer.WriteHeaderNow()
 	assert.Equal(t, "stop", DecideRelayRetry(c, err, 1).Action, "no replay after committing a response")
 
@@ -345,4 +347,72 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	other := model.NewLogOther()
 	AppendRelayLogAdminInfo(untouched, nil, other)
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
+}
+
+func TestAlternate429Safety(t *testing.T) {
+	affinity := operation_setting.GetChannelAffinitySetting()
+	enabled, codes := affinity.RetrySameChannel429, operation_setting.AutomaticRetryStatusCodeRanges
+	autoDisable, banCodes := common.AutomaticDisableChannelEnabled, operation_setting.AutomaticDisableStatusCodeRanges
+	t.Cleanup(func() {
+		affinity.RetrySameChannel429, operation_setting.AutomaticRetryStatusCodeRanges = enabled, codes
+		common.AutomaticDisableChannelEnabled, operation_setting.AutomaticDisableStatusCodeRanges = autoDisable, banCodes
+	})
+	affinity.RetrySameChannel429, common.AutomaticDisableChannelEnabled = true, true
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
+	require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("429"))
+	err := types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded"}, 429)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	state := RequestPolicy(ctx)
+	state.BeginAttempt(&model.Channel{Id: 12}, "default")
+	RecordUpstreamRateLimit(ctx, nil)
+	ctx.Set("auto_ban", true)
+	require.Equal(t, RetryAlternateChannel429, DecideRelayRetry(ctx, err, 1).Reason)
+	ctx.Set("auto_ban", false)
+	require.Equal(t, RetrySameChannel429, DecideRelayRetry(ctx, err, 1).Reason)
+	state.BeginAttempt(&model.Channel{Id: 12}, "default")
+	require.Equal(t, "stop", DecideRelayRetry(ctx, err, 1).Action, "no stale upstream status after local error")
+	local := types.NewErrorWithStatusCode(errors.New("channel setup"), types.ErrorCodeChannelNoAvailableKey, 429)
+	require.Equal(t, "stop", DecideRelayRetry(ctx, local, 1).Action)
+	require.Equal(t, "stop", DecideRelayRetry(ctx, local, 0).Action)
+	RecordUpstreamRateLimit(ctx, http.Header{"Retry-After": {"60"}})
+	require.Equal(t, RetryAlternateChannel429, DecideRelayRetry(ctx, err, 1).Reason)
+	require.Equal(t, "stop", DecideRelayRetry(ctx, err, 0).Action)
+	state.SessionMode = "strict"
+	require.Equal(t, "stop", DecideRelayRetry(ctx, err, 1).Action)
+	state.SessionMode = "prefer"
+	GetChannelConstraints(ctx).AddPin(dto.ChannelPin{ChannelId: 12, RetryMode: dto.PinRetrySameChannel})
+	require.Equal(t, "stop", DecideRelayRetry(ctx, err, 1).Action)
+	GetChannelConstraints(ctx).Pins = nil
+	reqCtx, cancel := context.WithCancel(ctx.Request.Context())
+	ctx.Request = ctx.Request.WithContext(reqCtx)
+	cancel()
+	require.Equal(t, "stop", DecideRelayRetry(ctx, err, 1).Action)
+}
+
+func TestQuotaHostAliases(t *testing.T) {
+	require.Equal(t, quotaHost("https://Foo.openai.azure.com:443/openai/v1"), quotaHost("https://foo.services.ai.azure.com./v1"))
+	require.Equal(t, quotaHost("https://FOO.openai.azure.com"), quotaHost("https://foo.cognitiveservices.azure.com"))
+	require.NotEqual(t, quotaHost("https://foo.openai.azure.com"), quotaHost("https://bar.openai.azure.com"))
+	require.Equal(t, quotaHost("https://vendor.test:443/chat"), quotaHost("https://vendor.test/responses"))
+	require.Empty(t, quotaHost("relative"))
+	require.True(t, overridesCredentials(map[string]any{"Api-Key": "overridden"}))
+	require.False(t, overridesCredentials(map[string]any{"X-Debug": "1"}))
+}
+
+func TestDefaultOpenAI429Candidate(t *testing.T) {
+	p := &RetryParam{limited: []rateLimitScope{{channelID: 1, host: "azure:a"}}}
+	candidate := &model.Channel{Id: 2, Type: constant.ChannelTypeOpenAI, Key: "fixture", Status: common.ChannelStatusEnabled}
+	require.True(t, p.independentChannel(candidate))
+	p.limited[0].host = "api.openai.com"
+	require.False(t, p.independentChannel(candidate), "same host remains excluded even for another credential")
+	candidate.BaseURL = new("")
+	require.False(t, p.independentChannel(candidate))
+	candidate.BaseURL = new("https://another.test")
+	require.True(t, p.independentChannel(candidate))
+	for _, kind := range []int{constant.ChannelTypeAzure, constant.ChannelTypeCustom, constant.ChannelTypeOllama, -1} {
+		candidate.Type, candidate.BaseURL = kind, nil
+		require.Empty(t, candidate.GetBaseURL())
+		require.False(t, p.independentChannel(candidate))
+	}
 }

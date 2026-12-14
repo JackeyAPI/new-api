@@ -79,7 +79,9 @@ func (e *UsageEvidence) observeUsage(usage ojson.Result, input, output, details 
 	e.Output = reportedCount(usage.Get(output))
 	d := usage.Get(details)
 	e.Cached = reportedCount(d.Get("cached_tokens"))
-	e.Write = reportedCount(d.Get("cache_write_tokens"))
+	// Match InputTokenDetails.CacheCreationTokensTotal without losing the
+	// distinction between absent counters and an explicit zero.
+	e.Write = max(reportedCount(d.Get("cache_write_tokens")), reportedCount(d.Get("cached_creation_tokens")), reportedCount(d.Get("cache_creation_input_tokens")))
 }
 
 func (e *UsageEvidence) ObserveChat(raw []byte) {
@@ -118,7 +120,7 @@ func (e *UsageEvidence) ObserveResponses(raw []byte, stream bool, response *dto.
 		return
 	}
 	e.ErrorFrame = false
-	if d := u.InputTokensDetails; len(raw) == 0 || (d != nil && u.InputTokens > 0 && u.OutputTokens > 0 && d.CachedTokens > 0 && d.CacheWriteTokens > 0) {
+	if d := u.InputTokensDetails; len(raw) == 0 || (d != nil && u.InputTokens > 0 && u.OutputTokens > 0 && d.CachedTokens > 0 && d.CacheCreationTokensTotal() > 0) {
 		// When only the decoded DTO is available, a zero cannot prove presence.
 		e.HasUsage = true
 		e.Input, e.Output, e.Cached, e.Write = -1, -1, -1, -1
@@ -132,8 +134,8 @@ func (e *UsageEvidence) ObserveResponses(raw []byte, stream bool, response *dto.
 			if d.CachedTokens > 0 {
 				e.Cached = d.CachedTokens
 			}
-			if d.CacheWriteTokens > 0 {
-				e.Write = d.CacheWriteTokens
+			if d.CacheCreationTokensTotal() > 0 {
+				e.Write = d.CacheCreationTokensTotal()
 			}
 		}
 		return
@@ -151,7 +153,28 @@ func (e *UsageEvidence) ObserveResponsesError(raw []byte, response *dto.OpenAIRe
 	e.ObserveResponses(raw, true, response)
 	if response != nil && response.Usage != nil {
 		e.ErrorFrame = true
+		return
 	}
+	e.ObserveErrorUsage(raw)
+}
+
+// Some SSE errors carry usage outside response, even on Responses endpoints.
+// Prefer the nested snapshot and keep only its scalar counts. No values read
+// here are a billing input.
+func (e *UsageEvidence) ObserveErrorUsage(raw []byte) {
+	usage := ojson.GetBytesNoCopy(raw, "response.usage")
+	if !usage.IsObject() {
+		usage = ojson.GetBytesNoCopy(raw, "usage")
+	}
+	if !usage.IsObject() {
+		return
+	}
+	if usage.Get("input_tokens").Exists() || usage.Get("output_tokens").Exists() || usage.Get("input_tokens_details").IsObject() {
+		e.observeUsage(usage, "input_tokens", "output_tokens", "input_tokens_details")
+	} else {
+		e.observeUsage(usage, "prompt_tokens", "completion_tokens", "prompt_tokens_details")
+	}
+	e.ErrorFrame = true
 }
 
 func (e *UsageEvidence) IsIncomplete() bool {

@@ -34,6 +34,8 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Status matches the retry rules')
     case 'retry_same_channel_429':
       return t('Retry the same channel once on 429')
+    case 'retry_alternate_channel_429':
+      return t('Switch to a backup channel on 429')
     case 'same_channel_retry_blocked':
       return t('Same-channel retry skipped')
     case 'session_rule_matched':

@@ -22,6 +22,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
+import { PolicyDecisionRecord } from '../decision-record'
 import { RoutingPolicySection } from '../routing-section'
 
 const options = {
@@ -195,6 +196,27 @@ it('session rules sit between the session defaults and the retry budget', async 
     screen.queryByRole('complementary', { name: 'Policy preview' })
   ).not.toBeInTheDocument()
 })
+it('shows the alternate-channel decision separately from a same-channel 429 retry', () => {
+  render(
+    <PolicyDecisionRecord
+      events={[
+        {
+          attempt: 1,
+          status: 429,
+          elapsed_ms: 10,
+          decision: {
+            action: 'retry',
+            reason: 'retry_alternate_channel_429',
+            source: 'global',
+          },
+        },
+      ]}
+    />
+  )
+  expect(screen.getByText('Switch to a backup channel on 429')).toBeVisible()
+  expect(screen.queryByText('Retry the same channel once on 429')).toBeNull()
+})
+
 it('saves a same-channel 429 retry with its budget without changing the session rules', async () => {
   currentOptions.RetryTimes = '0'
   currentOptions.AutomaticRetryStatusCodes = '500-503'

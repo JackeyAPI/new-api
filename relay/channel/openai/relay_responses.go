@@ -32,8 +32,8 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	info.UsageEvidence.ObserveResponses(responseBody, false, &responsesResponse)
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if replyErr := responsesReplyError(info, &responsesResponse, resp.StatusCode); replyErr != nil {
+		return nil, replyErr
 	}
 
 	info.ObserveResponseModel(responsesResponse.Model)

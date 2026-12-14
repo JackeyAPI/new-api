@@ -1,0 +1,161 @@
+diff --git a/index.py b/index.py
+index 56f3b81..be74487 100644
+--- a/index.py
++++ b/index.py
+@@ -14,7 +14,7 @@ import socket
+ import ssl
+ import tempfile
+ import time
+-from store import Store, StoreError
++from store import ArchiveDeadlineExceeded, ArchiveSizeExceeded, BackupError, Store, StoreError
+
+ TZ = timezone(timedelta(hours=8))
+ GROUP = "example-group"
+@@ -29,9 +29,6 @@ MAX_CATCHUP = 6
+ CURSOR = "state/next.json"
+ START = int(datetime(2026, 12, 12, 15, tzinfo=TZ).timestamp())
+
+-class BackupError(Exception):
+-    pass
+-
+ class ArchiveBuffer:
+     """Append once, then rewind for validation and PUT. One buffer per invocation.
+
+@@ -58,8 +55,10 @@ class ArchiveBuffer:
+         return 0
+
+     def write(self, data):
+-        if self.tell() + len(data) > MAX_ARCHIVE or time.monotonic() > self.deadline:
+-            raise BackupError("Export size or time limit exceeded")
++        if self.tell() + len(data) > MAX_ARCHIVE:
++            raise ArchiveSizeExceeded()
++        if time.monotonic() > self.deadline:
++            raise ArchiveDeadlineExceeded()
+         n = min(len(data), MEMORY_PREFIX - self.prefix.tell())
+         if n:
+             self.prefix.write(data[:n])
+@@ -68,8 +67,10 @@ class ArchiveBuffer:
+         return len(data)
+
+     def read(self, size):
+-        if size < 0 or time.monotonic() > self.deadline:
+-            raise BackupError("Unbounded read or archive deadline exceeded")
++        if size < 0:
++            raise BackupError("Unbounded archive read")
++        if time.monotonic() > self.deadline:
++            raise ArchiveDeadlineExceeded()
+         first = self.prefix.read(size)
+         return first if len(first) == size else first + self.rest.read(size - len(first))
+
+@@ -149,8 +150,10 @@ def download(start, token, dest, deadline):
+             try:
+                 while buf := response.read(131072):
+                     out.write(buf)
+-                    if dest.tell() > MAX_ARCHIVE or time.monotonic() > deadline:
+-                        raise BackupError("Export size or time limit exceeded")
++                    if dest.tell() > MAX_ARCHIVE:
++                        raise ArchiveSizeExceeded()
++                    if time.monotonic() > deadline:
++                        raise ArchiveDeadlineExceeded()
+             finally:
+                 if out is not dest:
+                     out.close()
+@@ -195,7 +198,7 @@ def backup_hour(store, start, deadline, verify=False):
+         digest = hashlib.sha256()
+         def check(chunk):
+             if time.monotonic() > deadline:
+-                raise BackupError("Archive readback deadline exceeded")
++                raise ArchiveDeadlineExceeded(readback=True)
+             digest.update(chunk)
+         size = store.read_chunks(archive, MAX_ARCHIVE, check)
+         if size != manifest["bytes"] or digest.hexdigest() != manifest["sha256"]:
+diff --git a/store.py b/store.py
+index 37671f2..d1ae7b5 100644
+--- a/store.py
++++ b/store.py
+@@ -18,6 +18,20 @@ class StoreError(RuntimeError):
+     """Safe to log. Never include response bodies, request headers or credentials."""
+
+
++class BackupError(Exception):
++    """An archive validation error. Keep the handler's messages free of raw data."""
++
++
++class ArchiveDeadlineExceeded(BackupError):
++    def __init__(self, *, readback=False):
++        super().__init__("Archive readback deadline exceeded" if readback else "Archive deadline exceeded")
++
++
++class ArchiveSizeExceeded(BackupError):
++    def __init__(self):
++        super().__init__("Archive size limit exceeded")
++
++
+ def _authorization(method, uri, region, headers, access, secret, *, canonical_query=""):
+     # Keys supplied by this client are already lower-case and uri is URL-encoded.
+     date = headers["x-oss-date"]
+@@ -106,7 +120,9 @@ class Store:
+                     if res.getheader("Content-Length") not in (None, str(len(data))):
+                         raise StoreError("Incomplete OSS object")
+                     return data
+-        except StoreError:
++        # An archive callback can stop a GET or the body reader of a PUT.
++        # Preserve only fixed diagnostics, never arbitrary callback messages.
++        except (StoreError, ArchiveDeadlineExceeded, ArchiveSizeExceeded):
+             raise
+         except Exception:
+             raise StoreError(f"OSS {method} transport failed") from None
+diff --git a/test_store.py b/test_store.py
+index b6a6503..25cdbd1 100644
+--- a/test_store.py
++++ b/test_store.py
+@@ -1,9 +1,12 @@
+ """Offline OSS tests. No cloud credentials or network required."""
++from contextlib import closing
+ from io import BytesIO
++import time
+ from types import SimpleNamespace
+ import unittest
+ from unittest.mock import patch
+
++import index as backup
+ from store import Store, StoreError, _authorization
+
+
+@@ -83,6 +86,36 @@ class TestStore(unittest.TestCase):
+         with self.assertRaisesRegex(StoreError, "^OSS PUT transport failed$"):
+             self.store.put("b", b"data")
+
++    def test_archive_limits_survive_get_callback(self):
++        self.res.read.side_effect = BytesIO(b"abc").read
++        with closing(backup.ArchiveBuffer(time.monotonic() - 1)) as data:
++            with self.assertRaisesRegex(backup.BackupError, "^Archive deadline exceeded$"):
++                self.store.read_chunks("bill", 3, data.write)
++        self.res.read.side_effect = BytesIO(b"abc").read
++        with patch.object(backup, "MAX_ARCHIVE", 2), closing(backup.ArchiveBuffer(float("inf"))) as data:
++            with self.assertRaisesRegex(backup.BackupError, "^Archive size limit exceeded$"):
++                self.store.read_chunks("bill", 3, data.write)
++            self.assertEqual(data.tell(), 0)
++
++    def test_put_expiry_after_md5_preserves_deadline(self):
++        def send(method, path, *, body, headers):
++            self.assertEqual(headers["content-length"], "3")
++            body.deadline = time.monotonic() - 1
++            body.read(8)
++        self.conn.request.side_effect = send
++        with closing(backup.ArchiveBuffer(float("inf"))) as data:
++            data.write(b"abc")
++            with self.assertRaisesRegex(backup.BackupError, "^Archive deadline exceeded$"):
++                self.store.put("bill", data)
++        self.conn.getresponse.assert_not_called()
++
++    def test_untrusted_callback_message_is_redacted(self):
++        def reject(_chunk):
++            raise backup.BackupError("sensitive record")
++        self.res.read.side_effect = BytesIO(b"x").read
++        with self.assertRaisesRegex(StoreError, "^OSS GET transport failed$"):
++            self.store.read_chunks("bill", 2, reject)
++
+     def test_bounded_and_complete_reads(self):
+         self.res.read.return_value = b"abc"
+         with self.assertRaises(StoreError):

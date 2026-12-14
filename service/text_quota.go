@@ -246,11 +246,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
 
 	if usage == nil {
-		usage = &dto.Usage{
-			PromptTokens:     relayInfo.GetEstimatePromptTokens(),
-			CompletionTokens: 0,
-			TotalTokens:      relayInfo.GetEstimatePromptTokens(),
-		}
+		prompt := relayInfo.FallbackPromptTokens()
+		usage = &dto.Usage{PromptTokens: prompt, TotalTokens: prompt}
 	}
 
 	summary.PromptTokens = usage.PromptTokens
@@ -400,6 +397,12 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
+	// An explicit failure with no usage must not inherit the estimated input.
+	// Still evaluate the configured pricing expression: request-priced tiers
+	// may charge once even at zero tokens, per the existing billing contract.
+	if billingUsage == nil && relayInfo.StreamStatus.ResponseFailed() {
+		billingUsage = &dto.Usage{}
+	}
 	if usage == nil {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage"))
 	}
@@ -414,10 +417,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	var tieredTokens billingexpr.TokenParams
 	tieredBillingApplied := false
 	snap := relayInfo.TieredBillingSnapshot
-	// Providers normally estimate missing usage before settlement. Preserve the
-	// same prompt estimate when a fixed-price expression reaches us without it;
-	// its conditions must still run and may select a token-priced fallback.
-	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
+	// A nil response that needed a local recount must feed the same input
+	// to the usage log and tier program. Preserve the existing fixed-price
+	// fallback, and never generate upstream usage from the local count.
+	if billingUsage == nil && relayInfo.PromptRecounted() && summary.PromptTokens > 0 {
+		relayInfo.UsageEvidence.Observed = true
+		relayInfo.UsageEvidence.EstimatedInput = true
+		common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
+	}
+	if billingUsage == nil && snap != nil && (relayInfo.PromptRecounted() || billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash)) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
 	if billingUsage != nil {

@@ -54,6 +54,9 @@ type RetryParam struct {
 	Retry        *int
 	ReuseChannel bool
 	resetNextTry bool
+	limited      []rateLimitScope
+	backup       *model.Channel
+	backupTier   int
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -118,6 +121,13 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	if param.backup != nil {
+		// Use exactly the candidate validated before the 429 decision.
+		// Drawing again could pick a credential still in its cooldown.
+		channel := param.backup
+		param.backup = nil
+		return channel, RequestPolicy(param.Ctx).SelectedGroup, nil
+	}
 	var channel *model.Channel
 	var err error
 	selectGroup := param.TokenGroup

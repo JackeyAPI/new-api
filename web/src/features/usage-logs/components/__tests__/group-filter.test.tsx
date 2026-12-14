@@ -122,6 +122,34 @@ afterEach(() => {
   }
 })
 
+it.each([1, 10])(
+  'limits the upstream request filter to admin view and preserves platform IDs for role %s',
+  async (role) => {
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
+    const router = await renderFilter(
+      '/usage-logs/common?requestId=local-ref&upstreamRequestId=remote-ref'
+    )
+    await userEvent.click(screen.getByRole('button', { name: /^Expand/ }))
+    expect(screen.getByPlaceholderText('Request ID')).toHaveValue('local-ref')
+    const upstream = screen.queryByPlaceholderText('Upstream Request ID')
+    if (role === 1) {
+      expect(upstream).not.toBeInTheDocument()
+      await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+      await waitFor(() =>
+        expect(router.state.location.search).not.toHaveProperty(
+          'upstreamRequestId'
+        )
+      )
+      expect(router.state.location.search).toHaveProperty(
+        'requestId',
+        'local-ref'
+      )
+    } else {
+      expect(upstream).toHaveValue('remote-ref')
+    }
+  }
+)
+
 it('loads personal groups and filters choices without submitting until Search', async () => {
   const router = await renderFilter()
   const input = screen.getByRole('combobox', { name: 'Group' })

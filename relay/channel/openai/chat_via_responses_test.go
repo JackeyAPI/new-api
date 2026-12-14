@@ -358,7 +358,7 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 	_, err := OaiChatToResponsesStreamHandler(c, info, resp)
 	require.Nil(t, err)
 	assert.Equal(t, "chatcmpl_1", info.UsageEvidence.ResponseID)
-	assert.Equal(t, "estimated_both", info.UsageEvidence.Source())
+	assert.Equal(t, "estimated_output", info.UsageEvidence.Source())
 
 	got := recorder.Body.String()
 	assert.NotContains(t, got, `event: response.function_call_arguments`)

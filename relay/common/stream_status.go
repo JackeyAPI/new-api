@@ -93,6 +93,10 @@ func (s *StreamStatus) SetEndReason(reason StreamEndReason, err error) {
 		return
 	}
 	s.endOnce.Do(func() {
+		// Terminal protocol errors can be observed concurrently with a scanner
+		// reaching EOF. Synchronize with OutcomeSnapshot as well as other writers.
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.EndReason = reason
 		s.EndError = err
 	})

@@ -56,8 +56,8 @@ func seedExportLogs(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, now int64) {
 	t.Helper()
 	require.NoError(t, mainDB.Create(&model.Channel{Id: 9, Name: "primary"}).Error)
 	logs := []model.Log{
-		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", Other: `{"admin_info":{"use_channel":["9"]}}`},
-		{UserId: 2, Username: "bob", CreatedAt: now - 1800, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 9, Quota: 20, RequestId: "b-1"},
+		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", UpstreamRequestId: "up-a", Other: `{"admin_info":{"use_channel":["9"]}}`},
+		{UserId: 2, Username: "bob", CreatedAt: now - 1800, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 9, Quota: 20, RequestId: "b-1", UpstreamRequestId: "up-b"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeError, ModelName: "gpt-a", RequestId: "a-2"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 400*24*3600, Type: model.LogTypeConsume, ModelName: "gpt-a", RequestId: "a-old"},
 	}
@@ -139,6 +139,37 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, float64(1), own[0]["id"], "user exports carry list positions, not row ids")
 			assert.Empty(t, own[1]["channel_name"])
 			assert.NotContains(t, own[1]["other"], "admin_info")
+
+			assert.NotContains(t, own[1], "upstream_request_id")
+
+			// Never silently broaden a self-service search or export by dropping
+			// a privileged filter. Known, unknown and duplicate values act alike.
+			for _, param := range []string{"up-a", "up-b", "unknown", "&upstream_request_id=up-a"} {
+				for _, handler := range []gin.HandlerFunc{GetUserLogs, GetLogsSelfStat, ExportUserLogs} {
+					rejected := callLogHandler(t, handler, 1, common.RoleCommonUser, query+"&upstream_request_id="+param)
+					require.Len(t, rejected, 1)
+					assert.Equal(t, false, rejected[0]["success"])
+					assert.Equal(t, "You do not have permission to perform this action.", rejected[0]["message_key"])
+					assert.NotContains(t, rejected[0], "data")
+				}
+			}
+			personal := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query+"&request_id=a-1")
+			assert.Equal(t, []any{"a-1"}, exportedRequestIds(personal))
+			filter := model.LogFilter{UpstreamRequestId: "up-a"}
+			_, _, err := model.GetUserLogs(1, filter, 0, 10)
+			require.Error(t, err)
+			require.Error(t, model.StreamUserLogs(t.Context(), 1, filter, func(*model.Log) error {
+				t.Fatal("personal query leaked a matching row")
+				return nil
+			}))
+			adminQuery := query + "&upstream_request_id=up-b"
+			listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, adminQuery)[0]
+			require.Equal(t, true, listed["success"])
+			assert.EqualValues(t, 1, listed["data"].(map[string]any)["total"])
+			matched := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, adminQuery)
+			require.Len(t, matched, 2)
+			assert.Equal(t, []any{"b-1"}, exportedRequestIds(matched))
+			assert.Equal(t, "up-b", matched[0]["upstream_request_id"])
 
 			all := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, query+"&model_name=gpt-%25")
 			require.Len(t, all, 4)

@@ -123,21 +123,42 @@ func GetRandomSatisfiedChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
-	// if memory cache is disabled, get channel directly from database
+	return GetRandomSatisfiedChannelMatching(group, model, retry, filters, nil)
+}
+
+// GetRandomSatisfiedChannelMatching applies an optional request-local exclusion
+// before ranking candidates. accept must be read-only and cannot access the
+// DB or channel cache: memory-backed selection holds the channel read lock.
+func GetRandomSatisfiedChannelMatching(group, model string, retry int, filters []dto.ChannelFilter, accept func(*Channel) bool) (*Channel, error) {
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters)
+		return getChannelMatching(group, model, retry, filters, accept)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
-	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	candidates := func(name string) []int {
+		ids, _ := filterCandidateIDs(group2model2channels[group][name], model, filters)
+		if accept == nil {
+			return ids
+		}
+		// ids may alias the shared cache.
+		found := make([]int, 0, len(ids))
+		for _, id := range ids {
+			if ch := channelsIDM[id]; ch != nil && accept(ch) {
+				found = append(found, id)
+			}
+		}
+		return found
+	}
+	channels := candidates(model)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		if normalizedModel != model {
+			channels = candidates(normalizedModel)
+		}
 	}
 
 	if len(channels) == 0 {

@@ -6476,6 +6476,7 @@
     "Swap Face": "Замена лица",
     "Switch account": "Сменить аккаунт",
     "Switch affinity on success": "Переключить привязку при успехе",
+    "Switch to a backup channel on 429": "При коде 429 перейти на резервный канал",
     "Switch to JSON": "Переключиться на JSON",
     "Switch to Visual": "Переключиться на визуальный режим",
     "Switch to visual editor": "Перейти к визуальному редактору",
