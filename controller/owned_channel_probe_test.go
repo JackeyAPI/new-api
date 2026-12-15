@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,7 +97,63 @@ func TestOwnedProbeProtocolsAndUntrustedResponses(t *testing.T) {
 	assert.ErrorContains(t, verifyOwnedChannel(t.Context(), &bad, []string{"k1", "k2", "k3"}), "256")
 }
 
-func TestOwnedProbeRotationChecksAllCombinationsAndDetectsConflicts(t *testing.T) {
+func TestOwnedProbeAstraAzureDeployment(t *testing.T) {
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedis })
+	channel := &model.Channel{
+		OwnerUserID:  62199,
+		Type:         constant.ChannelTypeAzure,
+		Models:       "gpt-6.2-astra",
+		BaseURL:      new("https://1.1.1.1"),
+		ModelMapping: new(`{"gpt-6.2-astra":"customer-deployment"}`),
+		Key:          "fixture-azure-key",
+		Other:        "2025-04-01-preview",
+	}
+	for _, tc := range []struct {
+		name              string
+		endpoint          constant.EndpointType
+		path, body, reply string
+	}{
+		{
+			name:  "automatic Chat",
+			path:  "/openai/deployments/customer-deployment/chat/completions",
+			body:  `{"model":"customer-deployment","messages":[{"role":"user","content":"Hi"}],"max_completion_tokens":256}`,
+			reply: probeTestChatResponse,
+		},
+		{
+			name:     "Responses",
+			endpoint: constant.EndpointTypeOpenAIResponse,
+			path:     "/openai/v1/responses",
+			body:     `{"model":"customer-deployment","input":"Hi","max_output_tokens":256}`,
+			reply:    `{"object":"response","status":"completed","output":[{"content":[{"text":"Hi"}]}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			transport := probeTestTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				defer r.Body.Close()
+				assert.Equal(t, tc.path, r.URL.Path)
+				assert.Equal(t, channel.Key, r.Header.Get("api-key"))
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.JSONEq(t, tc.body, string(body))
+				return probeTestReply(http.StatusOK, tc.reply), nil
+			})
+			if tc.endpoint == "" {
+				ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, transport)
+				require.NoError(t, verifyOwnedChannel(ctx, channel, nil))
+			} else {
+				reason := probeOwnedModel(t.Context(), &http.Client{Transport: transport}, channel, dto.ChannelSettings{}, dto.ChannelOtherSettings{}, channel.Models, channel.Key, tc.endpoint, false)
+				require.Empty(t, reason)
+			}
+			assert.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+func TestOwnedProbeRotationIsManualAndRejectsStaleTargets(t *testing.T) {
 	t.Setenv("OWNED_CHANNEL_PROBES_PER_MINUTE", "1000")
 	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", "10000")
 	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE", "10000")
@@ -123,57 +180,24 @@ func TestOwnedProbeRotationChecksAllCombinationsAndDetectsConflicts(t *testing.T
 		return nil, fmt.Errorf("unexpected")
 	}
 	require.Equal(t, 404, call(22, replace, neverCalled).Code)
-	var calls sync.Map
-	successful := func(r *http.Request) (*http.Response, error) {
-		var payload struct{ Model string }
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			return nil, err
-		}
-		if err = common.Unmarshal(data, &payload); err != nil {
-			return nil, err
-		}
-		calls.Store(r.Header.Get("Authorization")+":"+payload.Model, true)
-		return probeTestSuccess(r)
-	}
-	failed := call(21, replace, func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("Authorization") == "Bearer candidate-b" {
-			return probeTestReply(401, "candidate-b"), nil
-		}
-		return successful(r)
-	})
-	require.Contains(t, failed.Body.String(), `"success":false`)
-	assert.NotContains(t, failed.Body.String(), "candidate-b")
+	stale := call(21, strings.Replace(replace, "1.1.1.1", "8.8.8.8", 1), neverCalled)
+	require.Contains(t, stale.Body.String(), `"success":false`)
 	var key string
 	require.NoError(t, db.Model(&ch).Select("key").Scan(&key).Error)
-	assert.Equal(t, "old-key", key)
-	var once sync.Once
-	changed := call(21, replace, func(r *http.Request) (*http.Response, error) {
-		once.Do(func() { assert.NoError(t, db.Model(&ch).Update("models", "alpha,beta,gamma").Error) })
-		return successful(r)
-	})
-	require.Contains(t, changed.Body.String(), `"success":false`)
-	require.NoError(t, db.Model(&ch).Select("key").Scan(&key).Error)
-	assert.Equal(t, "old-key", key)
-	ok := call(21, replace, successful)
-	require.Contains(t, ok.Body.String(), `"success":true`, ok.Body.String())
+	require.Equal(t, "old-key", key)
+	t.Setenv("OWNED_CHANNEL_PROBES_PER_MINUTE", "1")
+	for range 2 {
+		ok := call(21, replace, neverCalled)
+		require.Contains(t, ok.Body.String(), `"success":true`)
+		require.NotContains(t, ok.Body.String(), "candidate-b")
+	}
 	require.NoError(t, db.Model(&ch).Select("key").Scan(&key).Error)
 	assert.Equal(t, "candidate-a\ncandidate-b", key)
-	for _, k := range []string{"candidate-a", "candidate-b"} {
-		for _, name := range []string{"alpha", "beta", "gamma"} {
-			_, ok := calls.Load("Bearer " + k + ":" + name)
-			assert.True(t, ok)
-		}
-	}
-	// Removing an exposed key must still work if the supplier is offline or the probe budget is exhausted.
-	t.Setenv("OWNED_CHANNEL_PROBES_PER_MINUTE", "1")
-	require.Equal(t, 429, call(21, replace, neverCalled).Code)
 	disable := fmt.Sprintf(`{"action":"disable","key_id":%q}`, ownedChannelKeyID(ch.Id, "candidate-a"))
 	require.Contains(t, call(21, disable, neverCalled).Body.String(), `"success":true`)
 	var billed int64
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("channel_id = ? AND type = ?", ch.Id, model.LogTypeConsume).Count(&billed).Error)
 	assert.Zero(t, billed)
-	t.Log("unauthorized probe rejected; one failed candidate left the old key intact; concurrent model change rejected the stale batch; all six candidates/model pairs passed before atomic replacement; exhausted test budget did not prevent emergency key disable; zero consumption records")
 
 }
 

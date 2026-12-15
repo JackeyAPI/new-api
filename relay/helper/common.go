@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -173,21 +174,7 @@ func FlushWriter(c *gin.Context) (err error) {
 	}
 
 	flusher.Flush()
-	// Gin's http.Flusher wrapper discards the underlying FlushError result.
-	// Flush wrappers first so their buffers are preserved, then surface any
-	// stored write error from an error-aware writer underneath them.
-	var writer http.ResponseWriter = c.Writer
-	for {
-		if flusher, ok := writer.(interface{ FlushError() error }); ok {
-			return flusher.FlushError()
-		}
-		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		writer = unwrapper.Unwrap()
-	}
-	return nil
+	return service.ResponseFlushError(c.Writer)
 }
 
 func requestContextDone(c *gin.Context) bool {

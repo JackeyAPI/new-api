@@ -17,7 +17,7 @@ func TestOwnedChannelRoleTransitionRejectsPreheatedRedisRelayToken(t *testing.T)
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitLogDB())
 	_, redisClient := useRateLimitMiniRedis(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.Channel{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.Channel{}, &model.SupplierGrant{}))
 	user := createMiddlewarePATUser(t, "redis-supplier", "fixture-pat")
 	original := model.Token{UserId: user.Id, Key: "redisoldtoken", UnlimitedQuota: true, ExpiredTime: -1}
 	require.NoError(t, original.Insert())

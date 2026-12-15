@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
@@ -581,7 +583,34 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if info.ChannelSetting.OwnedBaseURL != nil {
 		info.OwnedAttemptChannelID = info.ChannelId
 	}
-	resp, err := relayClient.Do(req)
+	// Trace only the connection and write boundaries, never headers or body.
+	// Hooks can run after Do returns or during transparent transport retries.
+	const (
+		connecting uint32 = 1 << iota
+		connected
+		written
+	)
+	var progress atomic.Uint32
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { progress.Or(connecting) },
+		GotConn: func(httptrace.GotConnInfo) { progress.Or(connected) },
+		WroteRequest: func(w httptrace.WroteRequestInfo) {
+			if w.Err == nil {
+				progress.Or(written)
+			} else {
+				progress.Or(connected) // partial writes are ambiguous
+			}
+		},
+	}
+	resp, err := relayClient.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	dispatched := "unknown"
+	switch steps := progress.Load(); {
+	case steps&written != 0:
+		dispatched = "sent"
+	case steps == connecting:
+		dispatched = "not_sent"
+	}
+	service.RequestPolicy(c).RecordUpstreamHTTP(resp, dispatched)
 	if err != nil {
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
@@ -596,6 +625,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if resp == nil {
 		return nil, errors.New("resp is nil")
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		service.RecordUpstreamRateLimit(c, resp.Header)
+	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
 		logger.LogDebug(c, "http transport negotiated: host=%s protocol=%s shards=%d policy=%s negotiated=%s",
@@ -604,10 +636,6 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.Shards,
 			policy.String(),
 			resp.Proto)
-	}
-
-	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
-		c.Set(common2.UpstreamRequestIdKey, upID)
 	}
 
 	// The transport closes req.Body once it has written it. Closing it here

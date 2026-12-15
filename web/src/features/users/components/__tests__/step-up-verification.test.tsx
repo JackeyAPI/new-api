@@ -27,6 +27,7 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { readSupplierGrant } from '../../api'
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
 import { UsersDeleteDialog } from '../users-delete-dialog'
@@ -293,4 +294,150 @@ it('disabling a user from the row menu binds the proof to the user and action', 
     }),
     expect.anything()
   )
+})
+
+it.each([
+  { hosts: null },
+  { hosts: undefined },
+  { hosts: [' '] },
+  { hosts: [null] },
+])(
+  'rejects a malformed supplier host list $hosts instead of treating it as unrestricted',
+  async ({ hosts }) => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { owner_user_id: 2, enabled: true, hosts } },
+    })
+    await expect(
+      readSupplierGrant(2, new AbortController().signal)
+    ).rejects.toThrow('Invalid parameters')
+  }
+)
+
+it.each(['keep hosts', 'clear hosts', 'keep empty list', 'revoke'])(
+  'binds supplier permissions to the exact owner, hosts, cap and revision on %s',
+  async (action) => {
+    const user = userEvent.setup()
+    const scope = 'admin.supplier_grant.update'
+    const grant = {
+      owner_user_id: 2,
+      groups: ['sku'],
+      hosts: action === 'keep empty list' ? [] : ['vendor.example'],
+      revision: 7,
+      enabled: true,
+      max_weight: 100,
+    }
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+    vi.spyOn(api, 'get').mockImplementation(async (path) => {
+      if (path === '/api/verify/methods') {
+        return {
+          data: {
+            success: true,
+            data: {
+              scope,
+              methods: [{ method: '2fa', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      }
+      if (path === '/api/channel/supplier-grants/2') {
+        return { data: { success: true, data: grant } }
+      }
+      return { data: { success: true, data: ['sku'] } }
+    })
+    const verify = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          method: '2fa',
+          scope,
+          proof_token: 'permission-proof',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    renderInProvider(
+      <DataTableRowActions
+        row={{ original: { ...target, role: ROLE.CHANNEL_ADMIN } } as Row<User>}
+      />
+    )
+    await user.click(screen.getByRole('button', { name: 'Open menu' }))
+    await user.click(
+      await screen.findByRole('menuitem', { name: 'Supplier permissions' })
+    )
+    const max = await screen.findByRole('spinbutton', {
+      name: 'Maximum channel weight',
+    })
+    await user.clear(max)
+    await user.type(max, '1001')
+    await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+    expect(await screen.findByRole('alert')).toBeVisible()
+    expect(verify).not.toHaveBeenCalled()
+    await user.clear(max)
+    await user.type(max, '500')
+    const hosts = screen.getByRole('textbox', {
+      name: 'Allowed upstream hosts',
+    })
+    expect(hosts).toHaveValue(grant.hosts.join('\n'))
+    expect(hosts).toHaveAccessibleDescription(
+      /Leave blank to allow all public hosts that pass security checks/
+    )
+    if (action === 'clear hosts') await user.clear(hosts)
+    if (action === 'revoke') {
+      await user.click(
+        screen.getByRole('switch', {
+          name: 'Allow self-service launch and weight changes',
+        })
+      )
+    }
+    await user.click(screen.getByRole('button', { name: 'Save permissions' }))
+    await screen.findByLabelText('Authenticator code or backup code')
+    expect(put).not.toHaveBeenCalled()
+    await completeTwoFactorVerification()
+    const value =
+      action === 'revoke'
+        ? { ...grant, enabled: false, max_weight: 0, groups: [], hosts: [] }
+        : {
+            ...grant,
+            max_weight: 500,
+            hosts: action === 'clear hosts' ? [] : grant.hosts,
+          }
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/channel/supplier-grants/2',
+        value,
+        expect.objectContaining({
+          singleUseAuthorization: true,
+          headers: { 'X-Security-Proof': 'permission-proof' },
+        })
+      )
+    )
+    expect(verify).toHaveBeenCalledWith(
+      '/api/verify',
+      expect.objectContaining({ scope, context: value }),
+      expect.anything()
+    )
+  }
+)
+
+it('does not expose supplier grants to a regular administrator', () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: ROLE.ADMIN })
+  const read = vi.spyOn(api, 'get')
+  renderInProvider(
+    <DataTableRowActions
+      row={{ original: { ...target, role: ROLE.CHANNEL_ADMIN } } as Row<User>}
+    />
+  )
+  expect(
+    screen.queryByRole('button', { name: 'Open menu' })
+  ).not.toBeInTheDocument()
+  expect(read).not.toHaveBeenCalled()
 })

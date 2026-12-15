@@ -55,6 +55,7 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   'monitor_setting.channel_test_mode': 'scheduled_all',
   'channel_affinity_setting.enabled': false,
   'channel_affinity_setting.session_mode': '',
+  'channel_affinity_setting.retry_same_channel_429': false,
   'channel_affinity_setting.switch_on_success': true,
   'channel_affinity_setting.keep_on_channel_disabled': false,
   'channel_affinity_setting.max_entries': 100000,

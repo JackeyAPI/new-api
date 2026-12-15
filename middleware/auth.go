@@ -106,6 +106,12 @@ func channelAdminSessionRoute(c *gin.Context) bool {
 		return true
 	}
 	switch path {
+	case "/api/user/access_tokens":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPost
+	case "/api/user/access_tokens/catalog", "/api/user/access_tokens/scopes":
+		return c.Request.Method == http.MethodGet
+	case "/api/user/access_tokens/:id":
+		return c.Request.Method == http.MethodPatch || c.Request.Method == http.MethodDelete
 	case "/api/audit/self":
 		return c.Request.Method == http.MethodGet
 	case "/api/oauth/email/bind", "/api/oauth/email/bind/start", "/api/oauth/email/bind/resend":
@@ -168,6 +174,65 @@ func AdminAuth() func(c *gin.Context) {
 func RootAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleRootUser)
+	}
+}
+
+// SupplierAuth belongs exclusively to the supplier host's separate router.
+// The dashboard deliberately rejects these same PATs. No dashboard session,
+// legacy token, or higher-ranked platform credential substitutes for one.
+func SupplierAuth(scope string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		raw, ok := authorizationToken(c.GetHeader("Authorization"))
+		if !ok || len(c.Request.Header.Values("Authorization")) != 1 || !strings.HasPrefix(raw, model.AccessTokenPrefix) {
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
+			return
+		}
+		ref := model.AccessTokenFingerprint(raw)
+		token, err := model.FindUserAccessTokenByHash(ref)
+		if err != nil {
+			writeDashboardAuthError(c, err)
+			return
+		}
+		if token == nil || token.UserId <= 0 {
+			writeDashboardAuthError(c, service.ErrAuthTokenInvalid)
+			return
+		}
+		// These are control-plane operations. Read the current role/status
+		// from the primary database so stale caches cannot extend a grant.
+		owner, err := model.GetUserById(token.UserId, false)
+		if err != nil {
+			writeDashboardAuthError(c, err)
+			return
+		}
+		user := owner.ToBaseUser()
+		if _, started := c.Get(accessTokenAuditContextKey); !started {
+			beginAccessTokenAudit(c, user, ref)
+			defer finishAccessTokenAudit(c)
+		}
+		now := common.GetTimestamp()
+		if token.Expired(now) {
+			setAccessTokenAuditParam(c, "failure_reason", "expired")
+			writeDashboardAuthError(c, model.ErrAccessTokenExpired)
+			return
+		}
+		ids := c.Request.Header.Values("New-Api-User")
+		reason := ""
+		switch {
+		case user.Status != common.UserStatusEnabled || user.Role != common.RoleChannelAdminUser || !validUserInfo(user.Username, user.Role):
+			reason = "supplier_required"
+		case len(ids) > 1 || len(ids) == 1 && ids[0] != strconv.Itoa(user.Id):
+			reason = "user_mismatch"
+		case !token.ValidSupplierGrant(now) || !service.AccessTokenScopeGranted(token.GetScopes(), scope):
+			reason = "scope_denied"
+		}
+		if reason != "" {
+			setAccessTokenAuditParam(c, "failure_reason", reason)
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		setDashboardAuthContext(c, user, service.AuthIdentity{UserID: user.Id, UserAuthVersion: user.AuthVersion}, true)
+		setAccessTokenContext(c, &accessTokenLookup{token: token, user: user, ref: ref})
+		c.Next()
 	}
 }
 
@@ -255,7 +320,8 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 	if lookup.user == nil {
 		return nil, service.AuthIdentity{}, dashboardCredentialUnmatched, nil
 	}
-	if lookup.user.Role == common.RoleChannelAdminUser {
+	if lookup.user.Role == common.RoleChannelAdminUser || lookup.token.HasSupplierScope() {
+		setAccessTokenAuditParam(c, "failure_reason", "supplier_token_not_allowed")
 		return nil, service.AuthIdentity{}, dashboardCredentialPAT, service.ErrAuthTokenInvalid
 	}
 	return lookup.user, service.AuthIdentity{UserID: lookup.user.Id, UserAuthVersion: lookup.user.AuthVersion}, dashboardCredentialPAT, nil

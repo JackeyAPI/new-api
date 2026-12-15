@@ -12,9 +12,14 @@ import (
 )
 
 // OwnedChannelTransaction serializes supplier actions with account suspension and
-// database writers. Lock the owner before the channel, including when creating
-// the first channel, so the per-owner limit also holds across web nodes.
+// database writers. Lock the owner before the channel, including at creation.
 func OwnedChannelTransaction(ctx context.Context, ownerID, channelID int, change func(*gorm.DB, *Channel) error) error {
+	return AuthorizedChannelTransaction(ctx, ownerID, channelID, nil, change)
+}
+
+// AuthorizedChannelTransaction lets a privileged writer revalidate and lock
+// its actor before locking the channel, in the same order as weight changes.
+func AuthorizedChannelTransaction(ctx context.Context, ownerID, channelID int, authorize func(*gorm.DB) error, change func(*gorm.DB, *Channel) error) error {
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) && ownerID > 0 {
 		ownerLock := sqliteChannelKeyLock(-ownerID)
 		ownerLock.Lock()
@@ -31,6 +36,11 @@ func OwnedChannelTransaction(ctx context.Context, ownerID, channelID int, change
 		}
 	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if authorize != nil {
+			if err := authorize(tx); err != nil {
+				return err
+			}
+		}
 		if ownerID > 0 {
 			var owner User
 			if err := lockForUpdate(tx).Select("id", "role", "status").Take(&owner, ownerID).Error; err != nil {
@@ -51,6 +61,29 @@ func OwnedChannelTransaction(ctx context.Context, ownerID, channelID int, change
 			}
 		}
 		return change(tx, &channel)
+	})
+}
+
+// OwnedChannelBatchTransaction checks every target under the same owner lock
+// before allowing any writes. A missing and a foreign row look identical.
+func OwnedChannelBatchTransaction(ctx context.Context, owner int, ids []int, change func(*gorm.DB, []Channel) error) error {
+	if owner <= 0 || len(ids) == 0 || len(ids) > 256 {
+		return gorm.ErrRecordNotFound
+	}
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	if ids[0] <= 0 || len(slices.Compact(ids)) != len(ids) {
+		return gorm.ErrRecordNotFound
+	}
+	return OwnedChannelTransaction(ctx, owner, 0, func(tx *gorm.DB, _ *Channel) error {
+		var rows []Channel
+		if err := lockForUpdate(tx).Where("owner_user_id = ? AND id IN ?", owner, ids).Order("id").Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) != len(ids) {
+			return gorm.ErrRecordNotFound
+		}
+		return change(tx, rows)
 	})
 }
 

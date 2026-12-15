@@ -39,6 +39,18 @@ func joinPaths(absolutePath, relativePath string) string {
 }
 
 func registerChannelRoutes(apiRouter *gin.RouterGroup) {
+	// Register separately so the admin and root guards do not run (and audit)
+	// the same request twice. No delegated channel permission grants this API.
+	grants := apiRouter.Group("/channel/supplier-grants", middleware.RootAuth(), middleware.DisableCache())
+	grants.GET("/:id", controller.GetSupplierGrant)
+	grants.PUT("/:id", middleware.CriticalRateLimit(), controller.PutSupplierGrant)
+
+	weights := apiRouter.Group("/channel/weights", middleware.RootAuth(), middleware.DisableCache())
+	apiRouter.POST("/channel/sku-5648/automation-clear/:id", middleware.RootAuth(), middleware.DisableCache(), controller.ClearChannelAutomation)
+	weights.GET("", controller.GetChannelWeights)
+	weights.POST("/preview", controller.ChangeChannelWeights(true))
+	weights.POST("/apply", controller.ChangeChannelWeights(false))
+
 	channelRoute := apiRouter.Group("/channel")
 	channelRoute.Use(middleware.AdminAuth())
 
@@ -69,10 +81,14 @@ func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
 		c.Next()
 	})
 	ownedChannels.Use(middleware.OwnedChannelWriteBodyLimit())
+	ownedChannels.GET("/grant", controller.GetMySupplierGrant)
+	ownedChannels.POST("/:id/route-preview", controller.PreviewSupplierRoute)
+	ownedChannels.POST("/:id/route", middleware.UserCriticalRateLimit("owned-channel-config"), controller.SetSupplierRoute)
 	ownedChannels.GET("/", controller.GetOwnedChannels)
 	ownedChannels.GET("/default_base_urls", controller.GetOwnedChannelDefaultBaseURLs)
 	ownedChannels.POST("/", middleware.UserCriticalRateLimit("owned-channel-create"), controller.CreateOwnedChannel)
 	ownedChannels.POST("/fetch_models", controller.FetchOwnedChannelModels)
+	ownedChannels.DELETE("/:id", middleware.UserCriticalRateLimit("owned-channel-delete"), controller.SupplierDeleteChannel)
 	ownedChannels.PATCH("/:id", middleware.UserCriticalRateLimit("owned-channel-config"), controller.UpdateOwnedChannel)
 	ownedChannels.POST("/:id/status", middleware.UserCriticalRateLimit("owned-channel-status"), controller.SetOwnedChannelStatus)
 	ownedChannels.GET("/:id/statement", middleware.OwnedChannelStatementRateLimit(), controller.GetOwnedChannelStatement)
@@ -84,6 +100,8 @@ func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
 }
 
 var channelPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/sku-5648/automation", permission: authz.ChannelRead, handler: controller.GetChannelAutomation},
+	{method: http.MethodPost, path: "/sku-5648/automation/:id", permission: authz.ChannelWrite, handler: controller.ApplyChannelAutomation},
 	{method: http.MethodGet, path: "/priority/order", permission: authz.ChannelRead, handler: controller.GetChannelPriorityOrder},
 	{method: http.MethodPost, path: "/priority/reorder", permission: authz.ChannelWrite, handler: controller.ReorderChannelPriority},
 	{method: http.MethodGet, path: "/", permission: authz.ChannelRead, handler: controller.GetAllChannels},
@@ -92,6 +110,10 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/default_base_urls", permission: authz.ChannelRead, handler: controller.GetChannelDefaultBaseURLs},
 	{method: http.MethodGet, path: "/models_enabled", permission: authz.ChannelRead, handler: controller.EnabledListModels},
 	{method: http.MethodGet, path: "/ops", permission: authz.ChannelRead, handler: controller.GetChannelOps},
+	{method: http.MethodGet, path: "/sku-5648/routing-adjustment", permission: authz.ChannelWrite, handler: controller.GetSKURoutingAdjustment},
+	{method: http.MethodPost, path: "/sku-5648/routing-adjustment/:id", permission: authz.ChannelWrite, handler: controller.AdjustSKURoutingChannel},
+	{method: http.MethodGet, path: "/sku-5648/recovery", permission: authz.ChannelWrite, handler: controller.GetSKUChannelRecovery},
+	{method: http.MethodPost, path: "/sku-5648/recovery/:id", permission: authz.ChannelWrite, handler: controller.ApplySKUChannelRecovery},
 	{method: http.MethodGet, path: "/:id", permission: authz.ChannelRead, handler: controller.GetChannel},
 	{method: http.MethodGet, path: "/test", permission: authz.ChannelOperate, handler: controller.TestAllChannels},
 	{method: http.MethodGet, path: "/test/:id", permission: authz.ChannelOperate, handler: controller.TestChannel},

@@ -37,6 +37,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Profile } from '@/features/profile'
 import type { UserProfile } from '@/features/profile/types'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { Security } from '../index'
@@ -61,7 +62,10 @@ const profile: UserProfile = {
   }),
 }
 
+let currentProfile: UserProfile
+
 beforeEach(() => {
+  currentProfile = profile
   vi.stubGlobal('localStorage', {
     getItem: () => null,
     setItem: () => undefined,
@@ -84,7 +88,7 @@ beforeEach(() => {
       }
     }
     if (url === '/api/user/self') {
-      return { data: { success: true, data: profile } }
+      return { data: { success: true, data: currentProfile } }
     }
     if (url === '/api/user/passkey') {
       return { data: { success: true, data: { enabled: false } } }
@@ -156,6 +160,19 @@ async function renderPage(path = '/security') {
 }
 
 describe('security page migration', () => {
+  it('shows the supplier endpoint and user ID only for a channel administrator', async () => {
+    currentProfile = { ...profile, id: 71, role: ROLE.CHANNEL_ADMIN }
+    useAuthStore.getState().auth.setUser(currentProfile)
+    await renderPage()
+    expect(await screen.findByText('Supplier access tokens')).toBeVisible()
+    expect(screen.getByText('https://supplier.jackey.ai')).toBeVisible()
+    expect(screen.getByText('71')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Copy base URL' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Copy user ID' })).toBeEnabled()
+    expect(screen.queryByText('Account Bindings')).not.toBeInTheDocument()
+    expect(screen.queryByText('Account Actions')).not.toBeInTheDocument()
+  })
+
   it('places account management on the left and verification and privacy on the right', async () => {
     await renderPage()
     const login = await screen.findByRole('region', {
@@ -192,6 +209,9 @@ describe('security page migration', () => {
     )
     const access = screen.getByRole('region', { name: 'Sessions & Access' })
     expect(within(access).getByText('Access tokens')).toBeVisible()
+    expect(
+      within(access).queryByText('https://supplier.jackey.ai')
+    ).not.toBeInTheDocument()
     expect(
       await within(access).findByText('No active login sessions')
     ).toBeVisible()

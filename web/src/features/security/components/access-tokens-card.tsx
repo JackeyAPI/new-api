@@ -21,6 +21,7 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton } from '@/components/copy-button'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
@@ -49,12 +50,41 @@ import { toIntlLocale } from '@/i18n/languages'
 
 import type { AccessTokenItem as AccessToken } from '../api'
 import { useAccessTokens } from '../hooks/use-access-tokens'
+import { supplierTokenCatalog } from '../lib/access-token-catalog'
 import { AccessTokenItem } from './access-token-item'
 import { AccessTokenCreateDialog } from './dialogs/access-token-create-dialog'
 import { AccessTokenDialog } from './dialogs/access-token-dialog'
 import { AccessTokenEditDialog } from './dialogs/access-token-edit-dialog'
 
-export function AccessTokensCard() {
+const supplierBaseUrl = 'https://supplier.jackey.ai'
+
+function SupplierConnection(props: { id: number }) {
+  const { t } = useTranslation()
+  return (
+    <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-sm'>
+      <div className='flex min-w-0 flex-wrap items-center gap-2'>
+        <span className='text-muted-foreground'>{t('Base URL')}</span>
+        <code className='break-all'>{supplierBaseUrl}</code>
+        <CopyButton
+          value={supplierBaseUrl}
+          size='sm'
+          tooltip={t('Copy base URL')}
+        />
+      </div>
+      <div className='flex items-center gap-2'>
+        <span className='text-muted-foreground'>{t('User ID')}</span>
+        <code>{props.id}</code>
+        <CopyButton
+          value={String(props.id)}
+          size='sm'
+          tooltip={t('Copy user ID')}
+        />
+      </div>
+    </div>
+  )
+}
+
+export function AccessTokensCard(props: { supplierId?: number }) {
   const { t, i18n } = useTranslation()
   const access = useAccessTokens()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -75,7 +105,14 @@ export function AccessTokensCard() {
   const [editTarget, setEditTarget] = useState<AccessToken | null>(null)
   // undefined shows every access record; a token ref opens the viewer on it.
   const [records, setRecords] = useState<{ tokenRef?: string } | null>(null)
-  const catalog = access.catalog.data
+  const supplier = props.supplierId !== undefined
+  const catalog = useMemo(
+    () =>
+      supplier
+        ? supplierTokenCatalog(access.catalog.data)
+        : access.catalog.data,
+    [supplier, access.catalog.data]
+  )
   const list = access.list.data
   const resourceLabels = useMemo(
     () =>
@@ -88,7 +125,11 @@ export function AccessTokensCard() {
       ),
     [catalog]
   )
-  const atLimit = !!list && !!catalog && list.items.length >= catalog.max_tokens
+  const atLimit =
+    !!list &&
+    !!catalog &&
+    (!supplier || catalog.max_tokens > 0) &&
+    list.items.length >= catalog.max_tokens
   const now = Date.now()
 
   const confirmRevoke = async () => {
@@ -117,7 +158,7 @@ export function AccessTokensCard() {
       </div>
     )
   } else {
-    const legacy = list.legacy
+    const legacy = supplier ? null : list.legacy
     content = (
       <div className='space-y-3'>
         {legacy && (
@@ -207,11 +248,17 @@ export function AccessTokensCard() {
     <>
       <Card data-card-hover='false'>
         <CardHeader>
-          <CardTitle>{t('Access tokens')}</CardTitle>
+          <CardTitle>
+            {supplier ? t('Supplier access tokens') : t('Access tokens')}
+          </CardTitle>
           <CardDescription>
-            {t(
-              'Use access tokens to call the dashboard API from scripts. Each token only has the permissions you select.'
-            )}
+            {supplier
+              ? t(
+                  'Use this base URL in your New API client. Select View and Edit to upload channels and check their status.'
+                )
+              : t(
+                  'Use access tokens to call the dashboard API from scripts. Each token only has the permissions you select.'
+                )}
           </CardDescription>
           <CardAction className='flex flex-wrap justify-end gap-2'>
             <Button size='sm' variant='outline' onClick={() => setRecords({})}>
@@ -219,7 +266,9 @@ export function AccessTokensCard() {
             </Button>
             <Button
               size='sm'
-              disabled={!catalog || atLimit || access.pending}
+              disabled={
+                !catalog || atLimit || access.pending || (supplier && !list)
+              }
               onClick={() => setCreateOpen(true)}
             >
               <Plus data-icon='inline-start' />
@@ -228,6 +277,25 @@ export function AccessTokensCard() {
           </CardAction>
         </CardHeader>
         <CardContent className='space-y-2'>
+          {props.supplierId !== undefined && (
+            <>
+              <SupplierConnection id={props.supplierId} />
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Create a second token to rotate credentials. Switch your client to it before revoking the old token.'
+                )}
+              </p>
+              {list && !access.catalog.isPending && !catalog && (
+                <div role='alert'>
+                  <ErrorState
+                    className='min-h-24'
+                    title={t('Failed to load access tokens')}
+                    onRetry={() => void access.catalog.refetch()}
+                  />
+                </div>
+              )}
+            </>
+          )}
           {atLimit && catalog && (
             <p className='text-muted-foreground text-xs'>
               {t('You can create up to {{count}} access tokens', {
@@ -240,6 +308,7 @@ export function AccessTokensCard() {
       </Card>
       {catalog && (
         <AccessTokenCreateDialog
+          supplier={supplier}
           open={createOpen}
           hidden={access.showVerification}
           catalog={catalog}

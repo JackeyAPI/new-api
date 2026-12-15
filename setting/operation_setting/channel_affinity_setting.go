@@ -36,6 +36,7 @@ type ChannelAffinitySetting struct {
 	SessionMode           string                `json:"session_mode"`
 	SwitchOnSuccess       bool                  `json:"switch_on_success"`
 	KeepOnChannelDisabled bool                  `json:"keep_on_channel_disabled"`
+	RetrySameChannel429   bool                  `json:"retry_same_channel_429"`
 	MaxEntries            int                   `json:"max_entries"`
 	DefaultTTLSeconds     int                   `json:"default_ttl_seconds"`
 	Rules                 []ChannelAffinityRule `json:"rules"`

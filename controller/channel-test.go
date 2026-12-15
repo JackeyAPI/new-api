@@ -38,9 +38,10 @@ import (
 )
 
 type testResult struct {
-	context     *gin.Context
-	localErr    error
-	newAPIError *types.NewAPIError
+	context        *gin.Context
+	localErr       error
+	newAPIError    *types.NewAPIError
+	upstreamStatus int
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -100,6 +101,10 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	return testChannelWithCompletionCheck(ctx, channel, testUserID, testModel, endpointType, isStream, false)
+}
+
+func testChannelWithCompletionCheck(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream, requireCompleted bool) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -501,9 +506,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 				err,
 			))
 			return testResult{
-				context:     c,
-				localErr:    err,
-				newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
+				context:        c,
+				localErr:       err,
+				newAPIError:    types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
+				upstreamStatus: httpResp.StatusCode,
 			}
 		}
 	}
@@ -524,7 +530,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 	result := w.Result()
-	respBody, err := readTestResponseBody(result.Body, isStream)
+	respBody, err := readTestResponseBody(result.Body, isStream, requireCompleted)
 	if err != nil {
 		return testResult{
 			context:     c,
@@ -532,7 +538,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError),
 		}
 	}
-	if bodyErr := validateTestResponseBody(respBody, isStream); bodyErr != nil {
+	logBody := respBody
+	if isStream {
+		logBody = respBody[:min(len(respBody), maxStreamTestLogBytes)]
+	}
+	if bodyErr := validateTestResponseBody(logBody, isStream); bodyErr != nil {
 		return testResult{
 			context:     c,
 			localErr:    bodyErr,
@@ -559,7 +569,20 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		Group:            info.UsingGroup,
 		Other:            other,
 	})
-	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
+	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(logBody)))
+	if requireCompleted {
+		bodyErr := validateAstraTestCompletion(respBody)
+		if bodyErr == nil && (info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd()) {
+			bodyErr = errors.New("Astra Responses test stream had a transport error")
+		}
+		if bodyErr != nil {
+			return testResult{
+				context:     c,
+				localErr:    bodyErr,
+				newAPIError: types.NewOpenAIError(bodyErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
+			}
+		}
+	}
 	return testResult{
 		context:     c,
 		localErr:    nil,
@@ -639,11 +662,18 @@ func coerceTestUsage(usageAny any, isStream bool, estimatePromptTokens int) (*dt
 	}
 }
 
-func readTestResponseBody(body io.ReadCloser, isStream bool) ([]byte, error) {
+const (
+	maxStreamTestLogBytes = 8 << 10
+	maxAstraTestBodyBytes = 512 << 10
+)
+
+func readTestResponseBody(body io.ReadCloser, isStream, requireCompleted bool) ([]byte, error) {
 	defer func() { _ = body.Close() }()
-	const maxStreamLogBytes = 8 << 10
+	if requireCompleted {
+		return io.ReadAll(io.LimitReader(body, maxAstraTestBodyBytes+1))
+	}
 	if isStream {
-		return io.ReadAll(io.LimitReader(body, maxStreamLogBytes))
+		return io.ReadAll(io.LimitReader(body, maxStreamTestLogBytes))
 	}
 	return io.ReadAll(body)
 }
@@ -709,6 +739,79 @@ func validateTestResponseBody(respBody []byte, isStream bool) error {
 	return nil
 }
 
+func validateAstraTestCompletion(body []byte) error {
+	if len(body) > maxAstraTestBodyBytes {
+		return errors.New("Astra Responses stream exceeded the test limit")
+	}
+	completed, visibleOutput, done := false, false, false
+	for line := range bytes.SplitSeq(body, []byte{'\n'}) {
+		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		data = bytes.TrimSpace(data)
+		if !ok || len(data) == 0 {
+			continue
+		}
+		if bytes.Equal(data, []byte("[DONE]")) {
+			done = true
+			continue
+		}
+		var event dto.ResponsesStreamResponse
+		if done || common.Unmarshal(data, &event) != nil || event.Type == "" {
+			return errors.New("invalid Astra Responses test stream event")
+		}
+		status := ""
+		if event.Response != nil {
+			_ = common.Unmarshal(event.Response.Status, &status)
+		}
+		if (len(event.Error) > 0 && !bytes.Equal(event.Error, []byte("null"))) ||
+			(event.Response != nil && event.Response.Error != nil) ||
+			event.Type == "error" || event.Type == "response.error" || event.Type == "response.failed" || status == "failed" {
+			code := event.Code
+			if event.Response != nil {
+				if upstream := event.Response.GetOpenAIError(); upstream != nil && upstream.Code != nil {
+					code = fmt.Sprint(upstream.Code)
+				}
+			}
+			if code == "" && len(event.Error) > 0 {
+				code = ojson.GetBytes(event.Error, "code").String()
+			}
+			if code = relaycommon.StreamDiagnosticToken(code); code != "" {
+				return fmt.Errorf("Astra Responses stream failed: %s", code)
+			}
+			return errors.New("Astra Responses stream failed")
+		}
+		if event.Type == "response.incomplete" || event.Type == "response.cancelled" ||
+			event.Type == "response.canceled" || status == "incomplete" || status == "cancelled" || status == "canceled" {
+			return errors.New("Astra Responses stream did not complete")
+		}
+		if completed {
+			return errors.New("Astra Responses stream contained data after completion")
+		}
+		switch event.Type {
+		case "response.output_text.delta":
+			visibleOutput = visibleOutput || strings.TrimSpace(event.Delta) != ""
+		case "response.output_text.done":
+			visibleOutput = visibleOutput || (event.Text != nil && strings.TrimSpace(*event.Text) != "")
+		case "response.completed":
+			if event.Response == nil || status != "completed" || event.Response.IncompleteDetails != nil {
+				return errors.New("Astra Responses completion lacks a completed response")
+			}
+			completed = true
+			for _, item := range event.Response.Output {
+				if item.Type != "message" || item.Role != "assistant" {
+					continue
+				}
+				for _, part := range item.Content {
+					visibleOutput = visibleOutput || (part.Type == "output_text" && strings.TrimSpace(part.Text) != "")
+				}
+			}
+		}
+	}
+	if !completed || !visibleOutput {
+		return errors.New("Astra Responses stream lacked a completed response with visible text")
+	}
+	return nil
+}
+
 func shouldUseStreamForAutomaticChannelTest(channel *model.Channel) bool {
 	return channel != nil && channel.Type == constant.ChannelTypeCodex
 }
@@ -742,9 +845,20 @@ func detectErrorMessageFromJSONBytes(jsonBytes []byte) string {
 	return message
 }
 
+const astraTestOutputLimit uint = 256
+
 func buildTestRequest(model string, endpointType string, channel *model.Channel, isStream bool) dto.Request {
 	testResponsesInput := json.RawMessage(`[{"role":"user","content":"hi"}]`)
-
+	isGPT62Astra := dto.IsOpenAIGPT62AstraModel(model)
+	if !isGPT62Astra && channel != nil {
+		// The probe must choose its cap before the relay takes the billing
+		// snapshot. The relay still validates and applies the channel mapping.
+		var mapping map[string]string
+		if encoded := channel.GetModelMapping(); encoded != "" && common.UnmarshalJsonStr(encoded, &mapping) == nil {
+			mappedModel, _, err := helper.ResolveChannelModel(mapping, model)
+			isGPT62Astra = err == nil && dto.IsOpenAIGPT62AstraModel(mappedModel)
+		}
+	}
 	// 根据端点类型构建不同的测试请求
 	if endpointType != "" {
 		switch constant.EndpointType(endpointType) {
@@ -772,11 +886,15 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 			}
 		case constant.EndpointTypeOpenAIResponse:
 			// 返回 OpenAIResponsesRequest
-			return &dto.OpenAIResponsesRequest{
+			req := &dto.OpenAIResponsesRequest{
 				Model:  model,
-				Input:  json.RawMessage(`[{"role":"user","content":"hi"}]`),
+				Input:  testResponsesInput,
 				Stream: lo.ToPtr(isStream),
 			}
+			if isGPT62Astra {
+				req.MaxOutputTokens = lo.ToPtr(astraTestOutputLimit)
+			}
+			return req
 		case constant.EndpointTypeOpenAIResponseCompact:
 			// 返回 OpenAIResponsesCompactionRequest
 			return &dto.OpenAIResponsesCompactionRequest{
@@ -818,6 +936,10 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 					},
 				},
 				MaxTokens: lo.ToPtr(uint(16)),
+			}
+			if isGPT62Astra {
+				req.MaxTokens = nil
+				req.MaxCompletionTokens = lo.ToPtr(astraTestOutputLimit)
 			}
 			if isStream {
 				req.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
@@ -871,7 +993,9 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 		testRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
 	}
 
-	if dto.IsOpenAIReasoningOModel(model) {
+	if isGPT62Astra {
+		testRequest.MaxCompletionTokens = lo.ToPtr(astraTestOutputLimit)
+	} else if dto.IsOpenAIReasoningOModel(model) {
 		testRequest.MaxCompletionTokens = lo.ToPtr(uint(16))
 	} else if strings.Contains(model, "thinking") {
 		if !strings.Contains(model, "claude") {
@@ -886,10 +1010,40 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 	return testRequest
 }
 
+// Check the caller's explicit mode before applying any channel model fallback.
+// Omitting require_completed or setting it to false keeps the ordinary probe.
+func parseChannelTestCompletion(c *gin.Context) (strict, valid bool) {
+	values, present := c.GetQueryArray("require_completed")
+	if !present {
+		return false, true
+	}
+	if len(values) != 1 {
+		return false, false
+	}
+	switch values[0] {
+	case "false":
+		return false, true
+	case "true":
+		return true, c.Query("model") == "gpt-6.2-astra" &&
+			c.Query("endpoint_type") == string(constant.EndpointTypeOpenAIResponse) &&
+			c.Query("stream") == "true"
+	default:
+		return false, false
+	}
+}
+
 func TestChannel(c *gin.Context) {
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	testModel := c.Query("model")
+	endpointType := c.Query("endpoint_type")
+	isStream, _ := strconv.ParseBool(c.Query("stream"))
+	requireCompleted, valid := parseChannelTestCompletion(c)
+	if !valid {
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	channel, err := model.CacheGetChannel(channelId)
@@ -905,9 +1059,6 @@ func TestChannel(c *gin.Context) {
 	//		go func() { _ = channel.SaveChannelInfo() }()
 	//	}
 	//}()
-	testModel := c.Query("model")
-	endpointType := c.Query("endpoint_type")
-	isStream, _ := strconv.ParseBool(c.Query("stream"))
 	testUserID, err := resolveChannelTestUserID(c)
 	if err != nil {
 		common.ApiError(c, err)
@@ -918,7 +1069,7 @@ func TestChannel(c *gin.Context) {
 	if c.Request != nil {
 		requestCtx = c.Request.Context()
 	}
-	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
+	result := testChannelWithCompletionCheck(requestCtx, channel, testUserID, testModel, endpointType, isStream, requireCompleted)
 	if result.localErr != nil {
 		resp := gin.H{
 			"success": false,
@@ -927,6 +1078,9 @@ func TestChannel(c *gin.Context) {
 		}
 		if result.newAPIError != nil {
 			resp["error_code"] = result.newAPIError.GetErrorCode()
+		}
+		if requireCompleted && result.upstreamStatus != 0 {
+			resp["upstream_status"] = result.upstreamStatus
 		}
 		c.JSON(http.StatusOK, resp)
 		return
@@ -944,11 +1098,15 @@ func TestChannel(c *gin.Context) {
 		})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"success": true,
 		"message": "",
 		"time":    consumedTime,
-	})
+	}
+	if requireCompleted {
+		resp["completed"] = true
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // channelTestSummary records the outcome of one channel test cycle so the

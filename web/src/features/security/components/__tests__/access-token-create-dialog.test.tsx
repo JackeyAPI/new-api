@@ -29,6 +29,7 @@ import { Toaster, toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api, type ApiRequestConfig } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import type {
@@ -36,6 +37,7 @@ import type {
   AccessTokenInput,
   AccessTokenList,
 } from '../../api'
+import { limitedAccessTokenSchema } from '../../lib/access-token-schema'
 import { AccessTokensCard } from '../access-tokens-card'
 
 const personalGroup: AccessTokenCatalog['groups'][number] = {
@@ -160,17 +162,55 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
-function renderCard() {
+function renderCard(supplierId?: number) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <AccessTokensCard />
+      <AccessTokensCard supplierId={supplierId} />
       <Toaster />
     </QueryClientProvider>
   )
   return client
+}
+
+function renderSupplier() {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 77, username: 'supplier', role: ROLE.CHANNEL_ADMIN })
+  catalog = {
+    max_tokens: 0,
+    default_expiry_days: 30,
+    // Other resources must stay hidden even with stale client data.
+    groups: [
+      {
+        group: 'personal',
+        resources: [
+          {
+            resource: 'owned_channel',
+            label_key: 'Supplier channels',
+            actions: [
+              {
+                action: 'read',
+                label_key: 'View',
+                description_key: 'View your own channels and their status.',
+              },
+              {
+                action: 'write',
+                label_key: 'Edit',
+                description_key:
+                  'Manage and test your own channels without changing group, priority or weight.',
+              },
+            ],
+          },
+          ...personalGroup.resources,
+        ],
+      },
+      adminGroup,
+    ],
+  }
+  return renderCard(77)
 }
 
 async function openCreate(user: ReturnType<typeof userEvent.setup>) {
@@ -183,6 +223,168 @@ async function openCreate(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('create access token dialog', () => {
+  it('blocks supplier token creation until a supplier catalog is available', async () => {
+    renderCard(77)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to load access tokens'
+    )
+    expect(
+      screen.getByRole('button', { name: 'Create access token' })
+    ).toBeDisabled()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('requires verification for supplier scopes, allows a non-expiring token and shows the credential once', async () => {
+    const token = 'nap_supplier-fixture'
+    vi.mocked(api.post).mockImplementation(async (url, data) => {
+      if (url === '/api/verify') {
+        return passwordProof((data as { scope: string }).scope)
+      }
+      if (url !== '/api/user/access_tokens') {
+        throw new Error(`Unexpected POST ${url}`)
+      }
+      return { data: { success: true, data: { token, item: {} } } }
+    })
+    const client = renderSupplier()
+    const user = userEvent.setup()
+    const dialog = await openCreate(user)
+    for (const text of ['API keys', 'Channels']) {
+      expect(within(dialog).queryByText(text)).not.toBeInTheDocument()
+    }
+    await user.type(within(dialog).getByLabelText('Token name'), 'uploader')
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Never expires' })
+    )
+    const read = permission(dialog, 'Supplier channels', 'View')
+    const write = permission(dialog, 'Supplier channels', 'Edit')
+    await user.click(write)
+    expect(read).toHaveAttribute('aria-pressed', 'false')
+    expect(write).toHaveAttribute('aria-pressed', 'true')
+    await user.click(read)
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create access token' })
+    )
+    expect(postCalls('/api/user/access_tokens')).toHaveLength(0)
+    await verifyPassword(user)
+    expect(await screen.findByDisplayValue(token)).toBeVisible()
+    const [[, input]] = postCalls('/api/user/access_tokens')
+    const body = input as AccessTokenInput
+    expect(body.scopes).toEqual(['owned_channel:read', 'owned_channel:write'])
+    expect(body.expires_at).toBe(0)
+    expect(postCalls('/api/verify')[0][1]).toMatchObject({
+      scope: 'access_token.generate',
+      context: { scopes: body.scopes, expires_at: body.expires_at },
+    })
+    await user.keyboard('{Escape}')
+    await waitFor(() =>
+      expect(screen.queryByDisplayValue(token)).not.toBeInTheDocument()
+    )
+    expect(
+      JSON.stringify(
+        client
+          .getQueryCache()
+          .getAll()
+          .map((entry) => entry.state.data)
+      )
+    ).not.toContain(token)
+  })
+
+  it('allows a future short-lived supplier token and keeps the one hour minimum for ordinary accounts', () => {
+    const short = {
+      name: 'one job',
+      permissions: { owned_channel: { read: true } },
+      expiry: 'custom',
+      customExpiresAt: new Date(Date.now() + 600000),
+    }
+    const supplier = limitedAccessTokenSchema(undefined, true)
+    expect(supplier.safeParse(short).success).toBe(true)
+    expect(
+      supplier.safeParse({
+        ...short,
+        customExpiresAt: new Date(Date.now() - 1000),
+      }).success
+    ).toBe(false)
+    expect(limitedAccessTokenSchema().safeParse(short).success).toBe(false)
+  })
+
+  it('respects a configured expiry ceiling on custom dates and forbidden presets', () => {
+    const schema = limitedAccessTokenSchema(90)
+    const input = {
+      name: 'uploader',
+      permissions: { owned_channel: { read: true } },
+    }
+    for (const expiry of ['never', '180d', '1y']) {
+      expect(schema.safeParse({ ...input, expiry }).success).toBe(false)
+    }
+    const custom = (days: number) =>
+      schema.safeParse({
+        ...input,
+        expiry: 'custom',
+        customExpiresAt: new Date(Date.now() + days * 86400000),
+      })
+    expect(custom(90).success).toBe(true)
+    expect(custom(91).success).toBe(false)
+  })
+
+  it('supports rotation, permits more than two supplier tokens and verifies revocation of the old token', async () => {
+    const item = {
+      id: 1,
+      name: 'original',
+      token_hint: 'mock',
+      token_ref: 'c'.repeat(64),
+      scopes: ['owned_channel:read'],
+      expires_at: Math.floor(Date.now() / 1000) + 86400,
+      created_at: 1,
+      last_used_ip: '',
+      last_used_at: 0,
+    }
+    list.items = [item]
+    renderSupplier()
+    expect(await screen.findByText('original')).toBeVisible()
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Create access token' })
+      ).toBeEnabled()
+    )
+    cleanup()
+    list.items = [
+      item,
+      { ...item, id: 2, name: 'replacement', token_ref: 'd'.repeat(64) },
+    ]
+    renderSupplier()
+    expect(await screen.findByText('replacement')).toBeVisible()
+    expect(screen.queryByText(/You can create up to/)).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Create access token' })
+    ).toBeEnabled()
+    vi.spyOn(api, 'delete').mockImplementation(async () => {
+      list = { items: list.items.slice(1), legacy: null }
+      return { data: { success: true, data: null } }
+    })
+    const user = userEvent.setup()
+    await user.click(screen.getAllByRole('button', { name: 'Open menu' })[0])
+    await user.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
+    const confirmation = await screen.findByRole('alertdialog')
+    await user.click(
+      within(confirmation).getByRole('button', { name: 'Revoke' })
+    )
+    expect(api.delete).not.toHaveBeenCalled()
+    await verifyPassword(user)
+    await waitFor(() =>
+      expect(api.delete).toHaveBeenCalledWith(
+        '/api/user/access_tokens/1',
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'one-use-proof-1' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    await waitFor(() =>
+      expect(screen.queryByText('original')).not.toBeInTheDocument()
+    )
+    expect(screen.getByText('replacement')).toBeVisible()
+  })
+
   it('requires at least one permission before asking for verification', async () => {
     renderCard()
     const user = userEvent.setup()

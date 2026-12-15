@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/tokenkit"
 )
 
@@ -26,6 +28,7 @@ type ResponsesUsageAccumulator struct {
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
+	info.UsageEvidence.Observed = true
 	return &ResponsesUsageAccumulator{info: info, usage: &dto.Usage{}}
 }
 
@@ -37,11 +40,15 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
+		if a.info.UsageEvidence.ResponseID == "" {
+			a.info.UsageEvidence.ResponseID = relaycommon.UpstreamLogID(event.Response.ID)
+		}
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		a.info.UsageEvidence.ObserveResponses(raw, true, event.Response)
 		if event.Response != nil {
 			ApplyResponsesUsage(a.usage, event.Response.Usage)
 			if a.outputText.Len() == 0 {
@@ -69,7 +76,14 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 		// Every delta kind here is generated output that upstream bills as
 		// output tokens, so all of them feed the missing-usage estimate.
+		if event.Type == "response.refusal.delta" {
+			a.info.UsageEvidence.Refusal = true
+		}
 		a.outputText.WriteString(event.Delta)
+	case "error", "response.error":
+		a.info.UsageEvidence.ObserveResponsesError(raw, event.Response)
+	case "response.refusal.done":
+		a.info.UsageEvidence.Refusal = true
 	case dto.ResponsesOutputTypeItemDone:
 		if event.Item == nil {
 			return
@@ -99,6 +113,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+			a.info.UsageEvidence.EstimatedOutput = a.usage.CompletionTokens > 0
 		}
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
@@ -106,13 +121,32 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	// upstream reported an explicit failure.
 	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
-		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.usage.PromptTokens = a.info.FallbackPromptTokens()
+		a.info.UsageEvidence.EstimatedInput = a.usage.PromptTokens > 0
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	if a.usage.BillingUsage != nil {
 		a.usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(a.usage.BillingUsage, a.usage.CompletionTokens)
 	}
 	return a.usage
+}
+
+// Some providers precede valid Responses deltas with an empty error envelope.
+// Infer an omitted event type only from meaningful error fields. Explicit error
+// events and failed response statuses are authoritative even without details.
+func hasUntypedResponsesError(event *dto.ResponsesStreamResponse) bool {
+	if len(event.Error) == 0 {
+		return false
+	}
+	raw := ojson.GetBytesNoCopy(event.Error, "@this")
+	if raw.Type == ojson.Null {
+		return false
+	}
+	meaningful := func(v ojson.Result) bool {
+		return v.Type == ojson.Number || v.Type == ojson.String && strings.TrimSpace(v.Str) != ""
+	}
+	return meaningful(raw) || strings.TrimSpace(event.Code) != "" || strings.TrimSpace(event.Message) != "" ||
+		raw.IsObject() && (meaningful(raw.Get("code")) || meaningful(raw.Get("type")) || meaningful(raw.Get("message")))
 }
 
 // ObserveResponsesOutcome records the protocol outcome of one Responses event
@@ -122,6 +156,11 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 	if info == nil || info.StreamStatus == nil || event == nil {
 		return
 	}
+	// Some compatible endpoints omit the event type on a standalone error.
+	// Normalize once so downstream SSE conversion also sees an error event.
+	if event.Type == "" && hasUntypedResponsesError(event) {
+		event.Type = "error"
+	}
 	var responseStatus string
 	if event.Response != nil {
 		_ = common.Unmarshal(event.Response.Status, &responseStatus)
@@ -129,13 +168,24 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 	switch {
 	case event.Type == "error" || event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed":
 		code, errorType := event.Code, ""
+		var oaiErr *types.OpenAIError
 		if event.Response != nil {
-			if oaiErr := event.Response.GetOpenAIError(); oaiErr != nil {
-				if oaiErr.Code != nil {
-					code = fmt.Sprint(oaiErr.Code)
-				}
-				errorType = oaiErr.Type
+			oaiErr = event.Response.GetOpenAIError()
+		}
+		if oaiErr == nil && len(event.Error) > 0 {
+			var eventError types.OpenAIError
+			if common.Unmarshal(event.Error, &eventError) == nil {
+				oaiErr = &eventError
 			}
+		}
+		if oaiErr != nil {
+			if oaiErr.Code != nil {
+				code = fmt.Sprint(oaiErr.Code)
+			}
+			errorType = oaiErr.Type
+		}
+		if code == "content_filter" || errorType == "content_filter" {
+			info.UsageEvidence.ContentFilter = true
 		}
 		info.StreamStatus.MarkFailed(code, errorType, 0)
 	case event.Type == "response.incomplete" || responseStatus == "incomplete":
@@ -143,6 +193,8 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 		if event.Response != nil && event.Response.IncompleteDetails != nil {
 			reason = event.Response.IncompleteDetails.Reason
 		}
+		info.UsageEvidence.Incomplete = true
+		info.UsageEvidence.IncompleteReason = relaycommon.StreamDiagnosticToken(reason)
 		info.StreamStatus.MarkIncomplete(reason)
 	case event.Type == "response.cancelled" || event.Type == "response.canceled" || responseStatus == "cancelled":
 		info.StreamStatus.MarkCancelled()

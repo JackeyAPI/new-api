@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -120,7 +121,19 @@ func TestObserveResponsesOutcomeRecordsProtocolFacts(t *testing.T) {
 		wantType    string
 		wantIncompl string
 	}{
+		{"untyped empty envelope", `{"error":{}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped blank details", `{"error":{"code":null,"type":" ","message":"\t"}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped blank string", `{"error":"  "}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
+		{"untyped nested code", `{"error":{"code":0}}`, relaycommon.ResponseOutcomeFailed, "0", "", ""},
+		{"untyped type only", `{"error":{"type":"server_error"}}`, relaycommon.ResponseOutcomeFailed, "", "server_error", ""},
+		{"untyped message only", `{"error":{"message":"blocked"}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"untyped string", `{"error":"blocked"}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"untyped flat code", `{"code":"server_error","error":{}}`, relaycommon.ResponseOutcomeFailed, "server_error", "", ""},
+		{"typed empty error", `{"type":"error","error":{}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
+		{"failed status with empty envelope", `{"response":{"status":"failed"},"error":{}}`, relaycommon.ResponseOutcomeFailed, "", "", ""},
 		{"flat sse error", `{"type":"error","code":"context_length_exceeded","message":"too long"}`, relaycommon.ResponseOutcomeFailed, "context_length_exceeded", "", ""},
+		{"nested sse error", `{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"try again"}}`, relaycommon.ResponseOutcomeFailed, "rate_limit_exceeded", "rate_limit_error", ""},
+		{"non-object sse error preserves flat code", `{"type":"error","code":"server_error","error":"detail"}`, relaycommon.ResponseOutcomeFailed, "server_error", "", ""},
 		{"done with failed status", `{"type":"response.done","response":{"status":"failed","error":{"code":"invalid_api_key","type":"invalid_request_error","message":"bad key"}}}`, relaycommon.ResponseOutcomeFailed, "invalid_api_key", "invalid_request_error", ""},
 		{"incomplete keeps reason", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, relaycommon.ResponseOutcomeIncomplete, "", "", "max_output_tokens"},
 		{"in progress is not terminal", `{"type":"response.created","response":{"status":"in_progress"}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
@@ -339,4 +352,73 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 			assert.Equal(t, tc.wantPrompt+tc.wantCompletion, usage.TotalTokens)
 		})
 	}
+}
+
+func TestResponsesReconciliationEvidence(t *testing.T) {
+	estimated := tokenkit.Count("gpt-4o", "hello")
+	require.Positive(t, estimated)
+	for _, tc := range []struct {
+		name, terminal, delta, source, original string
+		input, output                           int
+	}{
+		{"complete", `{"type":"response.completed","response":{"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":50,"cache_write_tokens":5}}}}`, "", "upstream", "", 70, 11},
+		{"zero output reported", `{"type":"response.completed","response":{"usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}`, "", "upstream", "", 70, 0},
+		{"missing output", `{"type":"response.completed","response":{"usage":{"input_tokens":70}}}`, "", "partial", `{"output_tokens":null,"cached_tokens":null}`, 70, 0},
+		{"zero input replaced", `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":11}}}`, "", "estimated_input", `{"input_tokens":0,"cached_tokens":null}`, 71, 11},
+		{"zero output replaced", `{"type":"response.incomplete","response":{"usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}`, "hello", "estimated_output", `{"output_tokens":0}`, 70, estimated},
+		{"error with unbilled counters", `{"type":"error","response":{"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":50,"cache_write_tokens":5}}}}`, "", "upstream", `{"input_tokens":70,"output_tokens":11,"cached_tokens":50,"cache_write_tokens":5}`, 0, 0},
+		{"response.error with zero and absent counters", `{"type":"response.error","response":{"usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}`, "", "upstream", `{"input_tokens":70,"output_tokens":0,"cached_tokens":0,"cache_write_tokens":null}`, 0, 0},
+		{"response.error after text", `{"type":"response.error","response":{"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}`, "hello", "estimated_both", `{"input_tokens":70,"output_tokens":11,"cached_tokens":0,"cache_write_tokens":0}`, 71, estimated},
+		{"no usage at disconnect", "", "hello", "estimated_both", "null", 71, estimated},
+		{"failed", `{"type":"response.failed","response":{"usage":null}}`, "", "none", "null", 0, 0},
+		{"empty usage", `{"type":"response.failed","response":{"usage":{}}}`, "", "none", `{"input_tokens":null,"output_tokens":null,"cached_tokens":null}`, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}, StreamStatus: relaycommon.NewStreamStatus()}
+			info.SetEstimatePromptTokens(71)
+			acc := NewResponsesUsageAccumulator(info)
+			if tc.delta != "" {
+				acc.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: tc.delta}, nil)
+			}
+			if tc.terminal != "" {
+				var event dto.ResponsesStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(tc.terminal, &event))
+				acc.Observe(&event, common.StringToByteSlice(tc.terminal))
+			}
+			usage := acc.Finish()
+			assert.Equal(t, tc.input, usage.PromptTokens)
+			assert.Equal(t, tc.output, usage.CompletionTokens)
+			log := model.NewLogOther()
+			appendUsageEvidence(log, &info.UsageEvidence, model.LogTypeConsume)
+			admin := log.Snapshot()["admin_info"].(map[string]any)
+			assert.Equal(t, tc.source, admin["usage_source"])
+			if tc.original == "" {
+				assert.NotContains(t, admin, "upstream_usage")
+			} else {
+				require.Contains(t, admin, "upstream_usage")
+				raw, err := common.Marshal(admin["upstream_usage"])
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.original, string(raw))
+			}
+			assert.NotContains(t, log.JSONString(), "hello")
+		})
+	}
+}
+
+func TestResponsesReconciliationOutputLimit(t *testing.T) {
+	const terminal = `{"type":"response.incomplete","response":{"id":"resp_incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","content":[{"type":"refusal","refusal":"private refusal"}]}],"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":0}}}}`
+	var event dto.ResponsesStreamResponse
+	require.NoError(t, common.UnmarshalJsonStr(terminal, &event))
+	info := &relaycommon.RelayInfo{Request: &dto.OpenAIResponsesRequest{MaxOutputTokens: new(uint(64))}, StreamStatus: relaycommon.NewStreamStatus()}
+	acc := NewResponsesUsageAccumulator(info)
+	acc.Observe(&event, common.StringToByteSlice(terminal))
+	require.Equal(t, 11, acc.Finish().CompletionTokens)
+	body, closer, err := relaycommon.NewOutboundJSONBody([]byte(`{"input":"private request","max_output_tokens":16}`))
+	require.NoError(t, err)
+	defer closer.Close()
+	require.NoError(t, body.(interface{ Close() error }).Close())
+	info.CaptureOutputLimit(body)
+	log := model.NewLogOther()
+	appendUsageEvidence(log, &info.UsageEvidence, model.LogTypeConsume)
+	assert.JSONEq(t, `{"admin_info":{"usage_source":"upstream","response_id":"resp_incomplete","incomplete_reason":"content_filter","content_filter":true,"refusal":true,"max_output_tokens":16,"client_max_output_tokens":64}}`, log.JSONString())
 }

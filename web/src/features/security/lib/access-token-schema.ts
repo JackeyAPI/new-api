@@ -56,35 +56,69 @@ const accessTokenPermissionsSchema = z.record(
   z.record(z.string(), z.boolean())
 )
 
-export const accessTokenFormSchema = z
-  .object({
-    name: accessTokenNameSchema,
-    expiry: z.enum(['30d', '90d', '180d', '1y', 'custom', 'never']),
-    customExpiresAt: z.date().optional(),
-    permissions: accessTokenPermissionsSchema,
-  })
-  .superRefine((values, ctx) => {
-    if (
-      values.expiry === 'custom' &&
-      (!values.customExpiresAt ||
-        values.customExpiresAt.getTime() < Date.now() + MIN_LIFETIME_MS)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['customExpiresAt'],
-        message: 'Choose a time at least one hour from now',
-      })
-    }
-    if (permissionMatrixToScopes(values.permissions).length === 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['permissions'],
-        message: 'Select at least one permission',
-      })
-    }
-  })
-
+function createAccessTokenFormSchema(supplier: boolean) {
+  return z
+    .object({
+      name: accessTokenNameSchema,
+      expiry: z.enum(['30d', '90d', '180d', '1y', 'custom', 'never']),
+      customExpiresAt: z.date().optional(),
+      permissions: accessTokenPermissionsSchema,
+    })
+    .superRefine((values, ctx) => {
+      if (
+        values.expiry === 'custom' &&
+        (!values.customExpiresAt ||
+          (supplier
+            ? Math.floor(values.customExpiresAt.getTime() / 1000) <=
+              Math.floor(Date.now() / 1000)
+            : values.customExpiresAt.getTime() < Date.now() + MIN_LIFETIME_MS))
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['customExpiresAt'],
+          message: supplier
+            ? 'Expiration time cannot be earlier than current time'
+            : 'Choose a time at least one hour from now',
+        })
+      }
+      if (permissionMatrixToScopes(values.permissions).length === 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['permissions'],
+          message: 'Select at least one permission',
+        })
+      }
+    })
+}
+export const accessTokenFormSchema = createAccessTokenFormSchema(false)
+const supplierAccessTokenFormSchema = createAccessTokenFormSchema(true)
 export type AccessTokenFormValues = z.infer<typeof accessTokenFormSchema>
+
+export function accessTokenExpiryOptions(limit?: number) {
+  if (!limit) return ACCESS_TOKEN_EXPIRY_OPTIONS
+  return ACCESS_TOKEN_EXPIRY_OPTIONS.filter(({ value }) => {
+    if (value === 'custom') return true
+    return value !== 'never' && ACCESS_TOKEN_EXPIRY_DAYS[value] <= limit
+  })
+}
+
+export function limitedAccessTokenSchema(limit?: number, supplier = false) {
+  const schema = supplier
+    ? supplierAccessTokenFormSchema
+    : accessTokenFormSchema
+  if (!limit) return schema
+  return schema.superRefine((values, ctx) => {
+    const now = Date.now()
+    const expiry = resolveAccessTokenExpiry(values, now)
+    if (!expiry || expiry > Math.floor(now / 1000) + limit * 86400) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [values.expiry === 'custom' ? 'customExpiresAt' : 'expiry'],
+        message: 'Supplier access tokens must expire within 90 days.',
+      })
+    }
+  })
+}
 
 // The edit form has no expiry. An empty grant is only rejected once the
 // permissions change, so a token whose permissions can no longer be granted

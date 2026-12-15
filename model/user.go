@@ -829,10 +829,13 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool, channelHooks ..
 		(newUser.Status != 0 && current.Status != newUser.Status) ||
 		(newUser.Group != "" && current.Group != newUser.Group)
 	roleChanged := newUser.Role != 0 && current.Role != newUser.Role
-	if roleChanged && (current.Role == common.RoleChannelAdminUser || newUser.Role == common.RoleChannelAdminUser) {
+	supplierTransition := roleChanged && (current.Role == common.RoleChannelAdminUser || newUser.Role == common.RoleChannelAdminUser)
+	if supplierTransition || (current.Role == common.RoleChannelAdminUser && newUser.Status == common.UserStatusDisabled) {
 		if _, err := DeleteUserAccessTokensWithTx(tx, user.Id); err != nil {
 			return err
 		}
+	}
+	if supplierTransition {
 		if err := tx.Model(&current).Update("access_token", nil).Error; err != nil {
 			return err
 		}

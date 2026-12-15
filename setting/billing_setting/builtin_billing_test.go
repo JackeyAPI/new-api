@@ -114,6 +114,65 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 	}
 }
 
+func TestGPT62AstraBuiltinBilling(t *testing.T) {
+	const modelName = "gpt-6.2-astra"
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	saved := *settings
+	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		*settings = saved
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+	require.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode(modelName))
+	expression, ok := billing_setting.GetBillingExpr(modelName)
+	require.True(t, ok)
+
+	for _, tc := range []struct {
+		name  string
+		input int
+		split *dto.CacheWriteTokenDetails
+		tier  string
+		quota int
+	}{
+		{"exact boundary with mixed cache writes", 272000, &dto.CacheWriteTokenDetails{TTL30mTokens: 15000, TTL12hTokens: 7000}, "standard", 1051000},
+		{"one token above boundary charges all tokens at long-context prices", 272001, &dto.CacheWriteTokenDetails{TTL30mTokens: 15000, TTL12hTokens: 7000}, "long_context", 2092008},
+		{"aggregate cache writes use the 30m price", 272000, nil, "standard", 1016000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := &dto.Usage{}
+			service.ApplyResponsesUsage(usage, &dto.Usage{
+				InputTokens: tc.input, OutputTokens: 1000,
+				InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 30000, CacheWriteTokens: 22000, CacheWriteTokensDetails: tc.split},
+			})
+			params := service.BuildTieredTokenParams(usage, false, billingexpr.UsedVars(expression))
+			result, err := billingexpr.ComputeTieredQuota(&billingexpr.BillingSnapshot{
+				ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500000,
+			}, params)
+			require.NoError(t, err)
+			assert.Equal(t, tc.tier, result.MatchedTier)
+			assert.Equal(t, tc.quota, result.ActualQuotaAfterGroup)
+		})
+	}
+
+	t.Run("configured price takes priority over built-in rates", func(t *testing.T) {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-6.2-astra":0}`))
+		assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingMode(modelName))
+		_, ok := billing_setting.GetBillingExpr(modelName)
+		assert.False(t, ok)
+
+		const customExpr = `tier("custom", p * 7)`
+		settings.BillingMode[modelName] = billing_setting.BillingModeTieredExpr
+		settings.BillingExpr[modelName] = customExpr
+		actual, ok := billing_setting.GetBillingExpr(modelName)
+		require.True(t, ok)
+		assert.Equal(t, customExpr, actual)
+	})
+}
+
 func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
 	saved := *settings

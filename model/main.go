@@ -350,6 +350,9 @@ func migrateDB() error {
 
 	err := DB.AutoMigrate(
 		&Channel{},
+		&SupplierShareGain{},
+		&AutomationTransfer{},
+		&SupplierGrant{},
 		&AuditLog{},
 		&Token{},
 		&User{},

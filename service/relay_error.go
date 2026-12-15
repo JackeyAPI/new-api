@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,6 +21,18 @@ import (
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
+	}
+	// Replaying an HTTP response after sending content would splice two
+	// answers into one stream. A WebSocket upgrade alone has no body.
+	if c != nil && c.Writer != nil && c.Writer.Size() > 0 {
+		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
+	}
+	// Strict affinity forbids switching. The opt-in 429 replay is the only
+	// exception to its retry veto and must retain the selected upstream key.
+	if err.StatusCode == http.StatusTooManyRequests && sameChannelRetryEnabled(c) {
+		if decision, handled := decideRateLimitRetry(c, err, retryTimes); handled {
+			return decision
+		}
 	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource
@@ -94,7 +107,11 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 	other.SetPublic("error_type", err.GetErrorType())
 	other.SetPublic("error_code", err.GetErrorCode())
 	other.SetPublic("status_code", err.StatusCode)
-	AppendRelayLogAdminInfo(c, relayInfo, other)
+	upstream, _ := err.RelayError.(types.OpenAIError)
+	if err.GetErrorCode() == "content_filter" || upstream.Type == "content_filter" {
+		other.SetAdmin("content_filter", true)
+	}
+	appendRelayLogAdminInfo(c, relayInfo, other, model.LogTypeError)
 	appendRequestPluginRecord(relayInfo, other)
 	AppendResponseModelLogInfo(relayInfo, other)
 	AppendTaskPluginContextAuditInfo(c, other)

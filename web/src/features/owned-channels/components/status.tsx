@@ -25,14 +25,18 @@ import {
 } from '@/features/channels/constants'
 import { formatTimestamp } from '@/lib/format'
 
+import {
+  isPlatformDisabled,
+  PLATFORM_DISABLED_MESSAGE,
+} from '../lib/supplier-route'
 import type { OwnedChannel, DisableReason } from '../types'
 
 const states = {
-  pending: ['Awaiting platform routing', 'neutral'],
+  pending: ['Draft', 'neutral'],
   ready: ['Eligible for traffic', 'success'],
   paused: ['Paused by supplier', 'warning'],
   automatic: ['Automatically disabled', 'danger'],
-  blocked: ['Blocked by platform', 'danger'],
+  blocked: ['Disabled by platform', 'danger'],
 } as const
 
 const reasons = {
@@ -62,11 +66,27 @@ export function DisableDetails({
 
 export function ServiceStatus({ channel }: { channel: OwnedChannel }) {
   const { t } = useTranslation()
-  const [label, variant] = states[channel.service_state] ?? states.pending
+  const held = isPlatformDisabled(channel)
+  let state = channel.service_state
+  if (held) {
+    state = 'blocked'
+  } else if (
+    state === 'paused' &&
+    channel.automation_state &&
+    channel.automation_state !== 'reduced'
+  ) {
+    state = 'automatic'
+  }
+  const [label, variant] = states[state] ?? states.pending
   return (
     <div className='space-y-1'>
       <StatusBadge variant={variant} label={t(label)} />
-      {channel.service_state !== 'ready' && (
+      {held && (
+        <p className='text-muted-foreground max-w-48 text-xs whitespace-normal'>
+          {t(PLATFORM_DISABLED_MESSAGE)}
+        </p>
+      )}
+      {!held && channel.service_state !== 'ready' && (
         <DisableDetails
           reason={channel.disable_reason}
           at={channel.status_at}

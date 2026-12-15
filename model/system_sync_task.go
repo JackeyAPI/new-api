@@ -71,6 +71,10 @@ func bumpSyncTopic(tx *gorm.DB, topic string) error {
 // addSyncTask inserts a pending sync task. Every write gets its own row, so
 // no write is lost; the master marks the rows done once the nodes applied them.
 func addSyncTask(db *gorm.DB, topic string) error {
+	return insertSyncTask(db, topic, &SystemTask{})
+}
+
+func insertSyncTask(db *gorm.DB, topic string, task *SystemTask) error {
 	taskID, err := GenerateSystemTaskID()
 	if err != nil {
 		return err
@@ -79,7 +83,8 @@ func addSyncTask(db *gorm.DB, topic string) error {
 	if err != nil {
 		return err
 	}
-	return db.Create(&SystemTask{TaskID: taskID, Type: SyncTaskType(topic), Status: SystemTaskStatusPending, Payload: payload}).Error
+	*task = SystemTask{TaskID: taskID, Type: SyncTaskType(topic), Status: SystemTaskStatusPending, Payload: payload}
+	return db.Create(task).Error
 }
 
 // GetLatestSyncRevisions returns the id of the newest sync task of every

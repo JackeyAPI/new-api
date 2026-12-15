@@ -10,7 +10,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -22,6 +21,8 @@ import (
 // The write DTO is the complete supplier-editable field list. Platform routing
 // and security fields never enter a persisted struct through JSON binding.
 type ownedChannelConfig struct {
+	supplierRouteInput
+	routeDigests    map[int][32]byte
 	Name            *string                   `json:"name"`
 	Remark          *string                   `json:"remark"`
 	Type            *int                      `json:"type"`
@@ -35,6 +36,9 @@ type ownedChannelConfig struct {
 	ExpectedType    *int                      `json:"expected_type"`
 	AdvancedCustom  *dto.AdvancedCustomConfig `json:"advanced_custom"`
 	Cloud           *ownedCloudOptions        `json:"cloud"`
+	Tag             *string                   `json:"tag"`
+	ModelMapping    *string                   `json:"model_mapping"`
+	TestModel       *string                   `json:"test_model"`
 }
 
 func readOwnedConfig(c *gin.Context, create bool) (ownedChannelConfig, []string, error) {
@@ -42,6 +46,10 @@ func readOwnedConfig(c *gin.Context, create bool) (ownedChannelConfig, []string,
 	if err := common.DecodeJsonBody(c.Request.Body, &req); err != nil {
 		return req, nil, common.NewMessage("Invalid parameters")
 	}
+	return validateOwnedConfig(c, req, create)
+}
+
+func validateOwnedConfig(c *gin.Context, req ownedChannelConfig, create bool) (ownedChannelConfig, []string, error) {
 	if create && (req.Name == nil || req.Keys == nil || req.BaseURL == nil) {
 		return req, nil, common.NewMessage("Invalid parameters")
 	}
@@ -52,6 +60,12 @@ func readOwnedConfig(c *gin.Context, create bool) (ownedChannelConfig, []string,
 		(req.KeyMode != "" && (create || req.Keys == nil || (req.KeyMode != "append" && req.KeyMode != "replace"))) ||
 		(req.KeyStrategy != "" && req.KeyStrategy != constant.MultiKeyModeRandom && req.KeyStrategy != constant.MultiKeyModePolling) {
 		return req, nil, common.NewMessage("Invalid parameters")
+	}
+	if req.Tag != nil {
+		*req.Tag = strings.TrimSpace(*req.Tag)
+		if utf8.RuneCountInString(*req.Tag) > 255 || strings.ContainsAny(*req.Tag, "\x00\r\n") {
+			return req, nil, common.NewMessage("Invalid parameters")
+		}
 	}
 	if req.Name != nil {
 		*req.Name = strings.TrimSpace(*req.Name)
@@ -172,6 +186,53 @@ func (req ownedChannelConfig) apply(channel *model.Channel, keys []string) error
 	if req.Models != nil {
 		channel.Models = *req.Models
 	}
+	if req.Tag != nil {
+		channel.SetTag(*req.Tag)
+	}
+	if req.Priority.set {
+		channel.Priority = common.GetPointer(req.Priority.value)
+	} else if channel.Id == 0 {
+		channel.Priority = common.GetPointer(int64(1))
+	}
+	if req.TestModel != nil {
+		name := strings.TrimSpace(*req.TestModel)
+		if name != "" && !slices.Contains(channel.GetModels(), name) {
+			return common.NewMessage("Invalid parameters")
+		}
+		channel.TestModel = &name
+	} else if req.Models != nil && channel.TestModel != nil && !slices.Contains(channel.GetModels(), *channel.TestModel) {
+		channel.TestModel = nil
+	}
+	if req.ModelMapping != nil || (req.Models != nil || req.Type != nil) && channel.GetModelMapping() != "" {
+		raw := channel.GetModelMapping()
+		if req.ModelMapping != nil {
+			raw = *req.ModelMapping
+		} else if req.Models != nil && raw != "" {
+			// Model removal must not leave a dormant deployment alias.
+			var aliases map[string]string
+			if common.UnmarshalJsonStr(raw, &aliases) != nil {
+				return common.NewMessage("Invalid parameters")
+			}
+			names := channel.GetModels()
+			for name := range aliases {
+				if !slices.Contains(names, name) {
+					delete(aliases, name)
+				}
+			}
+			b, err := common.Marshal(aliases)
+			if err != nil {
+				return err
+			}
+			raw = string(b)
+		}
+		value, err := supplierDeploymentAliases(channel, raw)
+		if err != nil {
+			return err
+		}
+		if value != "" || channel.GetModelMapping() != "" {
+			channel.ModelMapping = &value
+		}
+	}
 	if req.Cloud != nil || (isOwnedCloudChannel(before.Type) && before.Type != channel.Type) {
 		if err := setOwnedCloudOptions(channel, req.Cloud); err != nil {
 			return err
@@ -239,7 +300,33 @@ func CreateOwnedChannel(c *gin.Context) {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
+	g, err := supplierRequestedGrant(c, req.supplierRouteInput)
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	if g.Enabled {
+		req.routeDigests = map[int][32]byte{}
+	}
+	ids, err := createOwnedChannels(c, req, keys, g.Enabled)
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	data := gin.H{"id": ids[0], "ids": ids}
+	if g.Enabled {
+		data["launches"] = launchSupplierImports(c, ids, req.supplierRouteInput, g, req.routeDigests)
+	}
+	respondSupplierImports(c, data)
+}
+
+// createOwnedChannels accepts only validated supplier fields. The programmatic
+// importer checks duplicates under the same owner lock as account suspension.
+func createOwnedChannels(c *gin.Context, req ownedChannelConfig, keys []string, reuseExisting bool) ([]int, error) {
 	owner := c.GetInt("id")
+	if owner <= 0 || len(keys) == 0 {
+		return nil, common.NewMessage("Invalid parameters")
+	}
 	keySets := [][]string{keys}
 	if req.Mode == "batch" {
 		keySets = make([][]string, 0, len(keys))
@@ -255,13 +342,11 @@ func CreateOwnedChannel(c *gin.Context) {
 			Status: common.ChannelStatusManuallyDisabled, CreatedTime: common.GetTimestamp(),
 		}
 		if err := req.apply(&channel, channelKeys); err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
+			return nil, err
 		}
 		if req.BaseURL != nil && *req.BaseURL == "" && !validatedOrigins[channel.GetBaseURL()] {
 			if service.ValidateOwnedChannelBaseURL(c.Request.Context(), channel.GetBaseURL()) != nil {
-				common.ApiErrorT(c, "Invalid base URL")
-				return
+				return nil, common.NewMessage("Invalid base URL")
 			}
 			validatedOrigins[channel.GetBaseURL()] = true
 		}
@@ -272,19 +357,20 @@ func CreateOwnedChannel(c *gin.Context) {
 		}
 		channels = append(channels, channel)
 	}
-	ids := make([]int, 0, len(keySets))
-	err = model.OwnedChannelTransaction(c.Request.Context(), owner, 0, func(tx *gorm.DB, _ *model.Channel) error {
-		if owner <= 0 {
-			return gorm.ErrRecordNotFound
+	ids := make([]int, len(channels))
+	pending := len(channels)
+	err := model.OwnedChannelTransaction(c.Request.Context(), owner, 0, func(tx *gorm.DB, _ *model.Channel) error {
+		if reuseExisting {
+			var err error
+			pending, err = matchSupplierImports(tx, owner, channels, ids)
+			if err != nil || pending == 0 {
+				return err
+			}
 		}
-		var count int64
-		if err := tx.Model(&model.Channel{}).Where("owner_user_id = ?", owner).Count(&count).Error; err != nil {
-			return err
-		}
-		if count+int64(len(keySets)) > int64(max(0, common.GetEnvOrDefault("OWNED_CHANNEL_LIMIT", 50))) {
-			return common.NewMessage("Channel limit reached")
-		}
-		for _, channel := range channels {
+		for i, channel := range channels {
+			if ids[i] != 0 {
+				continue
+			}
 			// The shallow field overrides the embedded model's GORM default.
 			emptyGroup := ""
 			row := struct {
@@ -297,21 +383,29 @@ func CreateOwnedChannel(c *gin.Context) {
 			if err := writeOwnedAudit(c, tx, &row.Channel, "channel.create", "create", nil, ownedAuditSnapshot(&row.Channel)); err != nil {
 				return err
 			}
-			ids = append(ids, row.Id)
+			ids[i] = row.Id
 		}
 		return model.BumpChannelSyncInTx(tx)
 	})
 	if err != nil {
-		writeOwnedChannelMutationError(c, err)
-		return
+		return nil, err
 	}
-	model.InitChannelCache()
-	markAuditLogged(c)
-	common.ApiSuccess(c, gin.H{"id": ids[0], "ids": ids})
+	if req.routeDigests != nil {
+		for i := range channels {
+			if digest, err := supplierImportDigest(&channels[i]); err == nil {
+				req.routeDigests[ids[i]] = digest
+			}
+		}
+	}
+	if pending > 0 {
+		model.InitChannelCache()
+		markAuditLogged(c)
+	}
+	return ids, nil
 }
 
 func UpdateOwnedChannel(c *gin.Context) {
-	id, ok := ownedChannelID(c)
+	stored, ok := supplierByID(c, true)
 	if !ok {
 		return
 	}
@@ -320,41 +414,82 @@ func UpdateOwnedChannel(c *gin.Context) {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
-	var preview *model.Channel
-	if len(keys) > 0 {
-		preview = new(model.Channel)
-		if err := model.DB.WithContext(c.Request.Context()).Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(preview).Error; err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
+	updateSupplierConfig(c, stored, req, keys, false)
+}
+
+// Both front doors use the same validation and transaction. The caller may
+// edit a draft without a grant, but never turn that into a live assignment.
+func updateSupplierConfig(c *gin.Context, stored *model.Channel, req ownedChannelConfig, keys []string, standard bool) {
+	if stored.PlatformBlocked && req.Status != nil && *req.Status == common.ChannelStatusEnabled {
+		writeOwnedChannelMutationError(c, errSupplierPlatformBlocked)
+		return
+	}
+	candidate := *stored
+	if err := req.apply(&candidate, keys); err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	in := req.supplierRouteInput
+	assigned := stored.OwnedApprovedAt > 0 || stored.HasOwnedRouteAssignment()
+	if assigned && in.Weight == nil {
+		in.Weight = common.GetPointer(stored.GetWeight())
+		if in.Status == nil && stored.OwnedApprovedAt == 0 {
+			// Metadata-only edits are not a request to launch a legacy draft.
+			in.Status = common.GetPointer(stored.Status)
 		}
-		if preview.OwnedApprovedAt != 0 || preview.HasOwnedRouteAssignment() {
+	}
+	if !assigned && in.Status != nil {
+		if *in.Status == common.ChannelStatusEnabled || in.Group != nil && *in.Group != "" {
+			in.defaults(stored)
+		} else if in.Weight == nil && *in.Status == common.ChannelStatusManuallyDisabled {
+			// A draft can be edited and kept paused without a route.
+			in.Weight = common.GetPointer(0)
+		}
+	}
+	g, err := supplierRequestedGrant(c, in)
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	if g.Enabled {
+		executeSupplierRoute(c, *stored, candidate, g, in, standard)
+		return
+	}
+	if assigned {
+		before := *stored
+		before.Key = candidate.Key
+		if in.Priority.set || req.Group != nil || req.Weight != nil || ownedTargetChanged(&before, &candidate) {
 			common.ApiErrorT(c, "Production channel configuration requires platform approval")
 			return
 		}
-		candidate := *preview
-		if err := req.apply(&candidate, keys); err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
-		}
-		if !middleware.AllowOwnedChannelProbe(c) {
-			return
-		}
-		if err := verifyOwnedChannel(c.Request.Context(), &candidate, keys); err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
-		}
 	}
-	result, err := mutateOwnedChannel(c, id, "channel.update", "edit", func(channel *model.Channel) error {
-		if preview != nil && !ownedVerificationMatches(preview, channel) {
+	if in.Status != nil && *in.Status == common.ChannelStatusEnabled && !assigned {
+		common.ApiErrorT(c, "Production channel configuration requires platform approval")
+		return
+	}
+	result, err := mutateOwnedChannel(c, stored.Id, "channel.update", "edit", func(ch *model.Channel) error {
+		if !ownedVerificationMatches(stored, ch) {
 			return common.NewMessage("Channel destination changed; reload and retry")
 		}
-		if channel.OwnedApprovedAt != 0 || channel.HasOwnedRouteAssignment() {
-			return common.NewMessage("Production channel configuration requires platform approval")
+		if err := req.apply(ch, keys); err != nil {
+			return err
 		}
-		return req.apply(channel, keys)
+		if in.Status != nil {
+			ch.Status = *in.Status
+		}
+		if ch.Status == common.ChannelStatusEnabled && !hasEnabledMultiKey(ch) {
+			return common.NewMessage("Invalid parameters")
+		}
+		candidate = *ch
+		return nil
 	})
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	if standard {
+		notifyOwnedChannelMutation(c, result)
+		common.ApiSuccess(c, supplierChannelView(&candidate, supplierReadGrant(c)))
 		return
 	}
 	finishOwnedChannelMutation(c, result)
@@ -379,9 +514,13 @@ func setOwnedChannelStatus(c *gin.Context, status int) {
 	var validatedURL string
 	if status == common.ChannelStatusEnabled {
 		var destination model.Channel
-		if err := model.DB.WithContext(c.Request.Context()).Model(&model.Channel{}).Select("base_url").
+		if err := model.DB.WithContext(c.Request.Context()).Model(&model.Channel{}).Select("base_url", "platform_blocked").
 			Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(&destination).Error; err != nil {
 			writeOwnedChannelMutationError(c, err)
+			return
+		}
+		if destination.PlatformBlocked {
+			writeOwnedChannelMutationError(c, errSupplierPlatformBlocked)
 			return
 		}
 		if destination.BaseURL == nil || service.ValidateOwnedChannelBaseURL(c.Request.Context(), *destination.BaseURL) != nil {
@@ -391,10 +530,16 @@ func setOwnedChannelStatus(c *gin.Context, status int) {
 		validatedURL = *destination.BaseURL
 	}
 	result, err := mutateOwnedChannel(c, id, "channel.status_update", "status", func(channel *model.Channel) error {
-		if status == common.ChannelStatusEnabled && (channel.PlatformBlocked || channel.Models == "" || channel.BaseURL == nil || *channel.BaseURL != validatedURL || !supportsOwnedChannelAPIKeys(channel) || len(channel.GetKeys()) == 0 || !hasEnabledMultiKey(channel)) {
+		if status == common.ChannelStatusEnabled && channel.PlatformBlocked {
+			return errSupplierPlatformBlocked
+		}
+		if status == common.ChannelStatusEnabled && (channel.OwnedApprovedAt <= 0 || !channel.HasOwnedRouteAssignment() || channel.Models == "" || channel.BaseURL == nil || *channel.BaseURL != validatedURL || !supportsOwnedChannelAPIKeys(channel) || len(channel.GetKeys()) == 0 || !hasEnabledMultiKey(channel)) {
 			return common.NewMessage("Invalid parameters")
 		}
 		channel.Status = status
+		if channel.PlatformBlocked {
+			return nil
+		}
 		info := channel.GetOtherInfo()
 		info["status_reason"] = "manual operation"
 		info["status_time"] = common.GetTimestamp()
@@ -438,25 +583,47 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 			result.oldGroups, result.oldModels = channel.Group, channel.Models
 		}
 		prevKeys, prevInfo := channel.Key, channel.OtherInfo
+		prevTestModel, prevMapping := channel.TestModel, channel.ModelMapping
+		original := *channel
 		before = ownedAuditSnapshot(channel)
 		if err := change(channel); err != nil {
 			return err
 		}
+		var launchSync string
+		if owner > 0 {
+			if err := guardSupplierMutation(c, tx, &original, channel, &launchSync); err != nil {
+				return err
+			}
+		} else {
+			info := channel.GetOtherInfo()
+			if model.CancelChannelAutomation(info) {
+				channel.SetOtherInfo(info)
+			}
+		}
 		after := ownedAuditSnapshot(channel)
 		result.changed = prevKeys != channel.Key || prevInfo != channel.OtherInfo || !reflect.DeepEqual(before, after)
 		if result.changed {
-			if err := tx.Model(channel).Select("name", "remark", "type", "base_url", "models", "key", "channel_info", "status", "other_info", "settings", "other").Updates(channel).Error; err != nil {
+			columns := []string{"name", "remark", "tag", "priority", "type", "base_url", "models", "key", "channel_info", "status", "other_info", "settings", "other"}
+			if !equalStringPtr(prevMapping, channel.ModelMapping) {
+				columns = append(columns, "model_mapping")
+			}
+			if !equalStringPtr(prevTestModel, channel.TestModel) {
+				columns = append(columns, "test_model")
+			}
+			if err := tx.Model(channel).Select(columns).Updates(channel).Error; err != nil {
 				return err
 			}
 		}
-		if prevStatus != channel.Status || prevModels != channel.Models {
+		if result.changed && (prevStatus != channel.Status || prevModels != channel.Models || original.PlatformBlocked != channel.PlatformBlocked || original.GetTag() != channel.GetTag() || original.GetPriority() != channel.GetPriority()) {
 			if err := channel.UpdateAbilities(tx); err != nil {
 				return err
 			}
 		}
 		if result.changed {
-			if err := model.BumpChannelSyncInTx(tx); err != nil {
-				return err
+			if launchSync == "" {
+				if err := model.BumpChannelSyncInTx(tx); err != nil {
+					return err
+				}
 			}
 		}
 		if result.changed && channel.OwnedApprovedAt > 0 {
@@ -477,6 +644,11 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 }
 
 func finishOwnedChannelMutation(c *gin.Context, result ownedMutationResult) {
+	notifyOwnedChannelMutation(c, result)
+	common.ApiSuccess(c, gin.H{"id": result.id})
+}
+
+func notifyOwnedChannelMutation(c *gin.Context, result ownedMutationResult) {
 	if result.notice != "" {
 		service.NotifyOwnedRoutingChange(result.id, result.notice, result.oldGroups, result.oldModels)
 	}
@@ -487,7 +659,6 @@ func finishOwnedChannelMutation(c *gin.Context, result ownedMutationResult) {
 		closeActiveChannelWebSockets([]int{result.id})
 	}
 	markAuditLogged(c)
-	common.ApiSuccess(c, gin.H{"id": result.id})
 }
 
 func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
@@ -513,6 +684,7 @@ func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
 		"owned_approved_at": channel.OwnedApprovedAt, "platform_blocked": channel.PlatformBlocked, "group": channel.Group, "tag": channel.GetTag(),
 		"priority": channel.GetPriority(), "weight": channel.GetWeight(),
 		"key_count": len(keys), "keys": hints, "strategy": channel.ChannelInfo.MultiKeyMode,
+		"test_model": channel.TestModel, "model_mapping": channel.ModelMapping,
 		"advanced_custom": routes, "cloud": ownedCloudConfig(channel),
 	}
 }
@@ -587,6 +759,13 @@ func updatePlatformOwnedChannel(c *gin.Context, patch *PatchChannel, original *m
 			if current.HasOwnedRouteAssignment() && current.OwnedApprovedAt == 0 {
 				current.OwnedApprovedAt = common.GetTimestamp()
 				columns = append(columns, "owned_approved_at")
+			}
+		}
+		if ownedTargetChanged(stored, &current) || stored.Group != current.Group || stored.GetWeight() != current.GetWeight() || stored.GetPriority() != current.GetPriority() {
+			info := stored.GetOtherInfo()
+			if model.CancelChannelAutomation(info) {
+				current.SetOtherInfo(info)
+				columns = append(columns, "other_info")
 			}
 		}
 		if len(columns) > 0 {

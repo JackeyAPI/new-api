@@ -80,6 +80,7 @@ import { ChannelTypeLogo } from './channel-type-badge'
 import { useChannelsColumns } from './channels-columns'
 import { useChannels } from './channels-provider'
 import { DataTableBulkActions } from './data-table-bulk-actions'
+import { WeightButton } from './weights/dialog'
 
 const route = getRouteApi('/_authenticated/channels/')
 const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
@@ -504,12 +505,33 @@ export function ChannelsTable() {
     <ChannelPriorityContext.Provider value={dragControls}>
       {priorityActionContainer &&
         createPortal(
-          <ChannelPriorityModeToggle
-            active={reorderActive}
-            viewMode={viewMode}
-            reason={dragReason}
-            onChange={() => setReorderEnabled((value) => !value)}
-          />,
+          <div className='flex flex-wrap items-center gap-2'>
+            <WeightButton
+              checked={Object.entries(table.getState().rowSelection)
+                .filter(
+                  ([key, checked]) => checked && /^channel:\d+$/.test(key)
+                )
+                .map(([key]) => Number(key.slice(8)))}
+              page={(data?.data?.items ?? []).map((c) => c.id)}
+              initial={{
+                name: globalFilter?.trim() || '',
+                model: modelFilter.trim(),
+                type:
+                  typeFilter[0] && typeFilter[0] !== 'all' ? typeFilter[0] : '',
+                group:
+                  groupFilter[0] && groupFilter[0] !== 'all'
+                    ? groupFilter[0]
+                    : '',
+                status: statusFilter[0] === 'disabled' ? 'disabled' : 'enabled',
+              }}
+            />
+            <ChannelPriorityModeToggle
+              active={reorderActive}
+              viewMode={viewMode}
+              reason={dragReason}
+              onChange={() => setReorderEnabled((value) => !value)}
+            />
+          </div>,
           priorityActionContainer
         )}
       <ChannelPriorityDropHint

@@ -240,9 +240,14 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
+	handler, err := router.WithSupplierAPI(server)
+	if err != nil {
+		common.FatalLog(common.LogText("failed to configure trusted proxies: %s", err.Error()))
+		return
+	}
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(host, port),
-		Handler: server,
+		Handler: handler,
 	}
 
 	go func() {

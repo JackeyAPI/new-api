@@ -209,16 +209,17 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	assert.Equal(t, "ok", response.Content[0].GetText())
 }
 
-func TestApplySystemPromptIfNeededSkipsToolLoadingMessages(t *testing.T) {
+func TestApplySystemPromptIfNeededRespectsExistingMessages(t *testing.T) {
 	tools := json.RawMessage(`[{"type":"function","function":{"name":"get_current_time","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]`)
 	toolLoading := dto.Message{Role: "system", Tools: tools}
 	user := dto.Message{Role: "user", Content: "What time is it in Beijing?"}
 
 	tests := []struct {
-		name         string
-		messages     []dto.Message
-		wantMessages []dto.Message
-		wantOverride bool
+		name                       string
+		model, originModel         string
+		channelType                int
+		messages, wantMessages     []dto.Message
+		keepExisting, wantOverride bool
 	}{
 		{
 			name:     "tool loading message alone is not a system prompt",
@@ -239,6 +240,15 @@ func TestApplySystemPromptIfNeededSkipsToolLoadingMessages(t *testing.T) {
 			},
 			wantOverride: true,
 		},
+		{
+			name:         "Azure Astra deployment alias preserves a client system message during Chat to Responses",
+			model:        "east-prod-astra",
+			originModel:  "gpt-6.2-astra",
+			channelType:  constant.ChannelTypeAzure,
+			keepExisting: true,
+			messages:     []dto.Message{{Role: "system", Content: "Keep my instructions."}, user},
+			wantMessages: []dto.Message{{Role: "system", Content: "Keep my instructions."}, user},
+		},
 	}
 
 	for _, tt := range tests {
@@ -247,16 +257,21 @@ func TestApplySystemPromptIfNeededSkipsToolLoadingMessages(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			info := &relaycommon.RelayInfo{
+				OriginModelName: tt.originModel,
 				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType: tt.channelType,
 					ChannelSetting: dto.ChannelSettings{
 						SystemPrompt:         "Answer in English.",
-						SystemPromptOverride: true,
+						SystemPromptOverride: !tt.keepExisting,
 					},
 				},
 			}
 			request := &dto.GeneralOpenAIRequest{
-				Model:    "kimi-k3",
+				Model:    tt.model,
 				Messages: append([]dto.Message(nil), tt.messages...),
+			}
+			if request.Model == "" {
+				request.Model = "kimi-k3"
 			}
 
 			applySystemPromptIfNeeded(c, info, request)

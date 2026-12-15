@@ -37,8 +37,9 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := responsesResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	info.UsageEvidence.ObserveResponses(body, false, &responsesResp)
+	if replyErr := responsesReplyError(info, &responsesResp, resp.StatusCode); replyErr != nil {
+		return nil, replyErr
 	}
 
 	info.ObserveResponseModel(responsesResp.Model)
@@ -55,12 +56,49 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	return usage, nil
 }
 
+// Inspect the original Responses events before conversion can replace the
+// response ID or synthesize a terminal event and estimated usage.
+func observeConvertedResponse(info *relaycommon.RelayInfo, event *dto.ResponsesStreamResponse, data string) *types.NewAPIError {
+	if r := event.Response; r != nil {
+		info.ObserveResponseModel(r.Model)
+		if info.UsageEvidence.ResponseID == "" {
+			info.UsageEvidence.ResponseID = relaycommon.UpstreamLogID(r.ID)
+		}
+	}
+	// Do not inspect or lock the stream outcome on each ordinary text delta.
+	if event.Response == nil && len(event.Error) == 0 {
+		switch event.Type {
+		case "response.output_text.delta", "response.function_call_arguments.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+			return nil
+		}
+	}
+	service.ObserveResponsesOutcome(info, event)
+	switch event.Type {
+	case "response.refusal.delta", "response.refusal.done":
+		info.UsageEvidence.Refusal = true
+	case "error", "response.error":
+		info.UsageEvidence.ObserveResponsesError(common.StringToByteSlice(data), event.Response)
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+		if event.Type == "response.incomplete" {
+			info.UsageEvidence.Incomplete = true
+		}
+		if event.Response != nil {
+			info.UsageEvidence.ObserveResponses(common.StringToByteSlice(data), true, event.Response)
+		}
+	}
+	if info.StreamStatus.ResponseFailed() {
+		return streamFailure(info)
+	}
+	return nil
+}
+
 func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.UsageEvidence.Observed = true
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	accumulator := relayconvert.NewResponsesBufferedAccumulator()
@@ -89,10 +127,9 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			break
 		}
-		if streamResp.Response != nil {
-			info.ObserveResponseModel(streamResp.Response.Model)
+		if streamErr = observeConvertedResponse(info, &streamResp, data); streamErr != nil {
+			break
 		}
-		service.ObserveResponsesOutcome(info, &streamResp)
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
@@ -105,16 +142,8 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 					finalResponse.Status = []byte(`"incomplete"`)
 				}
 			}
-		case "response.failed", "response.error":
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					break
-				}
-			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
-		if streamErr != nil || finalResponse != nil {
+		if finalResponse != nil {
 			break
 		}
 	}
@@ -155,7 +184,7 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 	usage := relayconvert.UsageFromResponsesUsage(response.Usage)
 	if usage == nil || usage.TotalTokens == 0 {
 		text := service.ExtractOutputTextFromResponses(response)
-		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = estimatedTextUsage(c, info, text)
 		response.Usage = relayconvert.UsageFromChatUsage(usage)
 	}
 
@@ -176,6 +205,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.UsageEvidence.Observed = true
 	responseId := helper.GetResponseID(c)
 	createAt := time.Now().Unix()
 	state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAIResponses, info.RelayFormat, relayconvert.ResponseStreamOptions{
@@ -190,6 +220,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	// upstreamFailed records a response.failed / response.error event and
 	// failedUsage the usage it reported, if any.
 	upstreamFailed := false
+	var standaloneError bool
 	var failedUsage *dto.Usage
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
@@ -276,21 +307,15 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Response != nil {
-			info.ObserveResponseModel(streamResp.Response.Model)
-		}
-		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
+		if streamErr = observeConvertedResponse(info, &streamResp, data); streamErr != nil {
 			upstreamFailed = true
+			standaloneError = streamResp.Type == "error" || streamResp.Type == "response.error"
 			if streamResp.Response != nil {
 				failedUsage = streamResp.Response.Usage
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					stopStream(sr, streamErr)
-					return
-				}
 			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			stopStream(sr, streamErr)
+			// The protocol failure is already recorded. Do not overwrite its
+			// actual status with the synthetic HTTP status of an error reply.
+			sr.Stop(nil)
 			return
 		}
 
@@ -309,48 +334,54 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	})
 
 	if streamErr != nil {
-		if !upstreamFailed || state.UsageText() == "" {
+		if !upstreamFailed || state.UsageText() == "" && !c.Writer.Written() {
 			return nil, streamErr
 		}
-		// The upstream failed after output reached the client: bill the
-		// delivered output (upstream usage when reported, otherwise the
-		// estimate) and send the client the same error the failed request
-		// path writes. stream_status already records the failure.
+		// Already streaming: send one protocol error, never a successful stop
+		// or a fresh JSON response. Empty role/metadata frames are not output.
+		writeChatStreamFailure(c, info, streamErr)
+		if standaloneError && service.ValidUsage(state.Usage()) {
+			// An earlier independent usage snapshot remains authoritative.
+			return state.Usage(), nil
+		}
+		if state.UsageText() == "" {
+			// No delivered text or tool output. Preserve any actual terminal
+			// usage, but do not bill unverified counters in a standalone error.
+			if standaloneError {
+				return &dto.Usage{}, nil
+			}
+			return relayconvert.UsageFromResponsesUsage(failedUsage), nil
+		}
 		usage := relayconvert.UsageFromResponsesUsage(failedUsage)
 		if usage.TotalTokens == 0 {
 			usage = state.Usage()
 		}
 		if usage == nil || usage.TotalTokens == 0 {
-			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage = estimatedTextUsage(c, info, state.UsageText())
 		} else if usage.CompletionTokens == 0 || usage.PromptTokens == 0 {
-			// As in the native Responses accumulator, reported usage that
-			// omits the output or the prompt is completed from the estimate of
-			// the delivered output and the prompt.
-			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 			if usage.CompletionTokens == 0 {
+				estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, 0)
 				usage.CompletionTokens = estimate.CompletionTokens
+				info.UsageEvidence.EstimatedOutput = usage.CompletionTokens > 0
 			}
-			if usage.PromptTokens == 0 {
-				usage.PromptTokens = estimate.PromptTokens
+			// A converted upstream billing snapshot is authoritative at
+			// settlement. A prompt guess on the outer DTO would be ignored
+			// and would falsely label this bill as locally estimated.
+			if usage.PromptTokens == 0 && usage.BillingUsage == nil {
+				usage.PromptTokens = info.FallbackPromptTokens()
+				info.UsageEvidence.EstimatedInput = usage.PromptTokens > 0
 			}
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			if usage.BillingUsage != nil {
 				usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(usage.BillingUsage, usage.CompletionTokens)
 			}
 		}
-		logger.LogError(c, common.LogText("responses stream failed after output was delivered, billing the delivered output: %s", streamErr.Error()))
-		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
-		if info.RelayFormat == types.RelayFormatClaude {
-			c.JSON(streamErr.StatusCode, gin.H{"type": "error", "error": streamErr.ToClaudeError(common.UpstreamAddresses(c)...)})
-		} else {
-			c.JSON(streamErr.StatusCode, gin.H{"error": streamErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
-		}
 		return usage, nil
 	}
 
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = estimatedTextUsage(c, info, state.UsageText())
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {

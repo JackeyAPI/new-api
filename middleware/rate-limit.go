@@ -217,7 +217,7 @@ func OwnedChannelStatementRateLimit() gin.HandlerFunc {
 // AllowOwnedChannelProbe charges only operations that perform real upstream calls.
 // Emergency key removal and disabling remain available during a verification burst.
 func AllowOwnedChannelProbe(c *gin.Context) bool {
-	userRateLimitFactory(max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBES_PER_MINUTE", 12)), 60, "owned-channel-probe")(c)
+	userRateLimitFactory(max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBES_PER_MINUTE", 60)), 60, "owned-channel-probe")(c)
 	return !c.IsAborted()
 }
 

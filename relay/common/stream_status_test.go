@@ -2,11 +2,21 @@ package common
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
+
+func TestStreamDiagnosticTokenKeepsOnlyBoundedIdentifiers(t *testing.T) {
+	for _, token := range []string{"rate_limit_exceeded", "error.429", "resp_01-ab"} {
+		assert.Equal(t, token, StreamDiagnosticToken(token))
+	}
+	for _, unsafe := range []string{"private customer text", "identifier\n[WARN]", "https://example.test?api_key=value", strings.Repeat("a", 129)} {
+		assert.Empty(t, StreamDiagnosticToken(unsafe))
+	}
+}
 
 func TestStreamStatus_SetEndReason_FirstWins(t *testing.T) {
 	t.Parallel()

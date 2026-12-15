@@ -108,7 +108,11 @@ export function Security() {
               {t('Sessions & Access')}
             </h3>
             <LoginSessionsCard />
-            {profile.role !== ROLE.CHANNEL_ADMIN && <AccessTokensCard />}
+            <AccessTokensCard
+              supplierId={
+                profile.role === ROLE.CHANNEL_ADMIN ? profile.id : undefined
+              }
+            />
           </section>
           {profile.role !== ROLE.CHANNEL_ADMIN && (
             <section aria-labelledby='security-account' className='space-y-4'>

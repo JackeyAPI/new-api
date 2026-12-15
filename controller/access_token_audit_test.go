@@ -179,6 +179,144 @@ type accessTokenListResponse struct {
 	} `json:"data"`
 }
 
+func TestSupplierAccessTokenLifecycle(t *testing.T) {
+	user, legacy := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleChannelAdminUser).Error)
+	dashboard := newAccessTokenTestRouter()
+	dashboard.GET("/optional", middleware.TryUserAuth(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	identity, browser := createAccessTokenTestSession(t, user.Id, "supplier-session")
+	const tokens = "/api/user/access_tokens"
+	for _, suffix := range []string{"/catalog", "/scopes"} {
+		resp := accessTokenRequest(dashboard, "GET", tokens+suffix, browser, "", "")
+		require.Equal(t, 200, resp.Code)
+		assert.Contains(t, resp.Body.String(), `"resource":"owned_channel"`)
+		assert.NotContains(t, resp.Body.String(), `"resource":"api_key"`)
+		assert.NotContains(t, resp.Body.String(), `"resource":"channel"`)
+		if suffix == "/catalog" {
+			assert.Contains(t, resp.Body.String(), `"max_tokens":0`)
+			assert.NotContains(t, resp.Body.String(), `"max_expiry_days"`)
+		}
+	}
+	now := common.GetTimestamp()
+	payload := func(scope string, end int64) string {
+		return fmt.Sprintf(`{"name":"importer","scopes":[%q],"expires_at":%d}`, scope, end)
+	}
+	end := int64(0)
+	for _, body := range []string{
+		payload("profile:read", end), payload("api_key:write", end), payload("channel:write", end), payload("log:read", end),
+		payload(model.SupplierReadScope, -1), payload(model.SupplierReadScope, now),
+	} {
+		assert.Equal(t, 400, accessTokenRequest(dashboard, "POST", tokens, browser, "", body).Code)
+	}
+	body := payload(model.SupplierReadScope, end)
+	assert.Equal(t, 403, accessTokenRequest(dashboard, "POST", tokens, browser, "", body).Code)
+	proof := issueAccessTokenGenerateProof(t, identity, end, model.SupplierReadScope)
+	resp := accessTokenRequest(dashboard, "POST", tokens, browser, proof, body)
+	require.Equal(t, 200, resp.Code)
+	var created struct {
+		Data struct {
+			Token string          `json:"token"`
+			Item  accessTokenItem `json:"item"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &created))
+	raw := created.Data.Token
+	id := created.Data.Item.Id
+	require.NotEmpty(t, raw)
+	require.Positive(t, id)
+	require.Zero(t, created.Data.Item.ExpiresAt)
+	assert.Contains(t, accessTokenRequest(dashboard, "POST", tokens, browser, proof, body).Body.String(), "SECURITY_PROOF_CONSUMED")
+	assert.NotContains(t, accessTokenRequest(dashboard, "GET", tokens, browser, "", "").Body.String(), raw)
+	for _, until := range []int64{now + 900, now + 365*86400} {
+		proof := issueAccessTokenGenerateProof(t, identity, until, model.SupplierReadScope)
+		resp := accessTokenRequest(dashboard, "POST", tokens, browser, proof, payload(model.SupplierReadScope, until))
+		require.Equal(t, http.StatusOK, resp.Code)
+		require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &created))
+		require.Equal(t, until, created.Data.Item.ExpiresAt)
+	}
+	stored, err := model.ListUserAccessTokens(user.Id)
+	require.NoError(t, err)
+	require.Len(t, stored, 3)
+	for _, path := range []string{tokens, "/api/user/self", "/optional"} {
+		assert.Equal(t, 401, accessTokenRequest(dashboard, "GET", path, raw, "", "").Code)
+	}
+
+	// Exercise a scoped PAT on the supplier router, independently from the
+	// site's dashboard and without issuing real requests to any provider.
+	supplier := gin.New()
+	ok := func(c *gin.Context) {
+		assert.Equal(t, user.Id, c.GetInt("id"))
+		assert.Equal(t, id, c.GetInt("access_token_id"))
+		_, session := middleware.GetSessionAuthIdentity(c)
+		assert.False(t, session)
+		common.ApiSuccess(c, nil)
+	}
+	const path = "/api/channel/"
+	supplier.GET(path, middleware.SupplierAuth(model.SupplierReadScope), ok)
+	supplier.POST(path, middleware.SupplierAuth(model.SupplierWriteScope), ok)
+	for _, credential := range []string{legacy, browser, "sk-not-a-supplier-token"} {
+		assert.Equal(t, 401, accessTokenRequest(supplier, "GET", path, credential, "", "").Code)
+	}
+	assert.Equal(t, 200, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	assert.Equal(t, 403, accessTokenRequest(supplier, "POST", path, raw, "", "").Code)
+	for _, tc := range []struct {
+		header string
+		want   int
+	}{{fmt.Sprint(user.Id), 200}, {fmt.Sprint(user.Id + 1), 403}} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", raw)
+		r.Header.Set("New-Api-User", tc.header)
+		w := httptest.NewRecorder()
+		supplier.ServeHTTP(w, r)
+		assert.Equal(t, tc.want, w.Code)
+	}
+	for _, header := range []string{"Authorization", "New-Api-User"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "Bearer "+raw)
+		r.Header.Set("New-Api-User", fmt.Sprint(user.Id))
+		r.Header.Add(header, r.Header.Get(header))
+		w := httptest.NewRecorder()
+		supplier.ServeHTTP(w, r)
+		assert.Contains(t, []int{401, 403}, w.Code)
+	}
+	// Simulate stale or inconsistent grants by bypassing the normal
+	// transactional revocation. Neither host should accept such a credential.
+	users := func() *gorm.DB { return model.DB.Model(&model.User{}).Where("id = ?", user.Id) }
+	require.NoError(t, users().Update("role", common.RoleAdminUser).Error)
+	assert.Equal(t, 401, accessTokenRequest(dashboard, "GET", "/optional", raw, "", "").Code)
+	assert.Equal(t, 403, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	require.NoError(t, users().Updates(map[string]any{"role": common.RoleChannelAdminUser, "status": common.UserStatusDisabled}).Error)
+	assert.Equal(t, 403, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	require.NoError(t, users().Update("status", common.UserStatusEnabled).Error)
+	grant := func() *gorm.DB { return model.DB.Model(&model.UserAccessToken{}).Where("id = ?", id) }
+	require.NoError(t, grant().Update("expires_at", now-1).Error)
+	assert.Equal(t, 401, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	require.NoError(t, grant().Updates(map[string]any{"expires_at": end, "scopes": `["owned_channel:read","channel:write"]`}).Error)
+	assert.Equal(t, 403, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	require.NoError(t, grant().Update("scopes", `["owned_channel:read"]`).Error)
+	tokenPath := fmt.Sprintf("%s/%d", tokens, id)
+	edit := `{"name":"writer","scopes":["owned_channel:write"]}`
+	assert.Equal(t, 400, accessTokenRequest(dashboard, "PATCH", tokenPath, browser, "", `{"name":"bad","scopes":["owned_channel:read","channel:write"]}`).Code)
+	assert.Equal(t, 403, accessTokenRequest(dashboard, "PATCH", tokenPath, browser, "", edit).Code)
+	updateProof := issueAccessTokenUpdateProof(t, identity, id, model.SupplierWriteScope)
+	require.Equal(t, 200, accessTokenRequest(dashboard, "PATCH", tokenPath, browser, updateProof, edit).Code)
+	assert.Equal(t, 403, accessTokenRequest(supplier, "GET", path, raw, "", "").Code)
+	assert.Equal(t, 200, accessTokenRequest(supplier, "POST", path, raw, "", "").Code)
+	assert.Equal(t, 403, accessTokenRequest(dashboard, "DELETE", tokenPath, browser, "", "").Code)
+	revoke := issueAccessTokenRevokeProof(t, identity, service.AccessTokenRevokeContext{TokenID: id})
+	require.Equal(t, 200, accessTokenRequest(dashboard, "DELETE", tokenPath, browser, revoke, "").Code)
+	assert.Equal(t, 401, accessTokenRequest(supplier, "POST", path, raw, "", "").Code)
+	var history []model.AuditLog
+	require.NoError(t, model.LOG_DB.Find(&history).Error)
+	encoded, err := common.Marshal(history)
+	require.NoError(t, err)
+	for _, secret := range []string{raw, browser, proof, updateProof, revoke} {
+		assert.NotContains(t, string(encoded), secret)
+	}
+	assert.Contains(t, string(encoded), model.AccessTokenFingerprint(raw))
+	assert.Contains(t, string(encoded), "user_mismatch")
+}
+
 func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 	user, legacy := setupAccessTokenAudit(t)
 	router := newAccessTokenTestRouter()

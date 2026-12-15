@@ -115,6 +115,7 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
 		logs[i].ChannelName = ""
+		logs[i].UpstreamRequestId = ""
 		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
 	}
 	assignDisplayLogIds(logs, startIdx)
@@ -478,7 +479,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 }
 
 // LogFilter is the usage-log search shared by the log list and the log export.
-// Username and Channel are administrator filters.
+// Username, Channel and UpstreamRequestId are administrator filters.
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -490,6 +491,14 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+}
+
+// Enforce the projection boundary for internal callers as well as the API.
+func (f LogFilter) applyUser(tx *gorm.DB, userId int) (*gorm.DB, error) {
+	if f.UpstreamRequestId != "" {
+		return nil, common.NewMessage("You do not have permission to perform this action.")
+	}
+	return f.apply(tx.Where("logs.user_id = ?", userId))
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -594,7 +603,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+	tx, err := filter.applyUser(LOG_DB, userId)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -649,7 +658,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 // StreamUserLogs is StreamAllLogs for one user's own logs, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where("logs.user_id = ?", userId))
+	tx, err := filter.applyUser(LOG_DB.WithContext(ctx), userId)
 	if err != nil {
 		return err
 	}
@@ -658,6 +667,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		count++
 		log.Id = count
 		log.ChannelName = ""
+		log.UpstreamRequestId = ""
 		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
 		return fn(log)
 	})

@@ -836,6 +836,10 @@ func AddChannel(c *gin.Context) {
 	if addChannelRequest.Channel != nil {
 		addChannelRequest.Channel.OwnerUserID = 0
 		addChannelRequest.Channel.OwnedApprovedAt = 0
+		info := addChannelRequest.Channel.GetOtherInfo()
+		if model.StripManagedChannelInfo(info) {
+			addChannelRequest.Channel.SetOtherInfo(info)
+		}
 	}
 
 	// Binding a plugin needs the same permission on a New API channel as the
@@ -1088,12 +1092,16 @@ func platformStatusHook(c *gin.Context, selection *gorm.DB, status int, action, 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 	var destinations []model.Channel
-	if err := selection.WithContext(ctx).Model(&model.Channel{}).Select("id", "base_url").Where("owner_user_id <> 0").Find(&destinations).Error; err != nil {
+	if err := selection.WithContext(ctx).Model(&model.Channel{}).Select("id", "base_url", "platform_blocked").Where("owner_user_id <> 0").Find(&destinations).Error; err != nil {
 		return nil, err
 	}
 	validated := make(map[int]string, len(destinations))
 	origins := make(map[string]bool)
+	root := c.GetInt("role") == common.RoleRootUser
 	for _, ch := range destinations {
+		if ch.PlatformBlocked && !root {
+			return nil, errSupplierPlatformBlocked
+		}
 		if ch.BaseURL == nil {
 			return nil, common.NewMessage("Invalid base URL")
 		}
@@ -1104,6 +1112,10 @@ func platformStatusHook(c *gin.Context, selection *gorm.DB, status int, action, 
 		validated[ch.Id] = *ch.BaseURL
 	}
 	return func(tx *gorm.DB, before, after *model.Channel) error {
+		// Single, batch and tag actions all recheck the locked pre-image.
+		if before.OwnerUserID != 0 && before.PlatformBlocked && !root {
+			return errSupplierPlatformBlocked
+		}
 		if after.OwnerUserID != 0 && (after.BaseURL == nil || validated[after.Id] == "" || *after.BaseURL != validated[after.Id]) {
 			return common.NewMessage("Invalid base URL")
 		}
@@ -1177,6 +1189,8 @@ func EditTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Tag cannot be empty")
 		return
 	}
+	// The original tag editor keeps its ChannelWrite route permission.
+	// Only the dedicated /channel/weights API requires Root authorization.
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
@@ -1520,6 +1534,32 @@ func UpdateChannel(c *gin.Context) {
 				if index >= stored.ChannelInfo.MultiKeySize {
 					delete(stored.ChannelInfo.MultiKeyStatusList, index)
 				}
+			}
+		}
+		if _, ok := requestData["other_info"]; ok {
+			info := channel.GetOtherInfo()
+			storedInfo := stored.GetOtherInfo()
+			hadProposedRecovery := model.StripManagedChannelInfo(info)
+			for k, v := range storedInfo {
+				if strings.HasPrefix(k, "automation_") || k == "cooldown_until" || model.IsSupplierRoutingMetadata(k) {
+					if info == nil {
+						info = make(map[string]any)
+					}
+					info[k] = v
+					hadProposedRecovery = true
+				}
+			}
+			for _, field := range []string{model.SKU429RecoveryLeaseKey, model.SKU429RecoveryPhaseKey} {
+				if value, exists := storedInfo[field]; exists {
+					if info == nil {
+						info = make(map[string]any)
+					}
+					info[field] = value
+					hadProposedRecovery = true
+				}
+			}
+			if hadProposedRecovery {
+				channel.SetOtherInfo(info)
 			}
 		}
 		if err := tx.Model(stored).Omit("id", "key", "channel_info", "owner_user_id", "owned_approved_at", "status", "platform_blocked").Updates(&channel.Channel).Error; err != nil {
@@ -1959,6 +1999,9 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	if info := clone.GetOtherInfo(); model.StripManagedChannelInfo(info) {
+		clone.SetOtherInfo(info)
+	}
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0

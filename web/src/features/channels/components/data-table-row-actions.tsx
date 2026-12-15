@@ -54,6 +54,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { platformAutomation } from '@/features/owned-channels/lib/supplier-route'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -77,6 +78,7 @@ import {
 import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { useChannels } from './channels-provider'
+import { AutomationClearDialog } from './dialogs/automation-clear-dialog'
 
 interface DataTableRowActionsProps {
   row: Row<Channel>
@@ -91,6 +93,14 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { setOpen, setCurrentRow, upstream } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const automation =
+    currentUser?.role === ROLE.SUPER_ADMIN
+      ? platformAutomation(channel.other_info)
+      : undefined
+  const [clearOperation, setClearOperation] = useState<{
+    channelId: number
+    operationId: string
+  } | null>(null)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
@@ -271,6 +281,19 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <span className='sr-only'>{t('Open menu')}</span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
+          {automation?.automation_state && automation.automation_operation && (
+            <DropdownMenuItem
+              onClick={() =>
+                automation.automation_operation &&
+                setClearOperation({
+                  channelId: channel.id,
+                  operationId: automation.automation_operation,
+                })
+              }
+            >
+              {t('Clear automation hold')}
+            </DropdownMenuItem>
+          )}
           {!!channel.owner_user_id && (
             <DropdownMenuItem
               onClick={() => {
@@ -402,6 +425,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuContent>
       </DropdownMenu>
 
+      {currentUser?.role === ROLE.SUPER_ADMIN &&
+        clearOperation &&
+        clearOperation.channelId === channel.id && (
+          <AutomationClearDialog
+            channelId={channel.id}
+            operationId={clearOperation.operationId}
+            close={() => setClearOperation(null)}
+          />
+        )}
       <ConfirmDialog
         open={deleteConfirmOpen}
         onOpenChange={setDeleteConfirmOpen}

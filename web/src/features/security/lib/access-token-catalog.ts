@@ -26,6 +26,25 @@ const GROUP_LABELS: Record<AccessTokenGroup, string> = {
   system: 'System',
 }
 
+// Keep the supplier picker restricted even if a cached catalog came from
+// an earlier role. The server independently enforces every grant.
+export function supplierTokenCatalog(
+  catalog?: AccessTokenCatalog
+): AccessTokenCatalog | undefined {
+  const owned = catalog?.groups
+    .flatMap((group) => group.resources)
+    .find((resource) => resource.resource === 'owned_channel')
+  if (!catalog || !owned) return undefined
+  const actions = owned.actions.filter(
+    ({ action }) => action === 'read' || action === 'write'
+  )
+  if (!actions.length) return undefined
+  return {
+    ...catalog,
+    groups: [{ group: 'personal', resources: [{ ...owned, actions }] }],
+  }
+}
+
 // accessTokenPermissionGroups lists the catalog groups that offer at least one
 // resource, labelled for the permission picker.
 export function accessTokenPermissionGroups(

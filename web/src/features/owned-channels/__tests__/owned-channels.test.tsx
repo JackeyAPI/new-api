@@ -32,6 +32,7 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { MobileDrawer } from '@/components/layout/components/mobile-drawer'
@@ -44,6 +45,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { OwnedChannels } from '..'
+import { getMyGrant } from '../api'
 
 const channel = {
   id: 27,
@@ -65,10 +67,11 @@ function page(items: unknown[], total = items.length) {
   }
 }
 
-function renderChannels() {
-  const client = new QueryClient({
+function renderChannels(
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+) {
   const rootRoute = createRootRoute()
   const routeTree = rootRoute.addChildren([
     createRoute({ getParentRoute: () => rootRoute, path: '/channels' }),
@@ -294,14 +297,115 @@ test.each([
   }
 )
 
-test('a platform block disables the owner enable action', async () => {
-  vi.spyOn(api, 'get').mockResolvedValue(
-    page([{ ...channel, status: 2, platform_blocked: true }])
-  )
+test('platform holds block enabling but still allow service and route edits on a paused channel', async () => {
+  mockRouting({
+    ...active,
+    status: 2,
+    service_state: 'blocked',
+    platform_blocked: true,
+    multi_key: true,
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: { launches: [{ id: 27, state: 'paused' }] } },
+  })
   renderChannels()
+  expect(await screen.findByText('Disabled by platform')).toBeVisible()
   expect(
-    await screen.findByRole('button', { name: 'Blocked by platform' })
-  ).toBeDisabled()
+    screen.getByText(
+      'Disabled by the platform. Contact an administrator to re-enable this channel.'
+    )
+  ).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Test Connection' })).toBeEnabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  expect(await screen.findByRole('menuitem', { name: 'Edit' })).toBeEnabled()
+  await userEvent.keyboard('{Escape}')
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Adjust weight' })
+  )
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByRole('switch', { name: 'Enabled' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  expect(dialog.getByRole('switch', { name: 'Enabled' })).not.toBeChecked()
+  expect(dialog.getByText(/Contact an administrator/)).toBeVisible()
+  const weight = dialog.getByRole('spinbutton', { name: 'Target weight' })
+  await userEvent.clear(weight)
+  await userEvent.type(weight, '25')
+  await userEvent.click(dialog.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      priority: 1,
+      weight: 25,
+      status: 2,
+    })
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+test('a platform hold arriving during a route edit overrides the stale enable switch', async () => {
+  let blocked = false
+  vi.spyOn(api, 'get').mockImplementation(async (path) =>
+    path === '/api/owned-channel/grant'
+      ? { data: { success: true, data: grant } }
+      : page([{ ...active, platform_blocked: blocked }])
+  )
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: { launches: [{ id: 27, state: 'paused' }] },
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  renderChannels(client)
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Adjust weight' })
+  )
+  const dlg = within(await screen.findByRole('dialog'))
+  expect(dlg.getByRole('switch', { name: 'Enabled' })).toBeChecked()
+  blocked = true
+  await client.invalidateQueries({ queryKey: ['owned-channels'] })
+  await waitFor(() =>
+    expect(dlg.getByRole('switch', { name: 'Enabled' })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    )
+  )
+  expect(dlg.getByRole('switch', { name: 'Enabled' })).not.toBeChecked()
+  await userEvent.click(dlg.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/owned-channel/27/route',
+      expect.objectContaining({ status: 2 })
+    )
+  )
+})
+
+test('an approved channel can be deleted even during a platform hold after confirmation', async () => {
+  mockRouting({
+    ...active,
+    status: 2,
+    platform_blocked: true,
+    service_state: 'blocked',
+  })
+  const remove = vi
+    .spyOn(api, 'delete')
+    .mockResolvedValue({ data: { success: true } })
+  renderChannels()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Open menu' })
+  )
+  await userEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }))
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(remove).not.toHaveBeenCalled()
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete' }))
+  await waitFor(() =>
+    expect(remove).toHaveBeenCalledWith('/api/owned-channel/27')
+  )
 })
 
 test('the standard page opens the shared channel create drawer', async () => {
@@ -364,7 +468,9 @@ test('replacing all keys in the selected channel requires confirmation', async (
     confirm.getByText(/new requests on this live channel/i)
   ).toBeInTheDocument()
   expect(patch).not.toHaveBeenCalled()
-  await user.click(confirm.getByRole('button', { name: 'Verify and replace' }))
+  await user.click(
+    confirm.getByRole('button', { name: 'Replace all existing keys' })
+  )
 
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
@@ -376,16 +482,19 @@ test('replacing all keys in the selected channel requires confirmation', async (
   await user.click(manager.getByRole('button', { name: 'Update Channel' }))
   await user.click(
     within(await screen.findByRole('alertdialog')).getByRole('button', {
-      name: 'Verify and replace',
+      name: 'Replace all existing keys',
     })
   )
   await waitFor(() =>
-    expect(patch).toHaveBeenCalledWith('/api/owned-channel/27/keys', {
-      expected_base_url: channel.base_url,
-      expected_type: channel.type,
-      action: 'replace',
-      keys: 'replacement-credential-corrected',
-    })
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/27',
+      expect.objectContaining({
+        expected_base_url: channel.base_url,
+        expected_type: channel.type,
+        key_mode: 'replace',
+        keys: 'replacement-credential-corrected',
+      })
+    )
   )
   await waitFor(() =>
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -403,7 +512,7 @@ test('the row action links to standard usage logs with its own channel selected'
   ).toHaveAttribute('href', '/usage-logs/common?channel=27')
 })
 
-test('approved suppliers can test or rotate credentials while configuration stays locked after a pause', async () => {
+test('approved suppliers can test and discover models after a pause', async () => {
   const post = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: [{ model: 'example-model', time: 0.02 }] },
   })
@@ -428,7 +537,7 @@ test('approved suppliers can test or rotate credentials while configuration stay
   expect(await screen.findByRole('menuitem', { name: 'Edit' })).toBeEnabled()
   expect(
     screen.getByRole('menuitem', { name: 'Fetch Models' })
-  ).toHaveAttribute('aria-disabled', 'true')
+  ).not.toHaveAttribute('aria-disabled', 'true')
   expect(
     screen.queryByRole('menuitem', { name: 'Manage Keys' })
   ).not.toBeInTheDocument()
@@ -466,4 +575,380 @@ test('production pause explains routing impact before changing status', async ()
   await userEvent.click(screen.getByRole('button', { name: 'Pause Channel' }))
   expect(await screen.findByText(/Pausing removes this channel/)).toBeVisible()
   expect(patch).not.toHaveBeenCalled()
+})
+
+const grant = {
+  owner_user_id: 8,
+  enabled: true,
+  groups: ['sku'],
+  hosts: ['upstream.example'],
+  max_weight: 500,
+  revision: 3,
+}
+const active = {
+  ...channel,
+  group: 'sku',
+  weight: 200,
+  priority: 1,
+  owned_approved_at: 100,
+  service_state: 'ready',
+}
+function mockRouting(row: unknown, override = grant) {
+  vi.spyOn(api, 'get').mockImplementation(async (path) =>
+    path === '/api/owned-channel/grant'
+      ? { data: { success: true, data: override } }
+      : page([row])
+  )
+}
+
+test('supplier can increase weight during protection and sees the five-minute share warning without being blocked', async () => {
+  const row = {
+    ...active,
+    protected_until: Date.now() / 1000 + 500,
+    share_alert_at: Math.floor(Date.now() / 1000),
+  }
+  mockRouting(row)
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: { launches: [{ id: 27, state: 'active' }] },
+    },
+  })
+  renderChannels()
+  expect(await screen.findByText(/Share rose/)).toBeVisible()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Adjust weight' })
+  )
+  const field = await screen.findByRole('spinbutton', { name: 'Target weight' })
+  await userEvent.clear(field)
+  await userEvent.type(field, '501')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  expect(post).not.toHaveBeenCalled()
+  await userEvent.clear(field)
+  await userEvent.type(field, '500')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      weight: 500,
+      priority: 1,
+      status: 1,
+    })
+  )
+})
+
+test('isolated supplier channels show the cause and allow manual override', async () => {
+  const row = {
+    ...active,
+    status: 2,
+    service_state: 'paused',
+    automation_state: 'isolated',
+    automation_reason: 'rate_limit',
+  }
+  mockRouting(row)
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  renderChannels()
+  expect(await screen.findByText('Rate limit cooldown')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Enable' })).toBeEnabled()
+  expect(
+    await screen.findByRole('button', { name: 'Adjust weight' })
+  ).toBeEnabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Enable' }))
+  await userEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Enable',
+    })
+  )
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/status', {
+      status: 1,
+    })
+  )
+})
+
+test('a multi-key draft can launch with an explicit priority of zero', async () => {
+  const row = {
+    ...channel,
+    multi_key: true,
+    owned_approved_at: 0,
+    status: 2,
+    service_state: 'pending',
+  }
+  mockRouting(row)
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        launches: [{ id: 27, state: 'active' }],
+      },
+    },
+  })
+  renderChannels()
+  const enable = await screen.findByRole('button', { name: 'Enable' })
+  await waitFor(() => expect(enable).toBeEnabled())
+  await userEvent.click(enable)
+  const dialog = within(await screen.findByRole('dialog'))
+  const priority = dialog.getByRole('spinbutton', { name: 'Priority' })
+  expect(priority).toHaveValue(1)
+  await userEvent.clear(priority)
+  await userEvent.type(priority, '0')
+  await userEvent.type(
+    dialog.getByRole('spinbutton', { name: 'Target weight' }),
+    '20'
+  )
+  await userEvent.click(dialog.getByRole('button', { name: 'Launch channel' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      weight: 20,
+      priority: 0,
+      status: 1,
+    })
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+})
+
+test('a braked channel accepts priority-only changes and respects the supplier cap', async () => {
+  const row = {
+    ...active,
+    weight: 10,
+    automation_state: 'braked',
+    protected_until: Date.now() / 1000 + 300,
+  }
+  mockRouting(row)
+  const post = vi.spyOn(api, 'post')
+  renderChannels()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Adjust weight' })
+  )
+  const weight = screen.getByRole('spinbutton', { name: 'Target weight' })
+  expect(weight).toHaveAttribute('max', '500')
+  post.mockResolvedValue({
+    data: { success: true, data: { launches: [{ id: 27, state: 'active' }] } },
+  })
+  const priority = screen.getByRole('spinbutton', { name: 'Priority' })
+  await userEvent.clear(priority)
+  await userEvent.type(priority, '0')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      weight: 10,
+      priority: 0,
+      status: 1,
+    })
+  )
+})
+
+test.each([null, undefined])(
+  'a malformed grant with hosts=%j does not advertise unrestricted host access',
+  async (hosts) => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { ...grant, hosts } },
+    })
+    await expect(getMyGrant(new AbortController().signal)).rejects.toThrow(
+      'Invalid parameters'
+    )
+  }
+)
+
+test.each([
+  { hosts: [], display: 'All public hosts that pass security checks' },
+  {
+    hosts: ['one.example', 'two.example:8443'],
+    display: 'one.example, two.example:8443',
+  },
+])(
+  'draft launch shows effective upstream access for $hosts',
+  async ({ hosts, display }) => {
+    mockRouting(
+      {
+        ...channel,
+        multi_key: false,
+        owned_approved_at: 0,
+        status: 2,
+        service_state: 'pending',
+      },
+      { ...grant, hosts }
+    )
+    renderChannels()
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Launch channel' })
+    )
+    expect(
+      await screen.findByText(`Allowed upstream hosts · ${display}`)
+    ).toBeVisible()
+  }
+)
+
+test('draft requires explicit group selection and reports an unpriced model without claiming activation', async () => {
+  const row = {
+    ...channel,
+    multi_key: false,
+    owned_approved_at: 0,
+    status: 2,
+    service_state: 'pending',
+  }
+  mockRouting(row, { ...grant, groups: ['sku', 'test'] })
+  const warning = vi.spyOn(toast, 'warning')
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        launches: [{ id: 27, state: 'failed', reason: 'price_missing' }],
+      },
+    },
+  })
+  const user = userEvent.setup()
+  renderChannels()
+  await user.click(
+    await screen.findByRole('button', { name: 'Launch channel' })
+  )
+  const dialog = within(await screen.findByRole('dialog'))
+  await user.type(
+    dialog.getByRole('spinbutton', { name: 'Target weight' }),
+    '20'
+  )
+  await user.click(dialog.getByRole('button', { name: 'Launch channel' }))
+  expect(
+    await dialog.findByText('Choose authorized groups within 64 bytes.')
+  ).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  await user.click(dialog.getByPlaceholderText('Authorized groups'))
+  await user.click(await screen.findByText('test'))
+  await user.keyboard('{Escape}')
+  await user.click(dialog.getByRole('button', { name: 'Launch channel' }))
+  await waitFor(() =>
+    expect(warning).toHaveBeenCalledWith(
+      'Model price missing. Ask the platform to set it.'
+    )
+  )
+  expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+    group: 'test',
+    weight: 20,
+    priority: 1,
+    status: 1,
+  })
+})
+
+test.each(['trial', 'paused', 'manual', 'recovering'])(
+  'a channel in %s can manually override automation',
+  async (state) => {
+    mockRouting({ ...active, automation_state: state })
+    renderChannels()
+    await screen.findByText(/Partner Relay/)
+    expect(
+      await screen.findByRole('button', { name: 'Adjust weight' })
+    ).toBeEnabled()
+  }
+)
+
+test('optional routing preview is scoped to the supplier, invalidated on edit, and a ten-point warning does not block saving', async () => {
+  mockRouting(active)
+  const post = vi.spyOn(api, 'post').mockImplementation(async (path) => {
+    if (path.endsWith('/route-preview')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            shares: [
+              {
+                group: 'sku',
+                model: 'example-model',
+                before_pct: 10,
+                after_pct: 21.5,
+                owner_before_pct: 13,
+                owner_after_pct: 24,
+                alert: true,
+                foreign_channel_name: 'hidden vendor',
+              },
+            ],
+          },
+        },
+      }
+    }
+    return {
+      data: {
+        success: true,
+        data: { launches: [{ id: 27, state: 'active' }] },
+      },
+    }
+  })
+  renderChannels()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Adjust weight' }))
+  const weight = screen.getByRole('spinbutton', { name: 'Target weight' })
+  await user.clear(weight)
+  await user.type(weight, '450')
+  expect(post).not.toHaveBeenCalled()
+  const peek = () =>
+    user.click(screen.getByRole('button', { name: 'Preview traffic shares' }))
+  await peek()
+  expect(await screen.findByText(/10% → 21.5%/)).toBeVisible()
+  expect(screen.getByText(/13% → 24%/)).toBeVisible()
+  expect(screen.queryByText(/hidden vendor/)).not.toBeInTheDocument()
+  expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route-preview', {
+    group: 'sku',
+    weight: 450,
+    priority: 1,
+  })
+  expect(
+    screen.getByText(/rise of at least 10 percentage points/)
+  ).toBeVisible()
+  await user.clear(weight)
+  expect(screen.queryByText(/13% → 24%/)).not.toBeInTheDocument()
+  await user.type(weight, '420')
+  await peek()
+  expect(
+    await screen.findByText(/rise of at least 10 percentage points/)
+  ).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      weight: 420,
+      priority: 1,
+      status: 1,
+    })
+  )
+})
+
+test('an unavailable preview does not perform or prevent the actual weight change', async () => {
+  mockRouting(active)
+  const post = vi.spyOn(api, 'post').mockImplementation(async (path) =>
+    path.endsWith('/route-preview')
+      ? { data: { success: false, message: 'No preview' } }
+      : {
+          data: {
+            success: true,
+            data: { launches: [{ id: 27, state: 'active' }] },
+          },
+        }
+  )
+  renderChannels()
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Adjust weight' }))
+  const weight = screen.getByRole('spinbutton', { name: 'Target weight' })
+  await user.clear(weight)
+  await user.type(weight, '200')
+  await user.click(
+    screen.getByRole('button', { name: 'Preview traffic shares' })
+  )
+  expect(await screen.findByText('Preview unavailable')).toBeVisible()
+  expect(post).toHaveBeenCalledTimes(1)
+  await user.clear(weight)
+  await user.type(weight, '80')
+  await user.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/27/route', {
+      group: 'sku',
+      weight: 80,
+      priority: 1,
+      status: 1,
+    })
+  )
 })

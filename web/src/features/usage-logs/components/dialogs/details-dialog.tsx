@@ -1295,6 +1295,20 @@ export function DetailsDialog(props: DetailsDialogProps) {
                 value={other.stream_status.end_reason}
               />
             )}
+            {other.stream_status.error_code && (
+              <DetailRow
+                label={t('Error Code')}
+                value={other.stream_status.error_code}
+                mono
+              />
+            )}
+            {other.stream_status.error_type && (
+              <DetailRow
+                label={t('Error Type')}
+                value={other.stream_status.error_type}
+                mono
+              />
+            )}
             {(other.stream_status.error_count ?? 0) > 0 && (
               <DetailRow
                 label={t('Soft Errors')}

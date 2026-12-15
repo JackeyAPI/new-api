@@ -31,8 +31,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	info.UsageEvidence.ObserveResponses(responseBody, false, &responsesResponse)
+	if replyErr := responsesReplyError(info, &responsesResponse, resp.StatusCode); replyErr != nil {
+		return nil, replyErr
 	}
 
 	info.ObserveResponseModel(responsesResponse.Model)
@@ -101,6 +102,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if outcome := info.StreamStatus.OutcomeSnapshot(); outcome.Response == relaycommon.ResponseOutcomeFailed {
+		logger.LogWarn(c, "responses_stream_failed channel_id=%d upstream_http_status=%d end_reason=%q error_code=%q error_type=%q upstream_request_id=%q response_id=%q",
+			info.GetChannelID(), resp.StatusCode, outcome.EndReason, relaycommon.StreamDiagnosticToken(outcome.ErrorCode),
+			relaycommon.StreamDiagnosticToken(outcome.ErrorType), service.UpstreamRequestID(resp.Header), info.UsageEvidence.ResponseID)
+	}
 	return accumulator.Finish(), nil
 }
 

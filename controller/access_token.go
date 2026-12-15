@@ -14,7 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// accessTokenMinLifetimeSecs is the shortest expiry a new access token may have.
+// accessTokenMinLifetimeSecs is the minimum lifetime for dashboard API tokens.
 const accessTokenMinLifetimeSecs = 60 * 60
 
 type accessTokenItem struct {
@@ -71,7 +71,7 @@ func ListAccessTokens(c *gin.Context) {
 		items = append(items, newAccessTokenItem(&tokens[i]))
 	}
 	var legacy gin.H
-	if !model.LegacyAccessTokensRetired(common.GetTimestamp()) {
+	if c.GetInt("role") != common.RoleChannelAdminUser && !model.LegacyAccessTokensRetired(common.GetTimestamp()) {
 		status, err := model.GetUserAccessTokenStatus(identity.UserID)
 		if err != nil {
 			writeSecurityOperationError(c, err)
@@ -96,17 +96,25 @@ func GetAccessTokenCatalog(c *gin.Context) {
 	if !ok {
 		return
 	}
-	common.ApiSuccess(c, gin.H{
+	data := gin.H{
 		"groups":              service.AccessTokenCatalog(identity.UserID, c.GetInt("role")),
 		"max_tokens":          service.AccessTokenMaxPerUser,
 		"default_expiry_days": service.AccessTokenDefaultExpiryDays,
-	})
+	}
+	if c.GetInt("role") == common.RoleChannelAdminUser {
+		data["max_tokens"] = 0 // No count limit for supplier-only credentials.
+	}
+	common.ApiSuccess(c, data)
 }
 
 // GetAccessTokenScopes returns the unfiltered scope labels used to describe
 // stored grants, such as those in audit records.
 func GetAccessTokenScopes(c *gin.Context) {
 	if _, ok := requireBrowserSession(c); !ok {
+		return
+	}
+	if c.GetInt("role") == common.RoleChannelAdminUser {
+		common.ApiSuccess(c, gin.H{"resources": []service.AccessTokenResource{service.SupplierAccessTokenResource()}})
 		return
 	}
 	common.ApiSuccess(c, gin.H{"resources": service.AccessTokenScopeDictionary()})
@@ -130,7 +138,12 @@ func CreateAccessToken(c *gin.Context) {
 		return
 	}
 	now := common.GetTimestamp()
-	if req.ExpiresAt != 0 && req.ExpiresAt < now+accessTokenMinLifetimeSecs {
+	if c.GetInt("role") == common.RoleChannelAdminUser {
+		if req.ExpiresAt != 0 && req.ExpiresAt <= now {
+			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_EXPIRY_INVALID", "Invalid parameters")
+			return
+		}
+	} else if req.ExpiresAt != 0 && req.ExpiresAt < now+accessTokenMinLifetimeSecs {
 		writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_EXPIRY_INVALID", "Access token expiry must be at least one hour from now.")
 		return
 	}

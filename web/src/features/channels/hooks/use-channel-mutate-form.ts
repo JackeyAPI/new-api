@@ -23,8 +23,11 @@ import { toast } from 'sonner'
 import {
   createOwnedChannel,
   saveOwnedChannel,
-  updateOwnedChannelKeys,
 } from '@/features/owned-channels/api'
+import {
+  isPlatformDisabled,
+  launchNotice,
+} from '@/features/owned-channels/lib/supplier-route'
 import type { OwnedChannel } from '@/features/owned-channels/types'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -48,7 +51,7 @@ import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
   currentRow?: Channel | null
-  owned?: { row?: OwnedChannel | null; locked: boolean }
+  owned?: { row?: OwnedChannel | null; routeEnabled?: boolean }
   getInitialForm: () => ChannelFormValues | undefined
   isEditing: boolean
   isMultiKeyChannel: boolean
@@ -81,7 +84,7 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
     gcTime: props.owned ? 0 : undefined,
     mutationFn: async (
       data: ChannelFormValues
-    ): Promise<{ messageKey: string; channelId?: number }> => {
+    ): Promise<{ messageKey: string; channelId?: number; notice?: string }> => {
       if (props.owned) {
         const row = props.owned.row ?? undefined
         const payload = transformOwnedChannelFormToPayload(
@@ -89,29 +92,49 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
           row,
           props.multiKeyStrategyChanged
         )
-        if (row && props.owned.locked) {
-          const expected = {
-            expected_base_url: row.base_url,
-            expected_type: row.type,
+        const configureRoute = props.owned.routeEnabled
+        if (row) {
+          if (configureRoute) {
+            if (data.priority !== (row.priority ?? 1)) {
+              payload.priority = data.priority
+            }
+            if (data.group.join(',') !== (row.group ?? '')) {
+              payload.group = data.group.join(',')
+            }
+            if (data.weight !== (row.weight ?? 0)) payload.weight = data.weight
+            // A draft's first positive allocation would otherwise mean 'enable'.
+            // Omit status on subsequent configuration-only edits.
+            if (!row.owned_approved_at && (payload.weight ?? 0) > 0) {
+              payload.status =
+                !isPlatformDisabled(row) && data.status === 1 ? 1 : 2
+            } else if (!isPlatformDisabled(row) && data.status !== row.status) {
+              payload.status = data.status
+            }
           }
-          if (payload.keys) {
-            await updateOwnedChannelKeys(row.id, {
-              ...expected,
-              action: payload.key_mode ?? 'replace',
-              keys: payload.keys,
-              strategy: payload.key_strategy,
-            })
-          } else if (payload.key_strategy) {
-            await updateOwnedChannelKeys(row.id, {
-              ...expected,
-              action: 'strategy',
-              strategy: payload.key_strategy,
-            })
+          const result = await saveOwnedChannel(row.id, payload)
+          if (result?.launches) {
+            return {
+              messageKey: SUCCESS_MESSAGES.UPDATED,
+              notice: launchNotice(result),
+            }
           }
-        } else if (row) {
-          await saveOwnedChannel(row.id, payload)
         } else {
-          await createOwnedChannel(payload)
+          const active = configureRoute && data.status === 1
+          const routed = configureRoute && (active || (data.weight ?? 0) > 0)
+          const response = await createOwnedChannel({
+            ...payload,
+            status: active ? 1 : 2,
+            priority: configureRoute ? (data.priority ?? 1) : 1,
+            ...(routed
+              ? { group: data.group.join(','), weight: data.weight }
+              : { weight: 0 }),
+          })
+          if (routed) {
+            return {
+              messageKey: SUCCESS_MESSAGES.CREATED,
+              notice: launchNotice(response),
+            }
+          }
         }
         return {
           messageKey: row ? SUCCESS_MESSAGES.UPDATED : SUCCESS_MESSAGES.CREATED,
@@ -167,7 +190,8 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       }
     },
     onSuccess: (result) => {
-      toast.success(t(result.messageKey))
+      if (result.notice) toast.warning(t(result.notice))
+      else toast.success(t(result.messageKey))
       props.onSuccess()
     },
     onError: (error: unknown) => {

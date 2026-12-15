@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { SupplierGrant } from '@/features/owned-channels/types'
 import type { AuthBundle } from '@/stores/auth-store'
 
 export type VerificationMethod =
@@ -39,6 +40,8 @@ export type SecurityProofScope =
   | 'account.password.set'
   | 'account.password.change'
   | 'account.delete'
+  | 'admin.supplier_grant.update'
+  | 'admin.channel_automation.clear'
   | 'admin.user.create'
   | 'admin.user.update'
   | 'admin.user.delete'
@@ -51,6 +54,11 @@ export type SecurityProofScope =
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
+  | { scope: 'admin.supplier_grant.update'; context: SupplierGrant }
+  | {
+      scope: 'admin.channel_automation.clear'
+      context: { channel_id: number; operation_id: string }
+    }
   | { scope: 'channel.key.read'; context: { channel_id: number } }
   | {
       scope: 'account.binding.bind'
@@ -98,6 +106,8 @@ export type VerificationOperation =
         | 'access_token.update'
         | 'access_token.revoke'
         | `admin.user.${string}`
+        | 'admin.supplier_grant.update'
+        | 'admin.channel_automation.clear'
       >
       context?: Record<string, never>
     }

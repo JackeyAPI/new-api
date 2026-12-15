@@ -329,6 +329,8 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 
 func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
 	t.Helper()
+	// The rate-limit error path translates its response even in isolated runs.
+	require.NoError(t, i18n.Init())
 	user, token := setupResponsesWSRequestTest(t)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -1004,6 +1006,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 	}{
 		{"business rejection", "context_length_exceeded", 400, 1, false, true},
 		{"credentials rejected as 400", "invalid_api_key", 400, 1, false, false},
+		{"no alternative", "server_error", 500, 1, false, false},
 		{"retry succeeds", "server_error", 500, 2, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1023,6 +1026,21 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 			require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "responses-ws-upstream").Update("base_url", upstream.URL).Error)
+			if tc.success {
+				// HTTP 500 excludes the failed channel, including its other keys.
+				// Retain the single-result health check using a distinct peer.
+				peer := &model.Channel{
+					Name: "responses-retry-peer", Key: "retry-peer", Status: common.ChannelStatusEnabled,
+					Type: constant.ChannelTypeOpenAI, Group: "default", Models: "ws-billing",
+					ModelMapping: fixture.channel.ModelMapping, BaseURL: &upstream.URL,
+				}
+				require.NoError(t, model.DB.Create(peer).Error)
+				require.NoError(t, model.DB.Create(&model.Ability{ChannelId: peer.Id, Model: "ws-billing", Group: "default", Enabled: true}).Error)
+				t.Cleanup(func() {
+					require.NoError(t, model.DB.Where("channel_id = ?", peer.Id).Delete(&model.Ability{}).Error)
+					require.NoError(t, model.DB.Delete(peer).Error)
+				})
+			}
 			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello"}`))
 			require.NoError(t, err)
 			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)

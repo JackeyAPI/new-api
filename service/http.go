@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
 	"github.com/gin-gonic/gin"
 )
@@ -23,18 +24,30 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	}
 }
 
+// UpstreamRequestID keeps the same ID in the database and in stream diagnostics.
+func UpstreamRequestID(headers http.Header) string {
+	for _, name := range []string{"apim-request-id", "x-ms-request-id", "x-request-id", common.RequestIdKey} {
+		if id := relaycommon.UpstreamLogID(headers.Get(name)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // ShouldCopyUpstreamHeader checks whether a given upstream response header
 // should be copied to the client response. It returns false for Content-Length
 // (managed separately) and X-Oneapi-Request-Id (to preserve the local instance
 // ID). When the upstream header is X-Oneapi-Request-Id, the value is captured
-// into the Gin context for later logging.
+// into the Gin context unless the HTTP transport already captured a preferred ID.
 func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 	if strings.EqualFold(k, "Content-Length") {
 		return false
 	}
 	if strings.EqualFold(k, common.RequestIdKey) {
-		if c != nil && len(v) > 0 {
-			c.Set(common.UpstreamRequestIdKey, v[0])
+		if c != nil && len(v) > 0 && c.GetString(common.UpstreamRequestIdKey) == "" {
+			if id := relaycommon.UpstreamLogID(v[0]); id != "" {
+				c.Set(common.UpstreamRequestIdKey, id)
+			}
 		}
 		return false
 	}
@@ -71,9 +84,37 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		c.Writer.WriteHeader(http.StatusOK)
 	}
 
-	_, err := io.Copy(c.Writer, body)
+	n, err := io.Copy(c.Writer, body)
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))
 	}
+	value, _ := c.Get(shadowReplyKey)
+	shadow, _ := value.(*RouteShadow)
+	if shadow == nil {
+		c.Writer.Flush()
+		return
+	}
+	// A client can close immediately after receiving a Content-Length reply,
+	// while the relay is still settling. Snapshot cancellation before flushing.
+	ready := err == nil && n > 0 && n == int64(len(data)) && c.Request.Context().Err() == nil
 	c.Writer.Flush()
+	shadow.reply = shadowReplyInterrupted
+	if ready && ResponseFlushError(c.Writer) == nil {
+		shadow.reply = shadowReplyComplete
+	}
+}
+
+// ResponseFlushError checks for a stored write failure after flushing Gin
+// and any middleware buffers. Gin's Flush discards the transport error.
+func ResponseFlushError(writer http.ResponseWriter) error {
+	for {
+		if flusher, ok := writer.(interface{ FlushError() error }); ok {
+			return flusher.FlushError()
+		}
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		writer = unwrapper.Unwrap()
+	}
 }

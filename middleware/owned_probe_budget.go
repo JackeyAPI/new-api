@@ -23,9 +23,21 @@ return 1
 // Reservations for both budgets are indivisible. Count all scheduled calls up front
 // so a failed batch cannot retry indefinitely at the expense of other suppliers.
 func ReserveOwnedProbeRequests(ctx context.Context, ownerID, count int) error {
-	ownerLimit := max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", 120))
-	totalLimit := max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE", 256))
-	if ownerID <= 0 || count <= 0 {
+	if ownerID <= 0 {
+		return common.NewMessage("Invalid parameters")
+	}
+	return reserveProbeRequests(ctx, ownerID, count)
+}
+
+// The reserved ID 0 is shared only by platform-owned recovery probes.
+func ReserveRecoveryProbeRequests(ctx context.Context, count int) error {
+	return reserveProbeRequests(ctx, 0, count)
+}
+
+func reserveProbeRequests(ctx context.Context, ownerID, count int) error {
+	ownerLimit := max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", 600))
+	totalLimit := max(1, common.GetEnvOrDefault("OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE", 1800))
+	if count <= 0 {
 		return common.NewMessage("Invalid parameters")
 	}
 	var allowed bool

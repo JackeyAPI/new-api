@@ -10,10 +10,46 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSKURoutingCapabilityChecksOperateScope(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		role       int
+		scopes     []string
+		canDisable bool
+	}{
+		{"write only", common.RoleRootUser, []string{service.AccessTokenScopeOf(authz.ChannelWrite)}, false},
+		{"operate scope and role", common.RoleRootUser, []string{service.AccessTokenScopeOf(authz.ChannelOperate)}, true},
+		{"operate scope without role", common.RoleCommonUser, []string{service.AccessTokenScopeOf(authz.ChannelOperate)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set("id", 1)
+			ctx.Set("role", tc.role)
+			ctx.Set("use_access_token", true)
+			ctx.Set("access_token_scopes", tc.scopes)
+
+			GetSKURoutingAdjustment(ctx)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response struct {
+				Data struct {
+					CanDisable *bool `json:"can_disable"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.NotNil(t, response.Data.CanDisable)
+			assert.Equal(t, tc.canDisable, *response.Data.CanDisable)
+		})
+	}
+}
 
 func TestChannelHasSensitiveChanges(t *testing.T) {
 	baseURL := "https://api.example.com"

@@ -64,7 +64,10 @@ export function ExportLogsDialog() {
   const startMs = range.start?.getTime()
   const endMs = range.end?.getTime()
   let rangeError: string | null = null
-  if (startMs !== undefined && endMs !== undefined) {
+  if (!isAdminView && searchParams.upstreamRequestId) {
+    // A bookmarked admin filter must never expand to an unfiltered download.
+    rangeError = t('You do not have permission to perform this action.')
+  } else if (startMs !== undefined && endMs !== undefined) {
     if (endMs < startMs) {
       rangeError = t('End time must be after start time')
     } else if (Math.min(endMs, Date.now()) - startMs > maxDays * DAY_MS) {
@@ -95,7 +98,7 @@ export function ExportLogsDialog() {
   }
 
   const handleExport = async () => {
-    if (!range.start || !range.end) return
+    if (!canExport || !range.start || !range.end) return
     const controller = new AbortController()
     abortRef.current = controller
     const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]

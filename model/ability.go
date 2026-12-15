@@ -111,6 +111,10 @@ func GetChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	return getChannelMatching(group, model, retry, filters, nil)
+}
+
+func getChannelMatching(group, model string, retry int, filters []dto.ChannelFilter, accept func(*Channel) bool) (*Channel, error) {
 	if strings.TrimSpace(group) == "" || strings.TrimSpace(model) == "" {
 		return nil, nil
 	}
@@ -119,7 +123,7 @@ func GetChannel(
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities = filterMatchingAbilities(abilities, model, filters, accept)
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
@@ -127,7 +131,7 @@ func GetChannel(
 		if err != nil {
 			return nil, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		abilities = filterMatchingAbilities(abilities, model, filters, accept)
 	}
 	if len(abilities) > 0 {
 		priorities := make([]int64, 0)
@@ -172,6 +176,10 @@ func GetChannel(
 		return nil, nil
 	}
 	err = DB.First(&channel, "id = ?", channel.Id).Error
+	// The selected row may have changed since the candidate query.
+	if err == nil && accept != nil && !accept(&channel) {
+		return nil, nil
+	}
 	if err == nil && channel.OwnerUserID != 0 && !channel.OwnedRouteMatches(group, model) {
 		return nil, nil
 	}
@@ -182,6 +190,10 @@ func GetChannel(
 // predicate used by the memory-cache path. A failed channel lookup fails
 // closed when a task-plugin identity is required and fails open otherwise.
 func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	return filterMatchingAbilities(abilities, modelName, filters, nil)
+}
+
+func filterMatchingAbilities(abilities []Ability, modelName string, filters []dto.ChannelFilter, accept func(*Channel) bool) []Ability {
 	if len(abilities) == 0 {
 		return nil
 	}
@@ -198,7 +210,7 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		if identityFilterRequiresKey(filters) {
+		if accept != nil || identityFilterRequiresKey(filters) {
 			return nil
 		}
 		return abilities
@@ -212,6 +224,9 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	filtered := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
 		channel := channelsByID[ability.ChannelId]
+		if accept != nil && (channel == nil || !accept(channel)) {
+			continue
+		}
 		if channel != nil && channel.OwnerUserID != 0 && !channel.OwnedRouteMatches(ability.Group, ability.Model) {
 			continue
 		}

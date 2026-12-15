@@ -21,6 +21,8 @@ const (
 	VerificationMethodPassword           = "password"
 	VerificationMethodOAuth              = "oauth"
 	VerificationMethodSession            = "session"
+	VerificationScopeSupplierGrant       = "admin.supplier_grant.update"
+	VerificationScopeAutomationClear     = "admin.channel_automation.clear"
 	VerificationScopeChannelKeyRead      = "channel.key.read"
 	VerificationScopePasskeyRegister     = "passkey.register"
 	VerificationScopePasskeyDelete       = "passkey.delete"
@@ -66,6 +68,11 @@ var (
 type VerificationOperation struct {
 	Scope   string          `json:"scope"`
 	Context json.RawMessage `json:"context,omitempty"`
+}
+
+type AutomationClearContext struct {
+	ChannelID   int    `json:"channel_id"`
+	OperationID string `json:"operation_id"`
 }
 
 type ChannelKeyReadContext struct {
@@ -163,6 +170,20 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopeSupplierGrant:
+		var grant model.SupplierGrant
+		if len(fields) != 6 || fields["enabled"] == nil || fields["revision"] == nil || fields["max_weight"] == nil ||
+			common.Unmarshal(operation.Context, &grant) != nil || grant.OwnerUserID <= 0 || grant.Revision < 0 ||
+			grant.MaxWeight < 0 || grant.MaxWeight > 1000 || grant.Groups == nil || grant.Hosts == nil || len(operation.Context) > 65536 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = grant
+	case VerificationScopeAutomationClear:
+		var ctx AutomationClearContext
+		if len(fields) != 2 || common.Unmarshal(operation.Context, &ctx) != nil || ctx.ChannelID <= 0 || ctx.OperationID == "" || len(ctx.OperationID) > 128 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = ctx
 	case VerificationScopeChannelKeyRead:
 		var context ChannelKeyReadContext
 		if len(fields) != 1 || common.Unmarshal(fields["channel_id"], &context.ChannelID) != nil || context.ChannelID <= 0 {
@@ -328,7 +349,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenUpdate, VerificationScopeAccessTokenRevoke,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
-		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
+		VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
@@ -375,7 +396,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopeChannelKeyRead || scope == VerificationScopeSupplierGrant || scope == VerificationScopeAutomationClear) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
@@ -393,7 +414,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
-				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
+				VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."

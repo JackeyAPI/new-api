@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { AxiosRequestConfig } from 'axios'
 
+import { isSupplierHostList } from '@/features/owned-channels/lib/supplier-route'
+import type { SupplierGrant } from '@/features/owned-channels/types'
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
@@ -266,4 +268,31 @@ export async function adminUnbindCustomOAuth(
     securityProofConfig(proofToken)
   )
   return res.data
+}
+
+export async function readSupplierGrant(owner: number, signal: AbortSignal) {
+  const res = await api.get<ApiResponse<SupplierGrant>>(
+    `/api/channel/supplier-grants/${owner}`,
+    { signal, disableDuplicate: true }
+  )
+  const grant = requireServerSuccess(res.data).data
+  if (
+    !grant ||
+    grant.owner_user_id !== owner ||
+    !isSupplierHostList(grant.hosts)
+  ) {
+    throw new Error('Invalid parameters')
+  }
+  return grant
+}
+export async function updateSupplierGrant(
+  grant: SupplierGrant,
+  proofToken: string
+) {
+  const res = await api.put(
+    `/api/channel/supplier-grants/${grant.owner_user_id}`,
+    grant,
+    securityProofConfig(proofToken)
+  )
+  requireServerSuccess(res.data)
 }

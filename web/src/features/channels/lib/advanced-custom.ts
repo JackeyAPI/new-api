@@ -68,7 +68,6 @@ export function validateOwnedAdvancedCustomConfig(
       path.length > 512 ||
       path.includes('//') ||
       path.split('/').some((segment) => segment === '.' || segment === '..') ||
-      (route.models?.length ?? 0) > 100 ||
       route.models?.some((rule) => rule.trim().startsWith('re:')) ||
       (auth &&
         (auth.type !== 'header' ||

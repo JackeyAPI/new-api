@@ -19,6 +19,17 @@ import (
 )
 
 type ownedChannelSummary struct {
+	Tag               string                    `json:"tag"`
+	TestModel         *string                   `json:"test_model"`
+	Group             string                    `json:"group,omitempty"`
+	Weight            int                       `json:"weight,omitempty"`
+	Priority          int64                     `json:"priority"`
+	MultiKey          bool                      `json:"multi_key"`
+	ProtectedUntil    int64                     `json:"protected_until,omitempty"`
+	AutomationState   string                    `json:"automation_state,omitempty"`
+	AutomationReason  string                    `json:"automation_reason,omitempty"`
+	CooldownUntil     int64                     `json:"cooldown_until,omitempty"`
+	ShareAlertAt      int64                     `json:"share_alert_at,omitempty"`
 	OwnedApprovedAt   int64                     `json:"owned_approved_at"`
 	ServiceState      string                    `json:"service_state"`
 	DisableReason     string                    `json:"disable_reason,omitempty"`
@@ -58,8 +69,8 @@ func safeOwnedDisableReason(reason string) string {
 	return "unknown"
 }
 
-func summarizeOwned(ch *model.Channel) ownedChannelSummary {
-	row := ownedChannelSummary{Id: ch.Id, Name: ch.Name, Type: ch.Type, Status: ch.Status, Models: ch.Models,
+func summarizeOwned(ch *model.Channel, grants ...model.SupplierGrant) ownedChannelSummary {
+	row := ownedChannelSummary{Tag: ch.GetTag(), TestModel: ch.TestModel, Id: ch.Id, Name: ch.Name, Type: ch.Type, Status: ch.Status, Models: ch.Models,
 		PlatformBlocked: ch.PlatformBlocked, OwnedApprovedAt: ch.OwnedApprovedAt, ServiceState: "pending"}
 	row.AdvancedCustom, _ = readOwnedAdvancedCustom(ch)
 	row.Cloud = ownedCloudConfig(ch)
@@ -72,6 +83,18 @@ func summarizeOwned(ch *model.Channel) ownedChannelSummary {
 		}
 	}
 	info := ch.GetOtherInfo()
+	row.MultiKey = ch.ChannelInfo.IsMultiKey
+	if !ch.HasOwnedRouteAssignment() {
+		row.Priority = ch.GetPriority()
+	}
+	if len(grants) == 1 && supplierRouteAuthorized(grants[0], ch) {
+		row.Group, row.Weight, row.Priority = ch.Group, ch.GetWeight(), ch.GetPriority()
+		row.ProtectedUntil = model.SupplierGuardUntil(model.DB, ch)
+		row.AutomationState, _ = info["automation_state"].(string)
+		row.AutomationReason, _ = info["automation_reason"].(string)
+		row.CooldownUntil = automationNumber(info, "cooldown_until")
+		row.ShareAlertAt = automationNumber(info, "share_alert_at")
+	}
 	reason, _ := info["status_reason"].(string)
 	switch {
 	case ch.PlatformBlocked:
@@ -144,7 +167,7 @@ func GetOwnedChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := query.Select("id", "name", "type", "status", "models", "remark", "base_url", "platform_blocked", "owned_approved_at", "owner_user_id", "group", "weight", "model_mapping", "other_info", "settings", "other").
+	if err := query.Select("id", "name", "tag", "test_model", "type", "status", "models", "remark", "base_url", "platform_blocked", "owned_approved_at", "owner_user_id", "group", "weight", "priority", "channel_info", "model_mapping", "other_info", "settings", "other").
 		Order("id desc").Offset(page.GetStartIdx()).Limit(page.GetPageSize()).Find(&stored).Error; err != nil {
 		common.ApiError(c, err)
 		return
@@ -157,8 +180,9 @@ func GetOwnedChannels(c *gin.Context) {
 	defer cancel()
 	times, activityErr := model.LatestOwnedChannelCalls(ctx, ids)
 	channels := make([]ownedChannelSummary, 0, len(stored))
+	grant := supplierReadGrant(c)
 	for i := range stored {
-		row := summarizeOwned(&stored[i])
+		row := summarizeOwned(&stored[i], grant)
 		row.ActivityAvailable = activityErr == nil
 		if ts, ok := times[row.Id]; ok {
 			row.LastCallAt = &ts

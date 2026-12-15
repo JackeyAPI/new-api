@@ -27,7 +27,8 @@ func TestOwnedModelDiscoveryUsesBoundCredentialsWithoutWriting(t *testing.T) {
 		outbound = append(outbound, req.URL.Path+":"+req.Header.Get("Authorization"))
 		return probeTestReply(http.StatusOK, `{"data":[{"id":"ordinary-model"},{"id":"ordinary-model"},{"id":"fixture-saved-allowed"},{"id":"second-candidate"},{"id":"unsupported,comma"},{"id":"bad\r\nline"}]}`), nil
 	}))
-	channel := model.Channel{Name: "draft", Type: constant.ChannelTypeOpenAI, OwnerUserID: 21, BaseURL: new("https://1.1.1.1/one"),
+	channel := model.Channel{Name: "assigned", Type: constant.ChannelTypeOpenAI, OwnerUserID: 21, BaseURL: new("https://1.1.1.1/one"),
+		OwnedApprovedAt: 1, PlatformBlocked: true, Group: "assigned", Weight: new(uint(10)),
 		Key: "fixture-saved-disabled\nfixture-saved-allowed", Models: "saved-model",
 		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyPollingIndex: 0,
 			MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled}}, HeaderOverride: new(`{"X-Platform-Secret":"irrelevant-platform-value"}`)}
@@ -76,7 +77,33 @@ func TestOwnedModelDiscoveryUsesBoundCredentialsWithoutWriting(t *testing.T) {
 	assert.Equal(t, channel.GetBaseURL(), persisted.GetBaseURL())
 	assert.Equal(t, channel.Key, persisted.Key)
 	assert.Equal(t, channel.Models, persisted.Models)
+	assert.True(t, persisted.PlatformBlocked, "read-only discovery must not resume a channel")
 	assert.Zero(t, persisted.ChannelInfo.MultiKeyPollingIndex)
+}
+
+func TestOwnedModelDiscoveryReadsFullInventory(t *testing.T) {
+	page := 0
+	_, router := ownedConfigFixture(t, probeTestTransport(func(req *http.Request) (*http.Response, error) {
+		if page != 0 {
+			require.Equal(t, fmt.Sprint(page), req.URL.Query().Get("after_id"))
+		}
+		page++
+		require.LessOrEqual(t, page, 9)
+		names := make([]map[string]string, 120)
+		for i := range names {
+			names[i] = map[string]string{"id": fmt.Sprintf("model-%d-%d", page, i)}
+		}
+		payload, err := common.Marshal(map[string]any{"data": names, "has_more": page < 9, "last_id": fmt.Sprint(page)})
+		require.NoError(t, err)
+		return probeTestReply(200, string(payload)), nil
+	}))
+	response := ownedConfigRequest(router, http.MethodPost, "/fetch_models", 21, `{"type":14,"base_url":"https://1.1.1.1/claude","key":"fixture-claude-key"}`)
+	var result struct {
+		Data []string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.Len(t, result.Data, 1080)
+	assert.Equal(t, "model-9-119", result.Data[1079])
 }
 
 func TestOwnedModelDiscoveryProtocolPaginationAndRedirects(t *testing.T) {

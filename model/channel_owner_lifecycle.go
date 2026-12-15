@@ -8,7 +8,7 @@ import (
 // Lock the owner before checking its channels, in the same order as self-service creation.
 func ensureUserHasNoChannels(tx *gorm.DB, userID int) error {
 	var user User
-	if err := lockForUpdate(tx.Unscoped()).Select("id").Take(&user, userID).Error; err != nil {
+	if err := lockForUpdate(tx.Unscoped()).Select("id", "role").Take(&user, userID).Error; err != nil {
 		return err
 	}
 	var ids []int
@@ -18,10 +18,20 @@ func ensureUserHasNoChannels(tx *gorm.DB, userID int) error {
 	if len(ids) != 0 {
 		return common.NewMessage("Remove the owned channels before deleting this account")
 	}
+	if user.Role == common.RoleChannelAdminUser {
+		return tx.Where("owner_user_id = ?", userID).Delete(&SupplierGrant{}).Error
+	}
 	return nil
 }
 
 func freezeOwnedChannels(tx *gorm.DB, userID int, hooks []ChannelChangeHook) error {
+	// Re-enabling a suspended supplier, or granting the role again, must
+	// never resurrect the previous self-admission authority or its revision.
+	if err := tx.Model(&SupplierGrant{}).Where("owner_user_id = ? AND enabled = ?", userID, true).Updates(map[string]any{
+		"enabled": false, "allowed_groups": "[]", "allowed_hosts": "[]", "max_weight": 0, "revision": gorm.Expr("revision + 1"),
+	}).Error; err != nil {
+		return err
+	}
 	var channels []Channel
 	if err := lockForUpdate(tx).Where("owner_user_id = ?", userID).Order("id").Find(&channels).Error; err != nil {
 		return err

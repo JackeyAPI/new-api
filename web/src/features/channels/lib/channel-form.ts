@@ -464,7 +464,10 @@ export const ownedChannelFormSchema = z
     ) {
       addRequiredIssue(ctx, 'base_url', 'Invalid base URL')
     }
-    if (data.type === 3 && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?$/.test(data.other?.trim() ?? '')) {
+    if (
+      data.type === 3 &&
+      !/^[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?$/.test(data.other?.trim() ?? '')
+    ) {
       addRequiredIssue(ctx, 'other', 'Enter a valid Azure API version')
     }
     if (
@@ -654,6 +657,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
 export const OWNED_CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   ...CHANNEL_FORM_DEFAULT_VALUES,
   group: [],
+  priority: 1,
   status: CHANNEL_STATUS.MANUAL_DISABLED,
 }
 
@@ -663,6 +667,11 @@ export function transformOwnedChannelToFormDefaults(
 ): ChannelFormValues {
   return {
     ...OWNED_CHANNEL_FORM_DEFAULT_VALUES,
+    group: parseGroups(channel.group ?? ''),
+    weight: channel.weight ?? 0,
+    priority: channel.priority ?? 1,
+    test_model: channel.test_model ?? '',
+    tag: channel.tag ?? '',
     name: channel.name,
     type: channel.type,
     base_url: channel.base_url,
@@ -721,6 +730,12 @@ export function transformOwnedChannelFormToPayload(
 ): OwnedChannelConfig {
   const keys = values.key.trim()
   const cloud = ownedCloudFormOptions(values)
+  const mapping = values.model_mapping?.trim() ?? ''
+  const initialMapping = initial?.model_mapping
+    ? JSON.stringify(initial.model_mapping)
+    : ''
+  const tag = values.tag?.trim() ?? ''
+  const testModel = values.test_model?.trim() ?? ''
   let keyMode = values.key_mode
   if (initial && changesOwnedAddress(initial, values)) keyMode = 'replace'
   const keyOptions = !initial
@@ -740,6 +755,11 @@ export function transformOwnedChannelFormToPayload(
       }
   return {
     name: values.name.trim(),
+    ...(tag !== (initial?.tag ?? '') ? { tag } : {}),
+    ...(mapping !== initialMapping ? { model_mapping: mapping } : {}),
+    ...(testModel !== (initial?.test_model ?? '')
+      ? { test_model: testModel }
+      : {}),
     type: values.type,
     base_url:
       values.type === 33 || values.type === 41

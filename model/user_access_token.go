@@ -17,6 +17,8 @@ const (
 	AccessTokenPrefix                = "nap_"
 	AccessTokenSessionPrefix         = "pat:"
 	AccessTokenSessionVersion        = 1
+	SupplierReadScope                = "owned_channel:read"
+	SupplierWriteScope               = "owned_channel:write"
 	legacyAccessTokenRetireAtKey     = "LegacyAccessTokenRetireAt"
 	legacyAccessTokenTransitionDays  = 30
 	userAccessTokenCleanupBatchSize  = 500
@@ -83,6 +85,32 @@ func (token *UserAccessToken) Expired(now int64) bool {
 	return token.ExpiresAt > 0 && token.ExpiresAt <= now
 }
 
+// HasSupplierScope also matches mixed grants so they cannot be used as
+// ordinary dashboard credentials, even if the cached role is stale.
+func (token *UserAccessToken) HasSupplierScope() bool {
+	for _, scope := range token.GetScopes() {
+		if scope == SupplierReadScope || scope == SupplierWriteScope {
+			return true
+		}
+	}
+	return false
+}
+
+// Supplier tokens never inherit dashboard permissions, including for a
+// partially valid or malformed grant. Check both issuance and every use.
+func (token *UserAccessToken) ValidSupplierGrant(now int64) bool {
+	if token == nil || token.ExpiresAt < 0 || token.Expired(now) {
+		return false
+	}
+	scopes := token.GetScopes()
+	for _, scope := range scopes {
+		if scope != SupplierReadScope && scope != SupplierWriteScope {
+			return false
+		}
+	}
+	return len(scopes) > 0
+}
+
 func FindUserAccessTokenByHash(hash string) (*UserAccessToken, error) {
 	if hash == "" {
 		return nil, nil
@@ -116,8 +144,8 @@ func ListUserAccessTokens(userID int) ([]UserAccessToken, error) {
 	return tokens, err
 }
 
-// CreateUserAccessToken inserts a token while holding the owner's users row, so
-// concurrent creates cannot exceed limit. Expired rows awaiting cleanup count.
+// Decide the token policy from the locked user's current role. Only dashboard
+// tokens are subject to a count limit, including expired rows awaiting cleanup.
 func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error {
 	if userID <= 0 || token == nil || token.TokenHash == "" {
 		return ErrAccessTokenNotFound
@@ -127,15 +155,24 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 		if err := lockForUpdate(tx).Select("id", "role", "status").First(&user, userID).Error; err != nil {
 			return err
 		}
-		if user.Role == common.RoleChannelAdminUser || user.Status != common.UserStatusEnabled {
+		if user.Status != common.UserStatusEnabled {
 			return ErrAccessTokenAccountForbidden
 		}
-		var count int64
-		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
-			return err
-		}
-		if count >= int64(limit) {
-			return ErrAccessTokenLimit
+		if user.Role == common.RoleChannelAdminUser {
+			if !token.ValidSupplierGrant(common.GetTimestamp()) {
+				return ErrAccessTokenAccountForbidden
+			}
+		} else {
+			if token.HasSupplierScope() {
+				return ErrAccessTokenAccountForbidden
+			}
+			var count int64
+			if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count >= int64(limit) {
+				return ErrAccessTokenLimit
+			}
 		}
 		token.Id = 0
 		token.UserId = userID

@@ -246,7 +246,12 @@ func DeleteSystemTaskHistory(filter SystemTaskFilter) (int64, error) {
 		newestID = max(newestID, id)
 	}
 	filter.Scope = "history"
-	result := filter.query().Where("id < ? AND id NOT IN ?", newestID, latestIDs).Delete(&SystemTask{})
+	// SupplierGuardWindows relies on the original channel sync acknowledgement.
+	// Losing it makes a completed launch look like it is still waiting for sync.
+	result := filter.query().
+		Where("id < ? AND id NOT IN ?", newestID, latestIDs).
+		Where("(type <> ? OR status <> ? OR updated_at < ?)", SyncTaskType(SyncTopicChannels), SystemTaskStatusSucceeded, common.GetTimestamp()-supplierSyncReceiptSeconds).
+		Delete(&SystemTask{})
 	return result.RowsAffected, result.Error
 }
 

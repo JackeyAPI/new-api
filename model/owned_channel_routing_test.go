@@ -244,7 +244,7 @@ func TestTagEditWaitsForConcurrentOwnerChange(t *testing.T) {
 	assert.False(t, abilities[0].Enabled)
 }
 
-func TestOwnedModelLimitAcrossTagAndAbilityWriters(t *testing.T) {
+func TestOwnedModelListsAcrossTagAndAbilityWriters(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	normalized, err := NormalizeOwnedChannelModels(" a, ,b,a, ")
 	require.NoError(t, err)
@@ -253,24 +253,21 @@ func TestOwnedModelLimitAcrossTagAndAbilityWriters(t *testing.T) {
 	for i := range names {
 		names[i] = fmt.Sprintf("model-%03d", i)
 	}
-	full := strings.Join(names[:100], ",")
-	limit, err := NormalizeOwnedChannelModels(full)
-	require.NoError(t, err)
-	assert.Equal(t, full, limit)
-	tooMany := strings.Join(names, ",")
+	full := strings.Join(names, ",")
 	tag := "role-models-limit"
 	channel := Channel{OwnerUserID: 73, OwnedApprovedAt: 1, Weight: common.GetPointer(uint(1)), Name: "limited", Models: "model", Group: "assigned", Key: "key", Tag: &tag}
 	require.NoError(t, channel.Insert())
-	require.Error(t, EditChannelByTag(tag, nil, nil, &tooMany, nil, nil, nil, nil, nil))
+	require.NoError(t, EditChannelByTag(tag, nil, nil, &full, nil, nil, nil, nil, nil))
+	invalid := full + "," + strings.Repeat("x", 256)
+	require.Error(t, EditChannelByTag(tag, nil, nil, &invalid, nil, nil, nil, nil, nil))
 	var stored Channel
 	require.NoError(t, DB.Take(&stored, channel.Id).Error)
-	assert.Equal(t, "model", stored.Models)
-	channel.Models = tooMany
+	assert.Equal(t, full, stored.Models)
+	channel.Models = invalid
 	require.Error(t, channel.UpdateAbilities(nil))
-	var abilities []Ability
-	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
-	require.Len(t, abilities, 1)
-	assert.Equal(t, "model", abilities[0].Model)
+	var routed []string
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channel.Id).Pluck("model", &routed).Error)
+	assert.ElementsMatch(t, names, routed)
 }
 
 func TestOwnedPlatformAuditFailureRollsBackBatch(t *testing.T) {

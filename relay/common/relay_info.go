@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,9 +19,11 @@ import (
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/tokenkit"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/expr-lang/expr/ast"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -77,8 +80,118 @@ type ChannelMeta struct {
 }
 
 type TokenCountMeta struct {
-	//promptTokens int
 	estimatePromptTokens int
+	recount              *astraRecount
+}
+
+// Only request-local scalars are retained. Never keep a second copy of the
+// combined prompt or touch remote media again during settlement.
+type astraRecount struct {
+	overhead int
+	tokens   int
+	done     bool
+}
+
+const astraBoundary = 272000
+
+// PlanAstraRecount is called during fast estimation, before channel mapping.
+// A byte-level tokenizer produces at most one token per input byte. Include
+// chat framing, tools and media in both bounds. Fast estimates can themselves
+// exceed the byte bound on punctuation-heavy inputs.
+func (info *RelayInfo) PlanAstraRecount(textBytes, fastText, total int) {
+	info.recount = nil
+	overhead := total - fastText
+	if info.Request == nil || textBytes <= 0 || total <= astraBoundary && textBytes <= astraBoundary-overhead ||
+		(info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayMode != relayconstant.RelayModeResponses) {
+		return
+	}
+	name := strings.TrimPrefix(strings.ToLower(info.OriginModelName), "openai/")
+	if name != "gpt-6-astra" && !dto.IsOpenAIGPT62AstraModel(name) {
+		date, ok := strings.CutPrefix(name, "gpt-6-astra-")
+		if !ok {
+			return
+		}
+		if _, err := time.Parse(time.DateOnly, date); err != nil {
+			return
+		}
+	}
+	info.recount = &astraRecount{overhead: overhead}
+}
+
+// An alias can have a completely separate tariff. Inspect the frozen program
+// only when an input estimate is actually needed, after price selection. Do
+// not infer a rate from a name, or match a number in a price or tier label.
+func astraLengthTier(snap *billingexpr.BillingSnapshot) bool {
+	if snap == nil || snap.BillingMode != "tiered_expr" {
+		return false
+	}
+	hash := snap.ExprHash
+	if hash == "" {
+		hash = billingexpr.ExprHashString(snap.ExprString)
+	}
+	prog, err := billingexpr.CompileFromCacheByHash(snap.ExprString, hash)
+	if err != nil {
+		return false
+	}
+	return ast.Find(prog.Node(), func(n ast.Node) bool {
+		cmp, ok := n.(*ast.BinaryNode)
+		if !ok {
+			return false
+		}
+		left, right := cmp.Left, cmp.Right
+		switch cmp.Operator {
+		case "<=", ">":
+		case ">=", "<":
+			left, right = right, left
+		default:
+			return false
+		}
+		length, ok := left.(*ast.IdentifierNode)
+		if !ok || length.Value != "len" {
+			return false
+		}
+		switch limit := right.(type) {
+		case *ast.IntegerNode:
+			return limit.Value == astraBoundary
+		case *ast.FloatNode:
+			return limit.Value == astraBoundary
+		}
+		return false
+	}) != nil
+}
+
+// Keep simultaneous long-stream disconnects from occupying both gateway
+// CPUs with tokenization. Only missing-input fallback waits on this lock.
+var astraFallbackTokenizer sync.Mutex
+
+// FallbackPromptTokens is for missing-input settlement only. Preserve the
+// original reservation across retries. Rebuild the text from the original
+// client DTO, never an Azure alias or the transformed outbound body.
+func (info *RelayInfo) FallbackPromptTokens() int {
+	if info == nil || info.recount == nil || info.Request == nil {
+		return info.GetEstimatePromptTokens()
+	}
+	r := info.recount
+	if !r.done {
+		// The two built-in names also support direct adapter calls without a
+		// billing snapshot. Prefixed names and snapshots require tier pricing.
+		if !strings.EqualFold(info.OriginModelName, "gpt-6.2-astra") && !strings.EqualFold(info.OriginModelName, "gpt-6-astra") && !astraLengthTier(info.TieredBillingSnapshot) {
+			return info.GetEstimatePromptTokens()
+		}
+		astraFallbackTokenizer.Lock()
+		defer astraFallbackTokenizer.Unlock()
+		meta := info.Request.GetTokenCountMeta()
+		if meta == nil || meta.CombineText == "" {
+			return info.GetEstimatePromptTokens()
+		}
+		r.tokens = tokenkit.Count(info.OriginModelName, meta.CombineText) + r.overhead
+		r.done = true
+	}
+	return r.tokens
+}
+
+func (info *RelayInfo) PromptRecounted() bool {
+	return info != nil && info.recount != nil && info.recount.done
 }
 
 type RelayInfo struct {
@@ -204,7 +317,8 @@ type RelayInfo struct {
 	// 若为空，调用 GetFinalRequestRelayFormat 会回退到 RequestConversionChain 的最后一项或 RelayFormat。
 	FinalRequestRelayFormat types.RelayFormat
 
-	StreamStatus *StreamStatus
+	StreamStatus  *StreamStatus
+	UsageEvidence UsageEvidence `json:"-"`
 	// VendorToolUsage reads the upstream's own billed tool counts from a raw
 	// response body (non-stream) or the raw terminal stream frame. The channel
 	// adaptor's Init sets it for upstreams whose usage extension names a billed
@@ -282,6 +396,7 @@ func (info *RelayInfo) RequestedImageCount() int {
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ResponseModel = nil
+	info.UsageEvidence = UsageEvidence{}
 	info.FinalRequestRelayFormat = ""
 	info.RequestConversionChain = nil
 	info.InitRequestConversionChain()

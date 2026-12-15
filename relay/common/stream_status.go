@@ -70,6 +70,20 @@ type StreamOutcome struct {
 	IncompleteReason string
 }
 
+// StreamDiagnosticToken accepts only short protocol identifiers from upstream.
+// Free-form upstream error messages and response bodies are kept off this path.
+func StreamDiagnosticToken(value string) string {
+	if len(value) > 128 {
+		return ""
+	}
+	for _, ch := range value {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-' || ch == '.') {
+			return ""
+		}
+	}
+	return value
+}
+
 func NewStreamStatus() *StreamStatus {
 	return &StreamStatus{}
 }
@@ -79,6 +93,10 @@ func (s *StreamStatus) SetEndReason(reason StreamEndReason, err error) {
 		return
 	}
 	s.endOnce.Do(func() {
+		// Terminal protocol errors can be observed concurrently with a scanner
+		// reaching EOF. Synchronize with OutcomeSnapshot as well as other writers.
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.EndReason = reason
 		s.EndError = err
 	})

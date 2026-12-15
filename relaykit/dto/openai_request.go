@@ -319,6 +319,11 @@ func IsOpenAIGPT5Model(modelName string) bool {
 	return modelName == "gpt-5" || strings.HasPrefix(modelName, "gpt-5-") || strings.HasPrefix(modelName, "gpt-5.")
 }
 
+// IsOpenAIGPT62AstraModel matches the public alias and dated snapshots.
+func IsOpenAIGPT62AstraModel(modelName string) bool {
+	return isOpenAIModelSnapshot(modelName, "gpt-6.2-astra")
+}
+
 // OpenAIChatCapabilities describes independent Chat Completions compatibility rules.
 type OpenAIChatCapabilities struct {
 	UseMaxCompletionTokens bool
@@ -347,7 +352,8 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	isGPT5Model := IsOpenAIGPT5Model(modelName)
 	isGPT6SolLuna := isOpenAIModelSnapshot(modelName, "gpt-6-sol") || isOpenAIModelSnapshot(modelName, "gpt-6-luna")
 	isGPT61Terra := isOpenAIModelSnapshot(modelName, "gpt-6.1-terra")
-	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") {
+	isGPT62 := IsOpenAIGPT62AstraModel(modelName) || isOpenAIModelSnapshot(modelName, "gpt-6.2-sol")
+	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isGPT62 && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") {
 		return capabilities
 	}
 	capabilities.UseMaxCompletionTokens = true
@@ -356,14 +362,16 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	// These standard GPT-5 models default to none and support sampling only
 	// without reasoning. Named variants (pro, codex, chat-latest, etc.) do not
 	// inherit this exception. GPT-6 Sol and Luna follow the same rule. GPT-6
-	// Astra and GPT-6.1 Sol never support these parameters. GPT-6.1 Terra
-	// defaults to medium, so it keeps them only with an explicit none.
+	// Astra, GPT-6.1 Sol, GPT-6.2 Astra and GPT-6.2 Sol never support these
+	// parameters. GPT-6.1 Terra defaults to medium, so it keeps them only
+	// with an explicit none.
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.2
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-luna
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-sol
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-terra
+	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra
 	supportsSampling := false
 	if reasoningEffort == "" || reasoningEffort == "none" {
 		supportsSampling = isGPT6SolLuna || (isGPT61Terra && reasoningEffort == "none")
@@ -401,7 +409,11 @@ func IsQwenThinkingBudgetModel(modelName string) bool {
 }
 
 func (r *GeneralOpenAIRequest) GetSystemRoleName() string {
-	if GetOpenAIChatCapabilities(r.Model, r.ReasoningEffort).UseDeveloperRole {
+	return GetOpenAIChatCapabilities(r.Model, r.ReasoningEffort).SystemRoleName()
+}
+
+func (c OpenAIChatCapabilities) SystemRoleName() string {
+	if c.UseDeveloperRole {
 		return "developer"
 	}
 	return "system"

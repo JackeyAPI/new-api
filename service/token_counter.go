@@ -121,6 +121,7 @@ func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		tkm += tokenkit.Count(model, meta.CombineText)
 	}
 
+	textTokens := tkm
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		tkm += meta.ToolsCount * 8
 		tkm += meta.MessagesCount * 3 // 每条消息的格式化token数量
@@ -185,6 +186,9 @@ func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		}
 	}
 
+	if mode == operation_setting.EstimateFast && meta.TokenType != types.TokenTypeTextNumber {
+		info.PlanAstraRecount(len(meta.CombineText), textTokens, tkm)
+	}
 	common.SetContextKey(c, constant.ContextKeyPromptTokens, tkm)
 	return tkm, nil
 }

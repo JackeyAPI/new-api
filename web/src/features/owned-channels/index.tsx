@@ -35,8 +35,9 @@ import {
   Power,
   PowerOff,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
-import { useContext, useMemo, useState } from 'react'
+import { createContext, useContext, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -77,22 +78,33 @@ import {
   OWNED_CHANNEL_TYPE_OPTIONS,
 } from '@/features/channels/constants'
 import { getChannelTypeLabel } from '@/features/channels/lib'
-import { formatTimestamp } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber, formatTimestamp } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  deleteOwnedChannel,
   getOwnedChannels,
+  getMyGrant,
   setOwnedChannelStatus,
   testOwnedChannel,
 } from './api'
+import { AutomationDetails } from './components/automation-status'
+import { SupplierRouteDialog } from './components/route-dialog'
 import { ServiceStatus } from './components/status'
-import type { OwnedChannel } from './types'
+import {
+  isPlatformDisabled,
+  PLATFORM_DISABLED_MESSAGE,
+} from './lib/supplier-route'
+import type { OwnedChannel, SupplierGrant } from './types'
+
+const GrantContext = createContext<SupplierGrant | undefined>(undefined)
 
 type ActiveDialog =
   | { type: 'create' }
   | {
-      type: 'pause' | 'enable' | 'edit' | 'test' | 'models'
+      type: 'delete' | 'route' | 'pause' | 'enable' | 'edit' | 'test' | 'models'
       channel: OwnedChannel
     }
 
@@ -103,7 +115,7 @@ export function OwnedChannels() {
     pageIndex: 0,
     pageSize: 20,
   })
-  const [dialog, setDialog] = useState<ActiveDialog | null>(null)
+  const [selection, setDialog] = useState<ActiveDialog | null>(null)
   const [name, setName] = useState('')
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
   const [viewMode, setViewMode] = useDataTableViewMode({
@@ -137,6 +149,59 @@ export function OwnedChannels() {
   const query = useQuery({
     queryKey: ['owned-channels', userId, pagination, name, filters],
     queryFn: () => getOwnedChannels(pagination, name, filters),
+    refetchInterval: 60000,
+  })
+  // Keep the edit snapshot intact, but apply newly reported platform holds
+  // immediately even if the enable confirmation or an editor is already open.
+  const dialog = useMemo(() => {
+    if (!selection || selection.type === 'create') return selection
+    const current = query.data?.items.find(
+      (item) => item.id === selection.channel.id
+    )
+    if (!isPlatformDisabled(current) || isPlatformDisabled(selection.channel)) {
+      return selection
+    }
+    return {
+      ...selection,
+      channel: { ...selection.channel, platform_blocked: true },
+    }
+  }, [selection, query.data])
+  const enableHeld =
+    dialog?.type === 'enable' && isPlatformDisabled(dialog.channel)
+  const statusHint = enableHeld ? t(PLATFORM_DISABLED_MESSAGE) : undefined
+  const permissions = useQuery({
+    queryKey: ['owned-channel-grant', userId],
+    queryFn: ({ signal }) => getMyGrant(signal),
+    enabled:
+      !!userId &&
+      (dialog?.type === 'create' ||
+        dialog?.type === 'edit' ||
+        !!query.data?.items.some(
+          (channel) =>
+            channel.multi_key !== undefined || channel.weight !== undefined
+        )),
+    refetchInterval: 60000,
+    gcTime: 0,
+    retry: false,
+  })
+  const grant =
+    permissions.data?.owner_user_id === userId &&
+    permissions.data?.enabled &&
+    !permissions.isError
+      ? permissions.data
+      : undefined
+  const remove = useMutation({
+    mutationFn: deleteOwnedChannel,
+    retry: false,
+    meta: { errorToast: false },
+    onError: (error) => handleServerError(error),
+    onSuccess: () => {
+      setDialog(null)
+      toast.success(t('Channel deleted successfully'))
+      void queryClient.invalidateQueries({
+        queryKey: ['owned-channels', userId],
+      })
+    },
   })
   const pause = useMutation({
     mutationFn: setOwnedChannelStatus,
@@ -180,15 +245,18 @@ export function OwnedChannels() {
                 {row.original.remark}
               </div>
             )}
-            {row.original.owned_approved_at > 0 && (
+            {(row.original.base_url || row.original.tag) && (
               <details className='text-muted-foreground text-xs'>
-                <summary className='cursor-pointer'>
-                  {t('Approved configuration')}
-                </summary>
+                <summary className='cursor-pointer'>{t('Settings')}</summary>
                 <p className='max-w-64 break-all'>{row.original.base_url}</p>
-                <p>{t('Contact the platform to change this configuration.')}</p>
+                {row.original.tag && (
+                  <p>
+                    {t('Tag')} · {row.original.tag}
+                  </p>
+                )}
               </details>
             )}
+            <RoutingCell channel={row.original} open={setDialog} />
           </div>
         ),
       },
@@ -272,6 +340,15 @@ export function OwnedChannels() {
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>{t('Channels')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          {permissions.isError && (
+            <Button
+              variant='outline'
+              onClick={() => void permissions.refetch()}
+            >
+              <RefreshCw aria-hidden />
+              {t('Supplier permissions')} · {t('Unavailable')}
+            </Button>
+          )}
           <Button onClick={() => setDialog({ type: 'create' })}>
             <Plus className='h-4 w-4' aria-hidden='true' />
             {t('Create Channel')}
@@ -285,74 +362,79 @@ export function OwnedChannels() {
               }}
             />
           ) : (
-            <DataTablePage
-              table={table}
-              columns={columns}
-              isLoading={query.isPending}
-              isFetching={query.isFetching}
-              emptyTitle={t('No Channels Found')}
-              emptyDescription={t(
-                'No channels available. Create your first channel to get started.'
-              )}
-              skeletonKeyPrefix='owned-channel-skeleton'
-              enableCardView
-              viewMode={viewMode}
-              onViewModeChange={setViewMode}
-              renderCard={(row, { isSelected }) => (
-                <ChannelCard row={row} isSelected={isSelected} owned />
-              )}
-              cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
-              applyHeaderSize
-              toolbarProps={{
-                collapsibleOnMobile: true,
-                searchPlaceholder: t('Filter by name or ID...'),
-                searchDebounceMs: 500,
-                onReset: modelFilter.resetInput,
-                additionalSearch: (
-                  <Input
-                    aria-label={t('Filter by model...')}
-                    placeholder={t('Filter by model...')}
-                    value={modelFilter.inputValue}
-                    onChange={modelFilter.onChange}
-                    onCompositionStart={modelFilter.onCompositionStart}
-                    onCompositionEnd={modelFilter.onCompositionEnd}
-                    className='w-full sm:w-[150px] lg:w-[180px]'
-                  />
-                ),
-                filters: [
-                  {
-                    columnId: 'status',
-                    title: t('Status'),
-                    options: [...CHANNEL_STATUS_OPTIONS],
-                    singleSelect: true,
-                  },
-                  {
-                    columnId: 'type',
-                    title: t('Type'),
-                    options: [
-                      { label: 'All Types', value: 'all' },
-                      ...OWNED_CHANNEL_TYPE_OPTIONS.map((option) => ({
-                        label: t(option.label),
-                        value: String(option.value),
-                      })),
-                    ],
-                    singleSelect: true,
-                  },
-                ],
-                preActions: (
-                  <Button
-                    variant='ghost'
-                    size='icon'
-                    onClick={() => void query.refetch()}
-                    aria-label={t('Refresh')}
-                    aria-busy={query.isFetching}
-                    className='text-muted-foreground hover:text-foreground size-8'
-                  >
-                    <RefreshCw aria-hidden />
-                  </Button>
-                ),
-              }}
-            />
+            <GrantContext value={grant}>
+              <DataTablePage
+                table={table}
+                columns={columns}
+                isLoading={query.isPending}
+                isFetching={query.isFetching}
+                emptyTitle={t('No Channels Found')}
+                emptyDescription={t(
+                  'No channels available. Create your first channel to get started.'
+                )}
+                skeletonKeyPrefix='owned-channel-skeleton'
+                enableCardView
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                renderCard={(row, { isSelected }) => (
+                  <ChannelCard row={row} isSelected={isSelected} owned />
+                )}
+                cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
+                applyHeaderSize
+                toolbarProps={{
+                  collapsibleOnMobile: true,
+                  searchPlaceholder: t('Filter by name or ID...'),
+                  searchDebounceMs: 500,
+                  onReset: modelFilter.resetInput,
+                  additionalSearch: (
+                    <Input
+                      aria-label={t('Filter by model...')}
+                      placeholder={t('Filter by model...')}
+                      value={modelFilter.inputValue}
+                      onChange={modelFilter.onChange}
+                      onCompositionStart={modelFilter.onCompositionStart}
+                      onCompositionEnd={modelFilter.onCompositionEnd}
+                      className='w-full sm:w-[150px] lg:w-[180px]'
+                    />
+                  ),
+                  filters: [
+                    {
+                      columnId: 'status',
+                      title: t('Status'),
+                      options: [...CHANNEL_STATUS_OPTIONS],
+                      singleSelect: true,
+                    },
+                    {
+                      columnId: 'type',
+                      title: t('Type'),
+                      options: [
+                        { label: 'All Types', value: 'all' },
+                        ...OWNED_CHANNEL_TYPE_OPTIONS.map((option) => ({
+                          label: t(option.label),
+                          value: String(option.value),
+                        })),
+                      ],
+                      singleSelect: true,
+                    },
+                  ],
+                  preActions: (
+                    <Button
+                      variant='ghost'
+                      size='icon'
+                      onClick={() => {
+                        void query.refetch()
+                        void permissions.refetch()
+                      }}
+                      aria-label={t('Refresh')}
+                      aria-busy={query.isFetching}
+                      className='text-muted-foreground hover:text-foreground size-8'
+                    >
+                      <RefreshCw aria-hidden />
+                    </Button>
+                  ),
+                }}
+              />
+            </GrantContext>
           )}
         </SectionPageLayout.Content>
       </SectionPageLayout>
@@ -360,11 +442,20 @@ export function OwnedChannels() {
       {(dialog?.type === 'create' || dialog?.type === 'edit') && (
         <ChannelMutateDrawer
           scope='owned'
+          grant={grant}
           ownedRow={dialog.type === 'edit' ? dialog.channel : undefined}
           open
           onOpenChange={(open) => {
             if (!open) setDialog(null)
           }}
+        />
+      )}
+      {dialog?.type === 'route' && grant && (
+        <SupplierRouteDialog
+          grant={grant}
+          key={grant.revision}
+          channel={dialog.channel}
+          close={() => setDialog(null)}
         />
       )}
       {dialog?.type === 'test' && (
@@ -385,6 +476,20 @@ export function OwnedChannels() {
           }}
         />
       )}
+      {dialog?.type === 'delete' && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !remove.isPending) setDialog(null)
+          }}
+          title={t('Delete Channel')}
+          desc={`#${dialog.channel.id} · ${dialog.channel.name}`}
+          confirmText={t('Delete')}
+          destructive
+          isLoading={remove.isPending}
+          handleConfirm={() => remove.mutate(dialog.channel.id)}
+        />
+      )}
       {(dialog?.type === 'pause' || dialog?.type === 'enable') && (
         <ConfirmDialog
           open
@@ -394,12 +499,13 @@ export function OwnedChannels() {
           title={t(
             dialog.type === 'pause' ? 'Pause Channel' : 'Enable Channel'
           )}
+          disabled={enableHeld}
           desc={
             dialog.type === 'pause' && dialog.channel.service_state === 'ready'
               ? t(
                   'Pausing removes this channel from routing as gateways synchronize. Active connections may close.'
                 )
-              : dialog.channel.name
+              : (statusHint ?? dialog.channel.name)
           }
           confirmText={t(dialog.type === 'pause' ? 'Disable' : 'Enable')}
           destructive={dialog.type === 'pause'}
@@ -425,9 +531,11 @@ function OwnedChannelActions({
 }) {
   const { t } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
-  const enabled = channel.status === CHANNEL_STATUS.ENABLED
-  let statusLabel = enabled ? 'Pause Channel' : 'Enable'
-  if (channel.platform_blocked) statusLabel = 'Blocked by platform'
+  const held = isPlatformDisabled(channel)
+  const enabled = !held && channel.status === CHANNEL_STATUS.ENABLED
+  const grant = useContext(GrantContext)
+  const needsRoute = !enabled && channel.service_state === 'pending'
+  const statusLabel = enabled ? 'Pause Channel' : 'Enable'
   const edit = () => open({ type: 'edit', channel })
   const test = () => open({ type: 'test', channel })
   const probe = useMutation({
@@ -475,13 +583,18 @@ function OwnedChannelActions({
       )}
       <OwnedChannelActionButton
         label={t(statusLabel)}
-        disabled={channel.platform_blocked}
+        disabled={held || (needsRoute && !grant)}
+        description={held ? t(PLATFORM_DISABLED_MESSAGE) : undefined}
         className={
           enabled
             ? 'text-destructive hover:text-destructive'
-            : 'text-success hover:text-success'
+            : 'text-success hover:text-success disabled:text-muted-foreground'
         }
-        onClick={() => open({ type: enabled ? 'pause' : 'enable', channel })}
+        onClick={() => {
+          if (held) return
+          if (needsRoute) open({ type: 'route', channel })
+          else open({ type: enabled ? 'pause' : 'enable', channel })
+        }}
       >
         {enabled ? (
           <PowerOff className='size-4' />
@@ -517,12 +630,7 @@ function OwnedChannelActions({
             </DropdownMenuShortcut>
           </DropdownMenuItem>
           <DropdownMenuItem
-            disabled={
-              channel.owned_approved_at > 0 ||
-              channel.platform_blocked ||
-              channel.type === 33 ||
-              channel.type === 41
-            }
+            disabled={channel.type === 33 || channel.type === 41}
             onClick={() => open({ type: 'models', channel })}
           >
             {t('Fetch Models')}
@@ -544,6 +652,15 @@ function OwnedChannelActions({
               <FileText size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
+          <DropdownMenuItem
+            variant='destructive'
+            onClick={() => open({ type: 'delete', channel })}
+          >
+            {t('Delete')}
+            <DropdownMenuShortcut>
+              <Trash2 size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
@@ -552,12 +669,14 @@ function OwnedChannelActions({
 
 function OwnedChannelActionButton({
   label,
+  description,
   onClick,
   children,
   disabled,
   className,
 }: {
   label: string
+  description?: string
   onClick: () => void
   children: React.ReactNode
   disabled?: boolean
@@ -571,6 +690,7 @@ function OwnedChannelActionButton({
             variant='ghost'
             size='icon-sm'
             aria-label={label}
+            aria-description={description}
             disabled={disabled}
             className={className}
             onClick={(event) => {
@@ -582,7 +702,53 @@ function OwnedChannelActionButton({
       >
         {children}
       </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
+      <TooltipContent>{description ?? label}</TooltipContent>
     </Tooltip>
+  )
+}
+
+function RoutingCell(props: {
+  channel: OwnedChannel
+  open: (dialog: ActiveDialog) => void
+}) {
+  const grant = useContext(GrantContext)
+  const { t, i18n } = useTranslation()
+  const channel = props.channel
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const approved = channel.owned_approved_at > 0
+  if (channel.weight === undefined && !grant) return null
+  return (
+    <div
+      role='group'
+      aria-label={t('Routing')}
+      className='text-muted-foreground mt-1 max-w-sm space-y-1 text-xs break-words'
+    >
+      {channel.group && (
+        <p>
+          {t('Groups')} · {channel.group}
+        </p>
+      )}
+      {approved && (
+        <p>
+          {t('Weight')}{' '}
+          <strong className='text-foreground'>
+            {formatNumber(channel.weight, locale)}
+          </strong>{' '}
+          · {t('Priority')} {formatNumber(channel.priority ?? 0, locale)}
+        </p>
+      )}
+      <AutomationDetails status={channel} />
+      {grant && (
+        <Button
+          variant='outline'
+          size='sm'
+          onClick={() => props.open({ type: 'route', channel })}
+        >
+          {approved || isPlatformDisabled(channel)
+            ? t('Adjust weight')
+            : t('Launch channel')}
+        </Button>
+      )}
+    </div>
   )
 }

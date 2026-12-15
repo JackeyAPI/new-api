@@ -145,6 +145,22 @@ it('keeps Export for administrators when user export is off', async () => {
   expect(await screen.findByRole('button', { name: 'Export' })).toBeVisible()
 })
 
+it('blocks a stale upstream filter instead of exporting every personal row', async () => {
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+  renderExport({
+    role: ROLE.USER,
+    search: { ...recentRange(), upstreamRequestId: 'remote-ref' },
+  })
+  await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'You do not have permission to perform this action.'
+  )
+  expect(
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+  ).toBeDisabled()
+  expect(fetchSpy).not.toHaveBeenCalled()
+})
+
 it('blocks a range longer than the configured limit before any request', async () => {
   const fetchSpy = vi.spyOn(globalThis, 'fetch')
   const user = userEvent.setup()

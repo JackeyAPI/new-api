@@ -250,6 +250,17 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 	return nil
 }
 
+// ChatCapabilityModel keeps Astra's chat rules when Azure uses a custom deployment name.
+func ChatCapabilityModel(info *relaycommon.RelayInfo, mappedModel string) string {
+	if info.GetChannelType() == constant.ChannelTypeAzure {
+		requestedModel := reasoning.BaseModelName(info.OriginModelName)
+		if dto.IsOpenAIGPT62AstraModel(requestedModel) {
+			return requestedModel
+		}
+	}
+	return mappedModel
+}
+
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
@@ -419,12 +430,16 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 
-	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
-	if capabilities.UseMaxCompletionTokens {
-		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
+	capabilityModel := ChatCapabilityModel(info, info.UpstreamModelName)
+	capabilities := dto.GetOpenAIChatCapabilities(capabilityModel, info.ReasoningEffort)
+	if dto.IsOpenAIGPT62AstraModel(capabilityModel) {
+		if request.MaxCompletionTokens == nil {
 			request.MaxCompletionTokens = request.MaxTokens
-			request.MaxTokens = nil
 		}
+		request.MaxTokens = nil
+	} else if capabilities.UseMaxCompletionTokens && lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
+		request.MaxCompletionTokens = request.MaxTokens
+		request.MaxTokens = nil
 	}
 	if !capabilities.SupportsTemperature {
 		request.Temperature = nil

@@ -128,6 +128,46 @@ func TestSystemTaskHistoryDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestSystemTaskHistoryPreservesSupplierGuardDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			now := common.GetTimestamp()
+			syncType := SyncTaskType(SyncTopicChannels)
+			tasks := []SystemTask{
+				{TaskID: "expired", Type: syncType, Status: SystemTaskStatusSucceeded, CreatedAt: now - 91000, UpdatedAt: now - 90000},
+				{TaskID: "finished-guard", Type: syncType, Status: SystemTaskStatusSucceeded, CreatedAt: now - 7300, UpdatedAt: now - 7200},
+				{TaskID: "delayed-ack", Type: syncType, Status: SystemTaskStatusSucceeded, CreatedAt: now - 900, UpdatedAt: now - 120},
+				{TaskID: "failed", Type: syncType, Status: SystemTaskStatusFailed, CreatedAt: now - 80, UpdatedAt: now - 60},
+				{TaskID: "latest", Type: syncType, Status: SystemTaskStatusPending},
+			}
+			require.NoError(t, db.Create(&tasks).Error)
+			channels := []Channel{{Id: 1}, {Id: 2}}
+			for i := range channels {
+				task := tasks[i+1]
+				channels[i].SetOtherInfo(map[string]any{"supplier_launch_at": fmt.Sprint(task.CreatedAt), "supplier_sync_id": task.TaskID})
+			}
+			before, err := SupplierGuardWindows(db, channels)
+			require.NoError(t, err)
+			require.Less(t, before[1], now)
+			require.Greater(t, before[2], now)
+
+			deleted, err := DeleteSystemTaskHistory(SystemTaskFilter{Type: syncType, Status: SystemTaskStatusSucceeded})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, deleted)
+			deleted, err = DeleteSystemTaskHistory(SystemTaskFilter{})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, deleted)
+			after, err := SupplierGuardWindows(db, channels)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "cleanup must neither restart an expired guard nor extend an active guard")
+			var remaining []string
+			require.NoError(t, db.Model(&SystemTask{}).Order("id").Pluck("task_id", &remaining).Error)
+			assert.Equal(t, []string{"finished-guard", "delayed-ack", "latest"}, remaining)
+		})
+	}
+}
+
 // The daily cleanup deletes finished rows older than the retention in
 // batches, and keeps active rows, newer rows and the newest row of each type.
 func TestDeleteFinishedSystemTasksDatabaseMatrix(t *testing.T) {

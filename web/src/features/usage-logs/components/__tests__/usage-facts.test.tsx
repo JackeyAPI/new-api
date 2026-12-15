@@ -52,7 +52,7 @@ function makeLog(other: LogOtherData): UsageLog {
     prompt_tokens: 0,
     completion_tokens: 0,
     use_time: 0,
-    is_stream: false,
+    is_stream: !!other.stream_status,
     channel: 1,
     channel_name: '',
     token_id: 1,
@@ -107,6 +107,33 @@ test('shows the recorded request and response models in log details', () => {
   expect(rowValue('Upstream Model')).toBe('mapped-model')
   expect(screen.getByText('unexpected-model')).toBeVisible()
   queryClient.clear()
+})
+
+describe('stream failure details', () => {
+  test('shows the recorded error code and type', () => {
+    const streamStatus = {
+      status: 'error',
+      end_reason: 'eof',
+      error_code: 'server_overloaded',
+      error_type: 'service_unavailable',
+    }
+    const queryClient = renderDetails({ stream_status: streamStatus })
+
+    expect(rowValue('Error Code')).toBe('server_overloaded')
+    expect(rowValue('Error Type')).toBe('service_unavailable')
+    queryClient.clear()
+  })
+
+  test('omits error code and type for an older log without them', () => {
+    const queryClient = renderDetails({
+      stream_status: { status: 'error', end_reason: 'timeout' },
+    })
+
+    expect(rowValue('End Reason')).toBe('timeout')
+    expect(screen.queryByText('Error Code')).toBeNull()
+    expect(screen.queryByText('Error Type')).toBeNull()
+    queryClient.clear()
+  })
 })
 
 test('splits OpenAI cache writes into 30-minute and 12-hour rows with their prices', () => {

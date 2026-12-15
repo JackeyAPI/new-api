@@ -46,6 +46,8 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { AutomationDetails } from '@/features/owned-channels/components/automation-status'
+import { platformAutomation } from '@/features/owned-channels/lib/supplier-route'
 import { toIntlLocale } from '@/i18n/languages'
 import {
   formatCurrencyFromUSD,
@@ -778,6 +780,7 @@ export function useChannelsColumns(
 
           // Regular channel row
           const settings = parseChannelSettings(channel.setting)
+          const automation = platformAutomation(channel.other_info)
           const isPassThrough = settings.pass_through_body_enabled === true
           const hasParamOverride = Boolean(channel.param_override?.trim())
 
@@ -822,6 +825,11 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
+                {automation && sensitiveVisible && (
+                  <div className='text-muted-foreground max-w-xs text-xs'>
+                    <AutomationDetails status={automation} />
+                  </div>
+                )}
                 {channel.remark && (
                   <TooltipProvider delay={200}>
                     <Tooltip>

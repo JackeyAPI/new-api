@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/QuantumNous/new-api/common"
-	"github.com/go-redis/redis/v8"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,6 +38,33 @@ func TestOwnedProbeBudgetLocalReservation(t *testing.T) {
 	assert.True(t, w.take(2, 1, 9, 9, 12))
 	assert.False(t, w.take(2, 1, 1, 9, 12))
 	assert.True(t, w.take(2, 2, 3, 9, 12))
+}
+
+func TestOwnedProbeDefaultRequestBudgets(t *testing.T) {
+	for _, key := range []string{"OWNED_CHANNEL_PROBES_PER_MINUTE", "OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", "OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE"} {
+		t.Setenv(key, "")
+	}
+	server, _ := useRateLimitMiniRedis(t)
+	route := gin.New()
+	route.GET("/test", func(c *gin.Context) {
+		c.Set("id", 1)
+		if AllowOwnedChannelProbe(c) {
+			c.Status(http.StatusNoContent)
+		}
+	})
+	for range 60 {
+		require.Equal(t, http.StatusNoContent, performRateLimitRequest(route, "/test", "192.0.2.20:12345").Code)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(route, "/test", "192.0.2.20:12345").Code)
+	ctx := t.Context()
+	for _, owner := range []int{1, 2, 3} {
+		require.NoError(t, ReserveOwnedProbeRequests(ctx, owner, 600))
+		require.Error(t, ReserveOwnedProbeRequests(ctx, owner, 1))
+	}
+	require.Error(t, ReserveOwnedProbeRequests(ctx, 4, 1))
+	server.FastForward(time.Minute)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(route, "/test", "192.0.2.20:12345").Code)
+	assert.NoError(t, ReserveOwnedProbeRequests(ctx, 1, 600))
 }
 
 func TestOwnedProbeBudgetRedisReservations(t *testing.T) {

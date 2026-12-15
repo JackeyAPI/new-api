@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { PaginationState } from '@tanstack/react-table'
+import { z } from 'zod'
 
 import type { ApiResponse } from '@/features/auth/types'
 import { api } from '@/lib/api'
@@ -25,7 +26,10 @@ import {
   requireServerSuccess,
 } from '@/lib/server-error-message'
 
+import { isSupplierHostList } from './lib/supplier-route'
 import type {
+  SupplierGrant,
+  SupplierResult,
   ChannelConsumption,
   ChannelStatementPage,
   StatementCursor,
@@ -72,8 +76,60 @@ export async function getOwnedChannels(
 }
 
 export async function createOwnedChannel(values: OwnedChannelConfig) {
-  const response = await api.post<ApiResponse>(`${channelPath}/`, values)
-  requireServerSuccess(response.data)
+  const response = await api.post<ApiResponse<SupplierResult>>(
+    `${channelPath}/`,
+    values
+  )
+  return requireServerSuccess(response.data).data
+}
+
+export async function getMyGrant(signal: AbortSignal) {
+  const res = await api.get<ApiResponse<SupplierGrant>>(
+    `${channelPath}/grant`,
+    { signal, disableDuplicate: true }
+  )
+  const grant = body(res.data)
+  if (!isSupplierHostList(grant?.hosts)) {
+    throw new Error('Invalid parameters')
+  }
+  return grant
+}
+
+// This view intentionally exposes no peer identifiers or other operators' weights.
+const percentage = z.number().min(0).max(100)
+const sharePreview = z.object({
+  shares: z.array(
+    z.object({
+      group: z.string(),
+      model: z.string(),
+      before_pct: percentage,
+      after_pct: percentage,
+      owner_before_pct: percentage,
+      owner_after_pct: percentage,
+      alert: z.boolean(),
+    })
+  ),
+})
+export async function previewSupplierRoute(
+  id: number,
+  values: { group: string; weight: number; priority: number }
+) {
+  const res = await api.post<ApiResponse<unknown>>(
+    `${channelPath}/${id}/route-preview`,
+    values
+  )
+  return sharePreview.parse(body(res.data)).shares
+}
+
+export async function setSupplierRoute(
+  id: number,
+  values: { group: string; weight: number; priority: number; status: number }
+) {
+  const res = await api.post<ApiResponse<SupplierResult>>(
+    `${channelPath}/${id}/route`,
+    values
+  )
+  return body(res.data)
 }
 
 export async function getOwnedChannelConsumption(
@@ -113,8 +169,16 @@ export async function saveOwnedChannel(
   id: number,
   values: Partial<OwnedChannelConfig>
 ) {
-  const response = await api.patch<ApiResponse>(`${channelPath}/${id}`, values)
-  requireServerSuccess(response.data)
+  const response = await api.patch<ApiResponse<SupplierResult>>(
+    `${channelPath}/${id}`,
+    values
+  )
+  return requireServerSuccess(response.data).data
+}
+
+export async function deleteOwnedChannel(id: number) {
+  const res = await api.delete<ApiResponse>(`${channelPath}/${id}`)
+  requireServerSuccess(res.data)
 }
 
 export async function setOwnedChannelStatus(values: {

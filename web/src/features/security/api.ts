@@ -59,6 +59,7 @@ export interface AccessTokenCatalog {
   groups: { group: AccessTokenGroup; resources: PermissionResourceDef[] }[]
   max_tokens: number
   default_expiry_days: number
+  max_expiry_days?: number
 }
 
 export interface AccessTokenInput {

@@ -44,8 +44,7 @@ func validateOwnedAdvancedCustom(config *dto.AdvancedCustomConfig) error {
 		}
 		if !supported || !route.IsNative() || route.PassThroughBodyEnabled || len(upstream) > 512 ||
 			!plainOwnedRoutePath.MatchString(upstream) || strings.HasPrefix(upstream, "//") ||
-			path.Clean(upstream) != strings.TrimSuffix(upstream, "/") && upstream != "/" ||
-			len(route.Models) > 100 {
+			path.Clean(upstream) != strings.TrimSuffix(upstream, "/") && upstream != "/" {
 			return invalid
 		}
 		if auth := route.Auth; auth != nil {

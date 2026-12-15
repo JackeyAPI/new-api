@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -28,18 +29,16 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 		return
 	}
 
-	systemRole := request.GetSystemRoleName()
+	capabilityModel := openaichannel.ChatCapabilityModel(info, request.Model)
+	systemRole := dto.GetOpenAIChatCapabilities(capabilityModel, request.ReasoningEffort).SystemRoleName()
+	isAstra := dto.IsOpenAIGPT62AstraModel(capabilityModel)
 
 	// A Kimi K3 dynamic tool loading message ({"role":"system","tools":[...]})
 	// declares tools rather than a system prompt and must never receive content.
-	containSystemPrompt := false
-	for _, message := range request.Messages {
-		if message.Role == systemRole && len(message.Tools) == 0 {
-			containSystemPrompt = true
-			break
-		}
-	}
-	if !containSystemPrompt {
+	index := slices.IndexFunc(request.Messages, func(message dto.Message) bool {
+		return len(message.Tools) == 0 && (message.Role == systemRole || (isAstra && message.Role == "system"))
+	})
+	if index < 0 {
 		systemMessage := dto.Message{
 			Role:    systemRole,
 			Content: info.ChannelSetting.SystemPrompt,
@@ -53,24 +52,12 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 	}
 
 	common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
-	for i, message := range request.Messages {
-		if message.Role != systemRole || len(message.Tools) > 0 {
-			continue
-		}
-		if message.IsStringContent() {
-			request.Messages[i].SetStringContent(info.ChannelSetting.SystemPrompt + "\n" + message.StringContent())
-			return
-		}
-		contents := message.ParseContent()
-		contents = append([]dto.MediaContent{
-			{
-				Type: dto.ContentTypeText,
-				Text: info.ChannelSetting.SystemPrompt,
-			},
-		}, contents...)
-		request.Messages[i].Content = contents
+	message := &request.Messages[index]
+	if message.IsStringContent() {
+		message.SetStringContent(info.ChannelSetting.SystemPrompt + "\n" + message.StringContent())
 		return
 	}
+	message.Content = append([]dto.MediaContent{{Type: dto.ContentTypeText, Text: info.ChannelSetting.SystemPrompt}}, message.ParseContent()...)
 }
 
 func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request any) (*dto.Usage, *types.NewAPIError) {
@@ -189,6 +176,7 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 		return nil, newApiErr
 	}
 
+	defer info.CaptureOutputLimit(requestBody)
 	if upstreamStream && clientStream {
 		usage, newApiErr := openaichannel.OaiResponsesToChatStreamHandler(c, info, httpResp)
 		if newApiErr != nil {

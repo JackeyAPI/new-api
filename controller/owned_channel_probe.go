@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/aws"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -98,7 +99,12 @@ func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) e
 }
 
 func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selectedModels []string) ([]ownedConnectivityResult, error) {
-	if ch.OwnerUserID == 0 || !ch.SupportsOwnedChannelAPIKeys() {
+	return probeOwnedChannelEndpoints(ctx, ch, keys, selectedModels, "", false)
+}
+
+func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, selectedModels []string, requested constant.EndpointType, stream bool) ([]ownedConnectivityResult, error) {
+	strict, _ := ctx.Value(supplierStreamProofKey{}).(bool)
+	if (ch.OwnerUserID == 0 && !strict) || !ch.SupportsOwnedChannelAPIKeys() {
 		return nil, common.NewMessage("This channel type does not support self-service key management")
 	}
 	var savedPositions []int
@@ -164,6 +170,9 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 		for i, name := range models {
 			before := len(targets)
 			for _, endpoint := range ownedAdvancedEndpoints {
+				if requested != "" && requested != endpoint.kind {
+					continue
+				}
 				if _, ok := other.AdvancedCustom.MatchPathForModel(endpoint.path, name); ok {
 					targets = append(targets, ownedProbeTarget{i, name, endpoint.kind})
 				}
@@ -174,7 +183,16 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 		}
 	} else {
 		for i, name := range models {
-			targets = append(targets, ownedProbeTarget{modelIndex: i, name: name})
+			if requested != "" && !slices.Contains(common.GetEndpointTypesByChannelType(ch.Type, name), requested) &&
+				!((ch.Type == constant.ChannelTypeAzure || ch.Type == constant.ChannelTypeOpenAI) &&
+					(requested == constant.EndpointTypeOpenAIResponse || requested == constant.EndpointTypeEmbeddings)) {
+				return nil, common.NewMessage("Invalid parameters")
+			}
+			kind := requested
+			if strict && dto.IsOpenAIGPT62AstraModel(name) && (ch.Type == constant.ChannelTypeOpenAI || ch.Type == constant.ChannelTypeAzure || ch.Type == constant.ChannelTypeNewAPI || ch.Type == constant.ChannelTypeSub2API) {
+				kind = constant.EndpointTypeOpenAIResponse
+			}
+			targets = append(targets, ownedProbeTarget{modelIndex: i, name: name, kind: kind})
 		}
 	}
 	if len(keys) > maxOwnedProbeChecks/len(targets) {
@@ -195,7 +213,12 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 	if ch.Type == constant.ChannelTypeVertexAi && other.VertexKeyType == dto.VertexKeyTypeJSON {
 		cost *= 2 // The service account must exchange a fresh assertion and then make the inference call.
 	}
-	if err := middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, cost); err != nil {
+	if ch.OwnerUserID == 0 {
+		err = middleware.ReserveRecoveryProbeRequests(ctx, cost)
+	} else {
+		err = middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, cost)
+	}
+	if err != nil {
 		return nil, err
 	}
 	type attempt struct {
@@ -218,8 +241,16 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 				requestCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
 				defer cancel()
 				start := time.Now()
-				reason := probeOwnedModel(requestCtx, client, ch, settings, other, target.name, key, target.kind)
+				reason := probeOwnedModel(requestCtx, client, ch, settings, other, target.name, key, target.kind, stream)
 				var err error
+				if strict {
+					switch reason {
+					case "HTTP 429":
+						return errSupplierProbeLimited
+					case "HTTP 401", "authorization failed", "deployment missing":
+						return errSupplierProbeHard
+					}
+				}
 				if reason != "" {
 					err = common.NewMessage("Connectivity test failed for model {{model}}, key {{index}} ({{reason}})", map[string]any{"model": target.name, "index": position, "reason": reason})
 				}
@@ -259,7 +290,7 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 
 // The probe accepts no customer request payload or headers. It uses the production
 // adaptor's destination and credential convention, and never enters the billable relay.
-func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string, endpoint constant.EndpointType) string {
+func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string, endpoint constant.EndpointType, stream bool) string {
 	apiType, _ := common.ChannelType2APIType(ch.Type)
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: ch.GetBaseURL(),
@@ -307,6 +338,11 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 		}
 	}
 	const maxOutput = 16
+	isAstra := dto.IsOpenAIGPT62AstraModel(openai.ChatCapabilityModel(info, target))
+	openAIOutput := uint(maxOutput)
+	if isAstra {
+		openAIOutput = astraTestOutputLimit
+	}
 	var body any
 	switch endpoint {
 	case constant.EndpointTypeAnthropic:
@@ -317,13 +353,13 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 		body = &dto.GeminiChatRequest{Contents: []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: "Hi"}}}}, GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: new(uint(maxOutput))}}
 	case constant.EndpointTypeOpenAIResponse:
 		info.RelayFormat = types.RelayFormatOpenAIResponses
-		body = &dto.OpenAIResponsesRequest{Model: target, Input: []byte(`"Hi"`), MaxOutputTokens: new(uint(maxOutput))}
+		body = &dto.OpenAIResponsesRequest{Model: target, Input: []byte(`"Hi"`), MaxOutputTokens: &openAIOutput}
 	case constant.EndpointTypeOpenAI:
 		info.RelayFormat = types.RelayFormatOpenAI
-		chat := &dto.GeneralOpenAIRequest{Model: target, Messages: []dto.Message{{Role: "user", Content: "Hi"}}, MaxTokens: new(uint(maxOutput))}
-		if dto.IsOpenAIReasoningOModel(target) || strings.HasPrefix(lower, "gpt-5") {
+		chat := &dto.GeneralOpenAIRequest{Model: target, Messages: []dto.Message{{Role: "user", Content: "Hi"}}, MaxTokens: &openAIOutput}
+		if isAstra || dto.IsOpenAIReasoningOModel(target) || strings.HasPrefix(lower, "gpt-5") {
 			chat.MaxTokens = nil
-			chat.MaxCompletionTokens = new(uint(maxOutput))
+			chat.MaxCompletionTokens = &openAIOutput
 		}
 		body = chat
 	case constant.EndpointTypeEmbeddings:
@@ -338,6 +374,17 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	if ch.Type == constant.ChannelTypeGemini && (target == "." || target == ".." || strings.ContainsAny(target, "/\\?#%:")) {
 		return "invalid model"
 	}
+	if stream {
+		info.IsStream = true
+		switch request := body.(type) {
+		case *dto.GeneralOpenAIRequest:
+			request.Stream = &stream
+		case *dto.OpenAIResponsesRequest:
+			request.Stream = &stream
+		default:
+			return "unsupported probe protocol"
+		}
+	}
 	path, _ := common.GetDefaultEndpointInfo(endpoint)
 	info.RequestURLPath = strings.ReplaceAll(path.Path, "{model}", target)
 	info.RelayMode = relayconstant.Path2RelayMode(info.RequestURLPath)
@@ -348,6 +395,9 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	c.Request = req
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.Header.Set("Accept", "application/json")
+	if stream {
+		c.Request.Header.Set("Accept", "text/event-stream")
+	}
 	adaptor := relay.GetAdaptor(apiType)
 	adaptor.Init(info)
 	if bedrock, ok := adaptor.(*aws.Adaptor); ok {
@@ -414,13 +464,31 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 		return "connection failed"
 	}
 	defer response.Body.Close()
+	strict, _ := ctx.Value(supplierStreamProofKey{}).(bool)
 	if response.StatusCode != http.StatusOK {
+		if strict && (response.StatusCode == 403 || response.StatusCode == 404) {
+			data, _ := io.ReadAll(io.LimitReader(response.Body, 16<<10))
+			if code := supplierProbeFailure(data); code != "" {
+				return code
+			}
+		}
 		return fmt.Sprintf("HTTP %d", response.StatusCode)
 	}
 	const maxResponse = 256 << 10
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse {
 		return "invalid response"
+	}
+	if stream {
+		if strict {
+			if reason := strictSupplierStream(data, endpoint); reason != "" {
+				return reason
+			}
+		}
+		if !validSupplierTestStream(data, endpoint) {
+			return "invalid stream"
+		}
+		return ""
 	}
 	if !validOwnedProbeResponse(data, endpoint, ch.Type) {
 		return "invalid response"

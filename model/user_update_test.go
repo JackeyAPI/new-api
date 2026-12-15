@@ -568,6 +568,76 @@ func TestDisablingUserKeepsAccessTokensAndDeletingRemovesThem(t *testing.T) {
 	assert.Zero(t, remaining)
 }
 
+func TestSupplierAccessTokenDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			oldType, oldRedis := common.MainDatabaseType(), common.RedisEnabled
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			common.RedisEnabled = false
+			initCol()
+			t.Cleanup(func() {
+				common.SetMainDatabaseType(oldType)
+				common.RedisEnabled = oldRedis
+				initCol()
+			})
+			tables := []any{&User{}, &UserAccessToken{}, &Channel{}, &SupplierGrant{}}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table), "requires isolated empty test database")
+			}
+			require.NoError(t, db.AutoMigrate(tables...))
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+			supplier := User{Username: "supplier", Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&supplier).Error)
+			require.NoError(t, db.Create(&SupplierGrant{OwnerUserID: supplier.Id, Enabled: true, Groups: []string{"x"}, Hosts: []string{"test.example.org"}, MaxWeight: 200, Revision: 5}).Error)
+			expires := common.GetTimestamp() + 7200
+			admin := User{Username: "staff", AffCode: "staff", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&admin).Error)
+			adminGrant := &UserAccessToken{TokenHash: AccessTokenFingerprint("dashboard"), ExpiresAt: expires}
+			require.NoError(t, adminGrant.SetScopes([]string{SupplierReadScope}))
+			require.ErrorIs(t, CreateUserAccessToken(admin.Id, adminGrant, 20), ErrAccessTokenAccountForbidden)
+			for _, tc := range []struct {
+				scopes []string
+				end    int64
+			}{
+				{[]string{SupplierWriteScope}, -1}, {[]string{SupplierWriteScope}, common.GetTimestamp()},
+				{[]string{SupplierReadScope, "profile:read"}, expires}, {nil, expires},
+			} {
+				token := &UserAccessToken{TokenHash: AccessTokenFingerprint("invalid"), ExpiresAt: tc.end}
+				require.NoError(t, token.SetScopes(tc.scopes))
+				assert.ErrorIs(t, CreateUserAccessToken(supplier.Id, token, 20), ErrAccessTokenAccountForbidden)
+			}
+			for i, end := range []int64{expires, expires + 180*86400, 0} {
+				token := &UserAccessToken{TokenHash: AccessTokenFingerprint(strconv.Itoa(i)), ExpiresAt: end}
+				require.NoError(t, token.SetScopes([]string{SupplierReadScope, SupplierWriteScope}))
+				require.NoError(t, CreateUserAccessToken(supplier.Id, token, 1), "dashboard quota must not apply to a supplier token")
+			}
+			tokens, err := ListUserAccessTokens(supplier.Id)
+			require.NoError(t, err)
+			require.Len(t, tokens, 3)
+			for _, token := range tokens {
+				require.True(t, token.ValidSupplierGrant(common.GetTimestamp()))
+				require.Equal(t, token.ExpiresAt == 0, token.ValidSupplierGrant(expires+181*86400))
+			}
+			for _, status := range []int{common.UserStatusDisabled, common.UserStatusEnabled} {
+				supplier.Status = status
+				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+					return supplier.UpdateWithTx(tx, false)
+				}))
+				tokens, err = ListUserAccessTokens(supplier.Id)
+				require.NoError(t, err)
+				require.Empty(t, tokens, "restoring the account must not resurrect old supplier grants")
+				g, err := ReadSupplierGrant(db, supplier.Id)
+				require.NoError(t, err)
+				require.False(t, g.Enabled)
+				require.Equal(t, int64(6), g.Revision)
+				require.Empty(t, g.Hosts)
+				require.Empty(t, g.Groups)
+			}
+		})
+	}
+}
+
 func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 	setupUserUpdateTestState(t)
 	now := time.Now()

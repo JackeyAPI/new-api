@@ -24,11 +24,6 @@ import (
 	"gorm.io/gorm"
 )
 
-const (
-	maxOwnedDiscoveryPages  = 8
-	maxOwnedDiscoveryModels = 1000
-)
-
 type ownedModelPreview struct {
 	ChannelID      int                       `json:"channel_id"`
 	Type           int                       `json:"type"`
@@ -60,6 +55,10 @@ func FetchOwnedChannelModels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	fetchOwnedModels(c, preview)
+}
+
+func fetchOwnedModels(c *gin.Context, preview ownedModelPreview) {
 	owner := c.GetInt("id")
 	if owner <= 0 {
 		common.ApiErrorStatus(c, http.StatusUnauthorized, common.NewMessage("Unauthorized, insufficient privileges"))
@@ -77,10 +76,6 @@ func FetchOwnedChannelModels(c *gin.Context) {
 		}
 		if err != nil {
 			common.ApiErrorT(c, "Failed to fetch models")
-			return
-		}
-		if stored.PlatformBlocked || stored.OwnedApprovedAt > 0 || stored.HasOwnedRouteAssignment() {
-			common.ApiErrorT(c, "Production channel configuration requires platform approval")
 			return
 		}
 	}
@@ -217,7 +212,9 @@ func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credentia
 	models := make([]string, 0)
 	seenModels, seenCursors := map[string]bool{}, map[string]bool{}
 	remainingBytes := service.OwnedChannelInventoryLimit
-	for range maxOwnedDiscoveryPages {
+	// Honour upstream pagination to the end. The deadline, combined response
+	// size and per-request probe budget bound the whole discovery operation.
+	for {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(preview.BaseURL, "/")+path, nil)
 		if err != nil {
 			return nil, failed
@@ -252,9 +249,6 @@ func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credentia
 			}
 			seenModels[name] = true
 			models = append(models, name)
-			if len(models) == maxOwnedDiscoveryModels {
-				return models, nil
-			}
 		}
 		if cursor == "" {
 			return models, nil
@@ -265,7 +259,6 @@ func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credentia
 		seenCursors[cursor] = true
 		params.Set(cursorParam, cursor)
 	}
-	return models, nil
 }
 
 func parseOwnedModelDiscoveryPage(channelType int, body []byte) (models []string, cursor string, ok bool) {

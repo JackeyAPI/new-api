@@ -25,13 +25,44 @@ export type DisableReason =
   | 'no_keys'
   | 'upstream'
   | 'unknown'
-export type OwnedChannel = {
+export type SupplierGrant = {
+  owner_user_id: number
+  enabled: boolean
+  groups: string[]
+  hosts: string[]
+  max_weight: number
+  revision: number
+}
+export type SupplierLaunch = {
+  id: number
+  state: 'active' | 'failed' | 'paused' | 'unchanged'
+  reason?: string
+}
+export type SupplierResult = {
+  id: number
+  ids?: number[]
+  launches?: SupplierLaunch[]
+}
+export type AutomationStatus = {
+  automation_state?: string
+  automation_reason?: string
+  protected_until?: number
+  cooldown_until?: number
+  share_alert_at?: number
+}
+export type OwnedChannel = AutomationStatus & {
+  multi_key?: boolean
+  weight?: number
+  group?: string
+  priority?: number
   owned_approved_at: number
   service_state: 'pending' | 'ready' | 'paused' | 'automatic' | 'blocked'
   status_at?: number
   disable_reason?: DisableReason
   last_call_at: number | null
   activity_available: boolean
+  tag?: string
+  test_model?: string
   model_mapping?: Record<string, string>
   id: number
   name: string
@@ -133,6 +164,13 @@ export type OwnedChannelConfig = Pick<
   OwnedChannel,
   'name' | 'type' | 'remark' | 'base_url' | 'models'
 > & {
+  group?: string
+  weight?: number
+  priority?: number
+  status?: number
+  model_mapping?: string
+  tag?: string
+  test_model?: string
   keys?: string
   mode?: 'single' | 'batch' | 'multi_to_single'
   key_mode?: 'append' | 'replace'

@@ -163,6 +163,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
+	shadow := service.NewRouteShadow(c, relayInfo)
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
@@ -172,6 +173,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if relayFormat != types.RelayFormatOpenAIRealtime {
 			service.RecordOwnedRelayAttempt(c.Request.Context(), relayInfo, resultErr)
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
+			if shadow != nil {
+				shadow.Flush(c, resultErr)
+			}
 		}
 		if recovered != nil {
 			panic(recovered)
@@ -244,6 +248,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		if shadow != nil {
+			shadow.Observe(c, relayInfo, newAPIError, retryParam.ReuseChannel)
+		}
 		service.RecordOwnedRelayAttempt(c.Request.Context(), relayInfo, newAPIError)
 
 		if newAPIError == nil {
@@ -256,12 +263,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if decision.Action == "retry" {
+			decision = retryParam.PrepareRelayRetry(decision, newAPIError)
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
 		if decision.Action != "retry" {
 			break
 		}
+		retryParam.ReuseChannel = decision.Reason == service.RetrySameChannel429
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -328,7 +339,9 @@ var upgrader = websocket.Upgrader{
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
-	if info.ChannelMeta == nil {
+	// Reuse the distributor's context on replay. Running channel setup again
+	// would rotate credentials on a multi-key channel.
+	if info.ChannelMeta == nil || retryParam.ReuseChannel {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {
@@ -348,6 +361,10 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
+		// Exhausting the eligible alternatives is not a model lookup error.
+		if info.LastError != nil && retryParam.HasFailedChannels() {
+			return nil, info.LastError
+		}
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 

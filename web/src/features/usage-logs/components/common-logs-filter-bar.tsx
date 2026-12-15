@@ -193,7 +193,13 @@ export function CommonLogsFilterBar<TData>(
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
   const activeDraft =
     draft.sourceKey === searchState.sourceKey ? draft : searchState
-  const filters = activeDraft.filters
+  const filters = useMemo(
+    () =>
+      isAdmin
+        ? activeDraft.filters
+        : { ...activeDraft.filters, upstreamRequestId: undefined },
+    [isAdmin, activeDraft.filters]
+  )
   const logType = activeDraft.logType
 
   const handleChange = useCallback(
@@ -473,14 +479,16 @@ export function CommonLogsFilterBar<TData>(
           onKeyDown={handleKeyDown}
         />
       </LogsFilterField>
-      <LogsFilterField>
-        <LogsFilterInput
-          placeholder={t('Upstream Request ID')}
-          value={filters.upstreamRequestId || ''}
-          onChange={(e) => handleChange('upstreamRequestId', e.target.value)}
-          onKeyDown={handleKeyDown}
-        />
-      </LogsFilterField>
+      {isAdmin && (
+        <LogsFilterField>
+          <LogsFilterInput
+            placeholder={t('Upstream Request ID')}
+            value={filters.upstreamRequestId || ''}
+            onChange={(e) => handleChange('upstreamRequestId', e.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+        </LogsFilterField>
+      )}
     </>
   )
 

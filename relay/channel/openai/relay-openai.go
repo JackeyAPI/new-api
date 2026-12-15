@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,15 +111,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	defer service.CloseResponseBodyGracefully(resp)
 
+	info.UsageEvidence.Observed = true
 	model := info.UpstreamModelName
 	var responseId string
 	var createAt int64 = 0
 	var systemFingerprint string
 	var containStreamUsage bool
+	var failure *types.NewAPIError
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var usage = &dto.Usage{}
 	var lastStreamData string
+	var reportedUsageFrame string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
@@ -136,7 +140,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 
 			lastStreamData = data
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			if failure = chatStreamFailure(info, data); failure != nil {
+				sr.Stop(nil)
+				return
+			}
+			chunkUsage := observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			if chunkUsage != nil && (reportedUsageFrame == "" || service.ValidUsage(chunkUsage)) {
+				reportedUsageFrame = data
+			}
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
@@ -148,15 +159,28 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	// 处理最后的响应
 	shouldSendLastResp := true
-	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+	usageFrame := lastStreamData
+	if failure != nil {
+		// Prior, separately reported usage wins over any trailing error.
+		// Without delivered output the error cannot supply billable usage,
+		// including cache details read during vendor-specific postprocessing.
+		usageFrame = reportedUsageFrame
+		billable := chatFrameUsage(usageFrame)
+		if billable == nil && (responseTextBuilder.Len() > 0 || toolCount > 0) {
+			usageFrame = lastStreamData
+			billable = chatFrameUsage(usageFrame)
+		}
+		if billable != nil {
+			usage, containStreamUsage = billable, true
+		}
+	} else if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 		&containStreamUsage, info, &shouldSendLastResp); err != nil {
 		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
 	// 仅当最后一个事件没有有效usage时，回退到倒数第二个事件的完整快照。
-	usageFrame := lastStreamData
-	if !containStreamUsage && secondLastStreamData != "" {
+	if failure == nil && !containStreamUsage && secondLastStreamData != "" {
 		var streamResp struct {
 			Usage *dto.Usage `json:"usage"`
 		}
@@ -176,15 +200,29 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
-	if info.RelayFormat == types.RelayFormatOpenAI {
+	if failure == nil && info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
 
-	if !containStreamUsage {
-		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		usage.CompletionTokens += toolCount * 7
+	// Observe the frame actually used by the relay. If settlement had to
+	// estimate both totals, retain any partial upstream counters as evidence.
+	if containStreamUsage {
+		reportedUsageFrame = usageFrame
+	}
+	if reportedUsageFrame != "" && !info.UsageEvidence.ErrorFrame {
+		info.UsageEvidence.ObserveChat(common.StringToByteSlice(reportedUsageFrame))
+	}
+	// Do not invent prompt usage for a stream containing only an error.
+	// Text, reasoning and tool output already delivered remain billable.
+	if !containStreamUsage && (failure == nil || responseTextBuilder.Len() > 0 || toolCount > 0) {
+		usage = estimatedTextUsage(c, info, responseTextBuilder.String())
+		if toolCount > 0 {
+			usage.CompletionTokens += toolCount * 7
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			info.UsageEvidence.EstimatedOutput = true
+		}
 	}
 
 	applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
@@ -193,18 +231,93 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
 
+	if failure != nil {
+		writeChatStreamFailure(c, info, failure)
+		return usage, nil
+	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return usage, nil
 }
 
-// observeStreamChoices collects billable function call names and records the
-// finish reason facts used by health sampling from one parsed chunk.
-func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
+// Only re-read a usage frame on the failure path.
+func chatFrameUsage(data string) *dto.Usage {
+	var frame struct {
+		Usage *dto.Usage `json:"usage"`
+	}
+	if data == "" || common.UnmarshalJsonStr(data, &frame) != nil || !service.ValidUsage(frame.Usage) {
+		return nil
+	}
+	return frame.Usage
+}
+
+// The Chat DTOs omit refusal. Check its exact path only on candidate payloads
+// and keep a boolean, never the refusal text.
+func hasChatRefusal(data []byte, path string) bool {
+	if !bytes.Contains(data, []byte(`"refusal"`)) {
+		return false
+	}
+	refusal := false
+	ojson.GetBytesNoCopy(data, "choices").ForEach(func(_, choice ojson.Result) bool {
+		value := choice.Get(path)
+		refusal = value.Type == ojson.String && value.Str != ""
+		return !refusal
+	})
+	return refusal
+}
+
+func observeChatFinish(info *relaycommon.RelayInfo, reason string) {
+	switch reason {
+	case constant.FinishReasonContentFilter:
+		info.UsageEvidence.ContentFilter = true
+		info.UsageEvidence.IncompleteReason = "content_filter"
+	case constant.FinishReasonLength:
+		if !info.UsageEvidence.ContentFilter {
+			info.UsageEvidence.IncompleteReason = "length"
+		}
+	}
+}
+
+func observeChatChunk(info *relaycommon.RelayInfo, chunk *dto.ChatCompletionsStreamResponse, data string) {
+	evidence := &info.UsageEvidence
+	if evidence.ResponseID == "" {
+		evidence.ResponseID = relaycommon.UpstreamLogID(chunk.Id)
+	}
+	if !evidence.Refusal && hasChatRefusal(common.StringToByteSlice(data), "delta.refusal") {
+		evidence.Refusal = true
+	}
+	// Standalone Chat SSE errors have no choices or finish reason. Inspect
+	// only their code and type, without retaining the message or changing billing.
+	if len(chunk.Choices) == 0 && !evidence.ContentFilter && strings.Contains(data, `"error"`) {
+		apiErr := ojson.GetBytesNoCopy(common.StringToByteSlice(data), "error")
+		evidence.ContentFilter = apiErr.Get("code").Str == constant.FinishReasonContentFilter ||
+			apiErr.Get("type").Str == constant.FinishReasonContentFilter
+	}
+	for _, choice := range chunk.Choices {
+		if choice.FinishReason != nil {
+			observeChatFinish(info, *choice.FinishReason)
+		}
+	}
+}
+
+func observeChatReply(info *relaycommon.RelayInfo, response *dto.OpenAITextResponse, body []byte) {
+	evidence := &info.UsageEvidence
+	evidence.ResponseID = relaycommon.UpstreamLogID(response.Id)
+	evidence.ObserveChat(body)
+	evidence.Refusal = hasChatRefusal(body, "message.refusal")
+	for _, choice := range response.Choices {
+		observeChatFinish(info, choice.FinishReason)
+	}
+}
+
+// observeStreamChoices collects billable function call names and health facts,
+// and returns the existing decoded usage object for this chunk, if any.
+func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) *dto.Usage {
 	var streamResponse dto.ChatCompletionsStreamResponse
 	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-		return
+		return nil
 	}
+	observeChatChunk(info, &streamResponse, data)
 	for _, choice := range streamResponse.Choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
@@ -248,6 +361,7 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			*names = append(*names, name)
 		}
 	}
+	return streamResponse.Usage
 }
 
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -280,8 +394,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	observeChatReply(info, &simpleResponse, responseBody)
+	if replyErr := chatReplyError(info, &simpleResponse, resp.StatusCode); replyErr != nil {
+		return nil, replyErr
 	}
 
 	info.ObserveResponseModel(simpleResponse.Model)
@@ -307,19 +422,19 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	usageModified := false
 	if simpleResponse.Usage.PromptTokens == 0 {
+		promptTokens := info.FallbackPromptTokens()
+		info.UsageEvidence.EstimatedInput = promptTokens > 0
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {
 			for _, choice := range simpleResponse.Choices {
 				ctkm := tokenkit.Count(info.UpstreamModelName, choice.Message.StringContent()+choice.Message.GetReasoningContent())
 				completionTokens += ctkm
 			}
+			info.UsageEvidence.EstimatedOutput = completionTokens > 0
 		}
-		fallbackUsage := &dto.Usage{
-			PromptTokens:     info.GetEstimatePromptTokens(),
-			CompletionTokens: completionTokens,
-			TotalTokens:      info.GetEstimatePromptTokens() + completionTokens,
-		}
-		simpleResponse.Usage = *fallbackUsage
+		simpleResponse.Usage.PromptTokens = promptTokens
+		simpleResponse.Usage.CompletionTokens = completionTokens
+		simpleResponse.Usage.TotalTokens = promptTokens + completionTokens
 		usageModified = true
 	}
 

@@ -39,9 +39,9 @@ import { permissionMatrixToScopes } from '@/lib/admin-permissions'
 import type { AccessTokenCatalog, AccessTokenInput } from '../../api'
 import { accessTokenPermissionGroups } from '../../lib/access-token-catalog'
 import {
-  ACCESS_TOKEN_EXPIRY_OPTIONS,
-  accessTokenFormSchema,
+  accessTokenExpiryOptions,
   defaultAccessTokenFormValues,
+  limitedAccessTokenSchema,
   resolveAccessTokenExpiry,
   type AccessTokenExpiryPreset,
   type AccessTokenFormValues,
@@ -52,6 +52,7 @@ type AccessTokenCreateDialogProps = {
   // Hides the dialog while security verification is showing, keeping the form.
   hidden: boolean
   catalog: AccessTokenCatalog
+  supplier?: boolean
   pending: boolean
   onOpenChange: (open: boolean) => void
   onCreate: (input: AccessTokenInput) => Promise<boolean>
@@ -60,10 +61,13 @@ type AccessTokenCreateDialogProps = {
 export function AccessTokenCreateDialog(props: AccessTokenCreateDialogProps) {
   const { t } = useTranslation()
   const form = useForm<AccessTokenFormValues>({
-    resolver: zodResolver(accessTokenFormSchema),
+    resolver: zodResolver(
+      limitedAccessTokenSchema(props.catalog.max_expiry_days, props.supplier)
+    ),
     defaultValues: defaultAccessTokenFormValues,
   })
   const expiry = form.watch('expiry')
+  const expiryOptions = accessTokenExpiryOptions(props.catalog.max_expiry_days)
   const groups = accessTokenPermissionGroups(props.catalog)
 
   const close = () => {
@@ -145,9 +149,13 @@ export function AccessTokenCreateDialog(props: AccessTokenCreateDialogProps) {
                   aria-label={t('Expiration')}
                   variant='outline'
                   spacing={2}
-                  className='grid w-full grid-cols-3 gap-2 sm:grid-cols-6'
+                  className={
+                    expiryOptions.length <= 3
+                      ? 'grid w-full grid-cols-3 gap-2'
+                      : 'grid w-full grid-cols-3 gap-2 sm:grid-cols-6'
+                  }
                 >
-                  {ACCESS_TOKEN_EXPIRY_OPTIONS.map((option) => (
+                  {expiryOptions.map((option) => (
                     <ToggleGroupItem
                       key={option.value}
                       value={option.value}
@@ -157,6 +165,7 @@ export function AccessTokenCreateDialog(props: AccessTokenCreateDialogProps) {
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
+                <FormMessage />
                 {expiry === 'never' && (
                   <p className='text-warning text-xs'>
                     {t(

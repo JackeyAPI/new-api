@@ -143,42 +143,7 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 		}
 	}
 
-	var preview *model.Channel
-	if request.Action == "append" || request.Action == "replace" || request.Action == "enable" {
-		preview = new(model.Channel)
-		if err := model.DB.WithContext(c.Request.Context()).Where("id = ? AND owner_user_id = ?", id, c.GetInt("id")).Take(preview).Error; err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
-		}
-		if (request.ExpectedType != nil && *request.ExpectedType != preview.Type) || (request.ExpectedBaseURL != nil && *request.ExpectedBaseURL != preview.GetBaseURL()) {
-			common.ApiErrorT(c, "Channel destination changed; reload and retry")
-			return
-		}
-		candidates := submitted
-		if request.Action == "enable" {
-			for _, key := range preview.GetKeys() {
-				if ownedChannelKeyID(id, key) == request.KeyID {
-					candidates = []string{key}
-					break
-				}
-			}
-			if len(candidates) == 0 {
-				common.ApiErrorT(c, "Invalid parameters")
-				return
-			}
-		}
-		if !middleware.AllowOwnedChannelProbe(c) {
-			return
-		}
-		if err := verifyOwnedChannel(c.Request.Context(), preview, candidates); err != nil {
-			writeOwnedChannelMutationError(c, err)
-			return
-		}
-	}
 	result, err := mutateOwnedChannel(c, id, "channel.multi_key_manage", request.Action, func(channel *model.Channel) error {
-		if preview != nil && !ownedVerificationMatches(preview, channel) {
-			return common.NewMessage("Channel destination changed; reload and retry")
-		}
 		if (request.ExpectedType != nil && *request.ExpectedType != channel.Type) || (request.ExpectedBaseURL != nil && *request.ExpectedBaseURL != channel.GetBaseURL()) {
 			return common.NewMessage("Channel destination changed; reload and retry")
 		}
@@ -187,6 +152,11 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 		}
 		if err := updateOwnedChannelKeys(channel, request, submitted); err != nil {
 			return err
+		}
+		if len(submitted) > 0 {
+			if err := validateOwnedCloudChannel(channel, channel.GetKeys(), false); err != nil {
+				return err
+			}
 		}
 		disableMultiKeyChannelIfUnavailable(channel)
 		restoreMultiKeyChannelIfAvailable(channel)
@@ -321,6 +291,10 @@ func setOwnedChannelKeys(channel *model.Channel, previous, next []string) {
 }
 
 func writeOwnedChannelMutationError(c *gin.Context, err error) {
+	if errors.Is(err, errSupplierPlatformBlocked) {
+		common.ApiErrorStatus(c, http.StatusOK, errSupplierPlatformBlocked, gin.H{"code": supplierPlatformBlocked})
+		return
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Channel does not exist"))
 		return

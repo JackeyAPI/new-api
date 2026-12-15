@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,7 +181,7 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	admin, root := m.login("site-admin", matrixPassword), m.login("site-root", matrixPassword)
 	create := func(s *matrixSession, name, key string) int {
 		t.Helper()
-		data := m.call(s, "POST", "/api/owned-channel/", fmt.Sprintf(`{"name":%q,"keys":%q,"models":"alpha","base_url":"https://1.1.1.1","group":"default","priority":100,"weight":80}`, name, key), "", 200, true)
+		data := m.call(s, "POST", "/api/owned-channel/", fmt.Sprintf(`{"name":%q,"keys":%q,"models":"alpha","base_url":"https://1.1.1.1","group":"default","priority":0,"weight":80}`, name, key), "", 200, true)
 		var result struct{ ID int }
 		require.NoError(t, json.Unmarshal(data, &result))
 		require.Positive(t, result.ID)
@@ -248,7 +249,7 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		m.call(s, "PATCH", keyPath, `{"action":"strategy","strategy":"polling"}`, "", 200, true)
 		m.call(s, "PATCH", keyPath, fmt.Sprintf(`{"action":"delete","key_id":%q}`, details.Keys[1].ID), "", 200, true)
 		m.call(s, "PATCH", keyPath, fmt.Sprintf(`{"action":"delete","key_id":%q}`, details.Keys[0].ID), "", 200, false)
-		m.call(s, "POST", prefix(scenario.own)+"/status", `{"status":1}`, "", 200, true)
+		m.call(s, "POST", prefix(scenario.own)+"/status", `{"status":1}`, "", 200, false)
 		m.call(s, "POST", prefix(scenario.own)+"/pause", "{}", "", 200, true)
 	}
 	m.call(a, "PATCH", prefix(ca), `{"base_url":"https://8.8.8.8","type":1,"keys":"rotated-A-only-R444","models":"billing-model","remark":"new endpoint"}`, "", 200, true)
@@ -316,7 +317,10 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 				supplier = b
 			}
 			m.call(supplier, "POST", prefix(id)+"/status", `{"status":1}`, "", 200, false)
-			m.call(s, "POST", path+"/status", `{"status":1}`, "", 200, true)
+			if s == admin {
+				m.call(admin, "POST", path+"/status", `{"status":1}`, "", 200, false)
+			}
+			m.call(root, "POST", path+"/status", `{"status":1}`, "", 200, true)
 		}
 	}
 	batch := fmt.Sprintf(`{"ids":[%d,%d],"tag":"reviewed"}`, ca, cb)
@@ -324,27 +328,40 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","groups":"review-group"}`, "", 200, true)
 	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "billing-model", ca))
 	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "alpha", cb))
-	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","models":"shared-reviewed-model","groups":"review-group","weight":20}`, "", 200, false)
+	m.call(root, "PUT", "/api/channel/tag", `{"tag":"reviewed","models":"shared-reviewed-model","groups":"review-group","weight":20}`, "", 200, false)
 	for _, pair := range []struct {
 		id    int
 		owner *matrixSession
 	}{{ca, a}, {cb, b}} {
 		m.call(admin, "PUT", "/api/channel/", fmt.Sprintf(`{"id":%d,"group":"review-group","models":"shared-reviewed-model","weight":20}`, pair.id), "", 200, true)
 		m.call(pair.owner, "PATCH", prefix(pair.id), `{"models":"unreviewed"}`, "", 200, false)
-		m.call(pair.owner, "POST", "/api/owned-channel/fetch_models", previewModel(pair.id), "", 200, false)
+		preview := previewModel(pair.id)
+		if pair.id == ca {
+			m.call(pair.owner, "POST", "/api/owned-channel/fetch_models", preview, "", 200, false)
+			preview = strings.Replace(preview, "1.1.1.1", "8.8.8.8", 1)
+		}
+		m.call(pair.owner, "POST", "/api/owned-channel/fetch_models", preview, "", 200, true)
 		m.call(pair.owner, "POST", prefix(pair.id)+"/pause", "{}", "", 200, true)
-		m.call(pair.owner, "PATCH", prefix(pair.id), `{"name":"unlock-after-pause"}`, "", 200, false)
+		m.call(pair.owner, "PATCH", prefix(pair.id), `{"name":"unlock-after-pause"}`, "", 200, true)
 		m.call(pair.owner, "POST", prefix(pair.id)+"/status", `{"status":1}`, "", 200, true)
 	}
 	require.True(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", ca))
 	require.True(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", cb))
+	m.verifyBatchWeightAccess(root, admin, a, users["site-root"].Id, ca, cb)
 	m.call(admin, "POST", "/api/channel/tag/disabled", `{"tag":"reviewed"}`, "", 200, true)
-	m.call(admin, "POST", "/api/channel/tag/enabled", `{"tag":"reviewed"}`, "", 200, true)
+	m.call(admin, "POST", "/api/channel/tag/enabled", `{"tag":"reviewed"}`, "", 200, false)
+	m.call(admin, "POST", "/api/channel/status/batch", fmt.Sprintf(`{"ids":[%d,%d],"status":1}`, ca, cb), "", 200, false)
+	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", ca))
+	require.False(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", cb))
+	m.call(root, "POST", "/api/channel/tag/enabled", `{"tag":"reviewed"}`, "", 200, true)
+	require.True(t, model.IsChannelEnabledForGroupModel("review-group", "shared-reviewed-model", ca))
 	m.call(admin, "POST", "/api/channel/status/batch", fmt.Sprintf(`{"ids":[%d,%d],"status":2}`, ca, cb), "", 200, true)
 	pathA := "/api/channel/" + strconv.Itoa(ca) + "/key"
 	m.call(admin, "POST", pathA, "{}", "", 403, false)
 	m.call(root, "POST", pathA, "{}", "", 403, false)
+	previousRoot := *root
 	backup := m.enrollTOTP(root, matrixPassword)
+	m.call(&previousRoot, "GET", "/api/channel/weights", "", "", 401, false)
 	proof := m.proof(root, service.VerificationInput{Method: "2fa", Scope: service.VerificationScopeChannelKeyRead, Code: backup, Context: json.RawMessage(fmt.Sprintf(`{"channel_id":%d}`, ca))})
 	reveal := m.call(root, "POST", pathA, "{}", proof, 200, true)
 	require.Equal(t, "rotated-A-only-R444", sessionDataField(t, reveal, "key"))
@@ -357,11 +374,78 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 		require.NotContains(t, history, value)
 	}
 	require.Contains(t, string(m.call(root, "GET", "/api/audit?page_size=100&channel_id="+strconv.Itoa(cb), "", "", 200, true)), "supplier-b")
-	for _, op := range []struct{ method, path string }{{"POST", "/api/token/"}, {"GET", "/api/token/"}, {"POST", "/api/user/topup"}, {"POST", "/api/subscription/balance/pay"}, {"POST", "/api/user/checkin"}, {"POST", "/api/user/access_tokens"}, {"GET", "/api/user/access_tokens"}, {"DELETE", "/api/user/self"}, {"POST", "/pg/chat/completions"}} {
+	for _, op := range []struct{ method, path string }{{"POST", "/api/token/"}, {"GET", "/api/token/"}, {"POST", "/api/user/topup"}, {"POST", "/api/subscription/balance/pay"}, {"POST", "/api/user/checkin"}, {"DELETE", "/api/user/access_tokens/legacy"}, {"DELETE", "/api/user/self"}, {"POST", "/pg/chat/completions"}} {
 		m.call(a, op.method, op.path, "{}", "", 403, false)
 	}
+	m.verifySupplierAuth(a, b, root, users["supplier-a"].Id, ca, cb)
+	m.verifyMainHostChannelAdmin(admin, users["site-admin"].Id, ca)
 	m.verifyRoleTransition(users["actor-transition"])
 	m.verifyAccountSecurity(a, b)
+}
+
+func (m sessionMatrix) verifyBatchWeightAccess(root, admin, supplier *matrixSession, rootID, ca, cb int) {
+	t := m.t
+	t.Helper()
+	const path = "/api/channel/weights"
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	pat := &model.UserAccessToken{Name: "routing", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, pat.SetScopes([]string{"channel:read", "channel:write"}))
+	require.NoError(t, model.CreateUserAccessToken(rootID, pat, 10))
+	delegated := &matrixSession{name: "root-PAT", token: raw}
+	legacy := &matrixSession{name: "root-legacy", token: suffix[:32]}
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", rootID).Update("access_token", legacy.token).Error)
+	m.call(delegated, "GET", "/api/channel/priority/order", "", "", 200, true)
+	m.call(legacy, "GET", "/api/channel/priority/order", "", "", 200, true)
+	for _, s := range []*matrixSession{admin, supplier, legacy} {
+		m.call(s, "GET", path, "", "", 403, false)
+		m.call(s, "POST", path+"/preview", "{}", "", 403, false)
+		m.call(s, "POST", path+"/apply", "{}", "", 403, false)
+		m.call(s, "GET", "/api/channel/supplier-grants/1", "", "", 403, false)
+		m.call(s, "PUT", "/api/channel/supplier-grants/1", "{}", "", 403, false)
+		m.call(s, "POST", "/api/channel/sku-5648/automation-clear/1", "{}", "", 403, false)
+	}
+	// The tag editor remains available to authorized ordinary administrators.
+	m.call(supplier, "PUT", "/api/channel/tag", `{"tag":"reviewed","weight":0}`, "", 403, false)
+	for _, s := range []*matrixSession{admin, delegated, legacy} {
+		m.call(s, "PUT", "/api/channel/tag", `{"tag":"reviewed","weight":20}`, "", 200, true)
+	}
+	m.call(admin, "PUT", "/api/channel/tag", `{"tag":"reviewed","weight":99,"header_override":"{}"}`, "", 200, false)
+	m.call(&matrixSession{name: "anonymous"}, "GET", path, "", "", 401, false)
+	m.call(root, "POST", path+"/apply", "{} {}", "", 400, false)
+	snapshot := m.call(delegated, "GET", path, "", "", 200, true)
+	assert.NotContains(t, string(snapshot), "rotated-A-only-R444")
+	revision := sessionDataField(t, snapshot, "revision")
+	changes := fmt.Sprintf(`"revision":%q,"ids":[%d,%d],"operation":"multiply","value":"10"`, revision, ca, cb)
+	m.call(root, "POST", path+"/apply", "{"+changes+"}", "", 409, false)
+	preview := m.call(root, "POST", path+"/preview", "{"+changes+"}", "", 200, true)
+	assertWeight := func(want int) {
+		t.Helper()
+		for _, id := range []int{ca, cb} {
+			channel, err := model.GetChannelById(id, false)
+			require.NoError(t, err)
+			assert.Equal(t, want, channel.GetWeight())
+		}
+	}
+	assertWeight(20)
+	apply := fmt.Sprintf(`{%s,"preview_token":%q}`, changes, sessionDataField(t, preview, "preview_token"))
+	m.call(admin, "POST", path+"/apply", apply, "", 403, false)
+	result := m.call(root, "POST", path+"/apply", apply, "", 200, true)
+	eventID := sessionDataField(t, result, "event_id")
+	assertWeight(200)
+	m.call(root, "POST", path+"/apply", apply, "", 409, false)
+	assertWeight(200)
+	history := m.call(root, "GET", path, "", "", 200, true)
+	assert.Contains(t, string(history), eventID)
+	assert.NotContains(t, string(history), "rotated-A-only-R444")
+	var audits []model.AuditLog
+	require.NoError(t, model.DB.Where("route IN ? AND success = ?", []string{path + "/preview", path + "/apply"}, true).Find(&audits).Error)
+	require.Len(t, audits, 1)
+	assert.Equal(t, eventID, audits[0].EventId)
+	assert.Equal(t, rootID, audits[0].UserId)
+	m.call(root, "PUT", "/api/channel/tag", `{"tag":"reviewed","weight":20}`, "", 200, true)
+	assertWeight(20)
 }
 
 func (m sessionMatrix) verifyRoleTransition(u *model.User) {

@@ -49,6 +49,15 @@ func accessTokenEdit(description string) authz.ActionDefinition {
 	return authz.ActionDefinition{Action: authz.ActionWrite, LabelKey: "Edit", DescriptionKey: description}
 }
 
+// This role sits above ordinary users numerically, but is not a superset
+// of them. Keep its entire grant catalog separate, including from admins.
+func SupplierAccessTokenResource() AccessTokenResource {
+	return AccessTokenResource{Resource: "owned_channel", LabelKey: "Supplier channels", Actions: []authz.ActionDefinition{
+		accessTokenView("View your own channels and their status."),
+		accessTokenEdit("Manage your own channels and use platform-authorized routing."),
+	}}
+}
+
 // accessTokenStaticResources covers dashboard routes that are not guarded by a
 // Casbin permission. Casbin resources come from authz.Catalog() at runtime and
 // must never be duplicated here.
@@ -123,6 +132,9 @@ func AccessTokenScopeOf(permission authz.Permission) string {
 // for display. Resources without a grantable action and empty groups are
 // omitted.
 func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
+	if role == common.RoleChannelAdminUser {
+		return []AccessTokenCatalogGroup{{Group: AccessTokenGroupPersonal, Resources: []AccessTokenResource{SupplierAccessTokenResource()}}}
+	}
 	resources := map[string][]AccessTokenResource{}
 	for _, resource := range accessTokenStaticResources {
 		if role < resource.minRole {
@@ -166,7 +178,7 @@ func AccessTokenScopeDictionary() []AccessTokenResource {
 	for _, definition := range definitions {
 		resources = append(resources, AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey, Actions: definition.Actions})
 	}
-	return resources
+	return append(resources, SupplierAccessTokenResource())
 }
 
 // NormalizeAccessTokenScopes validates a requested grant against the catalog
@@ -197,6 +209,9 @@ func NormalizeAccessTokenScopes(userID, role int, scopes []string) ([]string, er
 }
 
 func knownAccessTokenScope(scope string) bool {
+	if scope == model.SupplierReadScope || scope == model.SupplierWriteScope {
+		return true
+	}
 	resourceName, action, ok := strings.Cut(scope, accessTokenScopeSeparator)
 	if !ok {
 		return false
@@ -217,6 +232,7 @@ func AccessTokenScopeGranted(scopes []string, scope string) bool {
 // scope a PAT needs to obtain its proof. An empty value means PATs can never
 // obtain it; scopes missing from this table are denied too.
 var accessTokenVerificationScopes = map[string]string{
+	VerificationScopeAutomationClear:       "",
 	VerificationScopeChannelKeyRead:        AccessTokenScopeOf(authz.ChannelSecretView),
 	VerificationScopeAdminUserCreate:       "user:write",
 	VerificationScopeAdminUserUpdate:       "user:write",
@@ -235,6 +251,7 @@ var accessTokenVerificationScopes = map[string]string{
 	VerificationScopeAccountBind:           "account_security:write",
 	VerificationScopeAccountUnbind:         "account_security:write",
 	VerificationScopeAccountDelete:         "account_security:write",
+	VerificationScopeSupplierGrant:         "",
 	VerificationScopeAccessTokenGenerate:   "",
 	VerificationScopeAccessTokenUpdate:     "",
 	VerificationScopeAccessTokenRevoke:     "",

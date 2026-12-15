@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -52,7 +54,82 @@ type RetryParam struct {
 	ModelName    string
 	RequestPath  string
 	Retry        *int
+	ReuseChannel bool
 	resetNextTry bool
+	limited      []rateLimitScope
+	backup       *model.Channel
+	backupTier   int
+	failed       map[int]bool
+}
+
+func (p *RetryParam) HasFailedChannels() bool {
+	return len(p.failed) > 0
+}
+
+// PrepareRelayRetry keeps server-error exclusions local to this request. The
+// retry budget still counts attempts, but no longer doubles as the priority
+// index once a server error has removed a candidate.
+func (p *RetryParam) PrepareRelayRetry(decision PolicyDecision, failure *types.NewAPIError) PolicyDecision {
+	if decision.Action != "retry" {
+		return decision
+	}
+	// A disabled plugin credential can fail locally before any HTTP send.
+	// Keep the existing credential rotation for that specific sentinel.
+	if errors.Is(failure, ErrPluginCredentialNeedsLogin) {
+		return p.PrepareRateLimitRetry(decision)
+	}
+	switch failure.StatusCode {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable:
+		c := p.Ctx
+		if _, pinned, _ := GetChannelConstraints(c).ResolvedPin(); pinned {
+			return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
+		}
+		id := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		if id <= 0 || c.Writer.Written() || c.Request.Context().Err() != nil {
+			return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
+		}
+		if p.failed == nil {
+			// A different retryable status may have preceded this 5xx.
+			p.failed = make(map[int]bool)
+			for _, raw := range c.GetStringSlice("use_channel") {
+				if previous, err := strconv.Atoi(raw); err == nil {
+					p.failed[previous] = true
+				}
+			}
+		}
+		p.failed[id] = true
+		return decision
+	default:
+		if p.HasFailedChannels() && decision.Reason != RetrySameChannel429 {
+			p.failed[common.GetContextKeyInt(p.Ctx, constant.ContextKeyChannelId)] = true
+		}
+		return p.PrepareRateLimitRetry(decision)
+	}
+}
+
+func (p *RetryParam) selectInGroup(group string, tier int, filters []dto.ChannelFilter) (*model.Channel, error) {
+	if !p.HasFailedChannels() {
+		return model.GetRandomSatisfiedChannel(group, p.ModelName, tier, filters)
+	}
+	eligible := func(ch *model.Channel) bool {
+		return !p.failed[ch.Id] && ch.OwnedRouteMatches(group, p.ModelName) &&
+			(len(p.limited) == 0 || p.independentChannel(ch))
+	}
+	// Affinity and mixed-status retries can start below the top tier. Try
+	// their peers first, then resume normal order among untried channels.
+	if (p.Ctx.GetInt(ginKeyChannelAffinityRetryOffset) > 0 || p.GetRetry() > 1) && group == RequestPolicy(p.Ctx).SelectedGroup {
+		id := common.GetContextKeyInt(p.Ctx, constant.ContextKeyChannelId)
+		if current, err := model.CacheGetChannel(id); err == nil && current != nil {
+			priority := current.GetPriority()
+			peer, err := model.GetRandomSatisfiedChannelMatching(group, p.ModelName, 0, filters, func(ch *model.Channel) bool {
+				return ch.GetPriority() == priority && eligible(ch)
+			})
+			if peer != nil || err != nil {
+				return peer, err
+			}
+		}
+	}
+	return model.GetRandomSatisfiedChannelMatching(group, p.ModelName, 0, filters, eligible)
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -117,6 +194,13 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	if param.backup != nil {
+		// Use exactly the candidate validated before the 429 decision.
+		// Drawing again could pick a credential still in its cooldown.
+		channel := param.backup
+		param.backup = nil
+		return channel, RequestPolicy(param.Ctx).SelectedGroup, nil
+	}
 	var channel *model.Channel
 	var err error
 	selectGroup := param.TokenGroup
@@ -140,6 +224,23 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				startGroupIndex = idx
 			}
 		}
+		if param.HasFailedChannels() {
+			// An affinity hit need not have set the auto-group cursor. Never
+			// let an exclusion alone grant access to a different group.
+			current := slices.Index(autoGroups, RequestPolicy(param.Ctx).SelectedGroup)
+			if current < 0 {
+				return nil, selectGroup, nil
+			}
+			// Rate-limited backups are confined to the concrete group, so
+			// they must not reset the retry budget as if switching groups.
+			crossGroupRetry = crossGroupRetry && len(param.limited) == 0
+			if !crossGroupRetry {
+				autoGroups = autoGroups[:current+1]
+				startGroupIndex = current
+			} else {
+				startGroupIndex = max(startGroupIndex, current)
+			}
+		}
 
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
@@ -153,12 +254,11 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(
-				autoGroup,
-				param.ModelName,
-				priorityRetry,
-				filters,
-			)
+			var selectionErr error
+			channel, selectionErr = param.selectInGroup(autoGroup, priorityRetry, filters)
+			if selectionErr != nil && param.HasFailedChannels() {
+				return nil, autoGroup, selectionErr
+			}
 			if channel == nil {
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
@@ -199,12 +299,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			break
 		}
 	} else {
-		channel, err = model.GetRandomSatisfiedChannel(
-			param.TokenGroup,
-			param.ModelName,
-			max(param.GetRetry()-affinityRetryOffset, 0),
-			filters,
-		)
+		channel, err = param.selectInGroup(param.TokenGroup, max(param.GetRetry()-affinityRetryOffset, 0), filters)
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
@@ -345,6 +440,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		markShadowSelection(c, modelName, channel.Id, "pinned")
 		return channel, "", nil
 	}
 
@@ -388,7 +484,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 
+	source := "affinity"
 	if channel == nil {
+		source = "weighted"
 		var err error
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
 		if err != nil {
@@ -415,6 +513,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			FilterKind: kind, Channel: channel, NoAvailableChannel: true,
 		}
 	}
+	markShadowSelection(c, modelName, channel.Id, source)
 	return channel, selectGroup, nil
 }
 

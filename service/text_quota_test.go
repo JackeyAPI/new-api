@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -99,6 +101,8 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	const mixed = `len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2)`
 	const flat = `tier("request", fixed(0.01))`
 	const startingQuota = 2_000_000
+	astra, ok := billing_setting.GetBuiltinBillingExpr("gpt-6.2-astra")
+	require.True(t, ok)
 	const imageExpression = `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`
 	imageUsage := &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100,
 		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 300, ImageTokens: 600, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: common.GetPointer(200)}}}
@@ -106,6 +110,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("fixed_billing_tool") })
 	for index, tc := range []struct {
 		name, expression                          string
+		failedStream                              bool
 		estimate                                  int
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
@@ -116,6 +121,12 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
 	}{
+		{name: "Astra nil usage rechecks and settles long tier", expression: astra, estimate: 2, groupRatio: 0.5, want: 1088004, unit: billingexpr.BillingUnitToken},
+		{name: "Astra nil usage empty failure keeps zero", expression: astra, estimate: 2, stream: true, failedStream: true, groupRatio: 0.5, unit: billingexpr.BillingUnitToken},
+		{name: "Astra reported input bypasses recount", expression: astra, estimate: 2, groupRatio: 0.5, usage: &dto.Usage{PromptTokens: 10, TotalTokens: 10}, want: 20, unit: billingexpr.BillingUnitToken},
+		{name: "failed empty stream preserves fixed request price", expression: flat, stream: true, failedStream: true, estimate: 100, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "failed stream with nil usage never fills input", expression: `tier("token", p * 2)`, stream: true, failedStream: true, estimate: 50000, unit: billingexpr.BillingUnitToken},
+		{name: "failed stream keeps reported usage", expression: mixed, stream: true, failedStream: true, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, unit: billingexpr.BillingUnitToken},
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "stream charges once", expression: flat, stream: true, usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, want: 5000, unit: billingexpr.BillingUnitRequest},
@@ -179,8 +190,26 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
+			if tc.failedStream {
+				info.StreamStatus = relaycommon.NewStreamStatus()
+				info.StreamStatus.MarkFailed("server_error", "server_error", 0)
+			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			if tc.expression == astra {
+				ctx.Request.URL.Path = "/v1/responses"
+				info.RelayMode = relayconstant.RelayModeResponses
+				info.RelayFormat = types.RelayFormatOpenAIResponses
+				info.OriginModelName = "openai/gpt-6.2-astra-2026-12-01"
+				info.UpstreamModelName = "azure-alias"
+				common.SetContextKey(ctx, constant.ContextKeyOriginalModel, info.OriginModelName)
+				raw, err := common.Marshal(strings.Repeat("123", 272001))
+				require.NoError(t, err)
+				info.Request = &dto.OpenAIResponsesRequest{Model: info.OriginModelName, Input: raw}
+				n, err := EstimateRequestToken(ctx, info.Request.GetTokenCountMeta(), info, operation_setting.EstimateFast)
+				require.NoError(t, err)
+				require.Equal(t, tc.estimate, n)
+			}
 			if tc.expression == imageExpression {
 				ctx.Request.URL.Path = "/v1/images/generations"
 				info.RelayMode = relayconstant.RelayModeImagesGenerations
@@ -254,10 +283,31 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					require.NoError(t, logDB.Where("user_id = ?", user.Id).Take(&log).Error)
 					assert.Equal(t, tc.want, log.Quota)
 					assert.Equal(t, tc.stream, log.IsStream)
-					assert.NotContains(t, log.Content, "nothing was charged")
+					if tc.failedStream && tc.want == 0 {
+						assert.Zero(t, log.PromptTokens)
+						assert.Zero(t, log.CompletionTokens)
+					} else {
+						assert.NotContains(t, log.Content, "nothing was charged")
+					}
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
+					if tc.expression == astra {
+						recount := tc.usage == nil && !tc.failedStream
+						assert.Equal(t, recount, info.PromptRecounted())
+						assert.Equal(t, tc.estimate, info.GetEstimatePromptTokens())
+						if recount {
+							require.Equal(t, 272001, log.PromptTokens)
+							assert.Equal(t, "long_context", other["matched_tier"])
+							admin, ok := other["admin_info"].(map[string]any)
+							require.True(t, ok)
+							assert.Equal(t, "estimated_input", admin["usage_source"])
+							assert.Equal(t, true, admin["input_recounted"])
+							assert.Equal(t, "local", admin["usage_billing_path"])
+							assert.Contains(t, admin, "upstream_usage")
+							assert.Nil(t, admin["upstream_usage"])
+						}
+					}
 					if tc.requestedImages > 0 {
 						count := tc.actualImages
 						if count == 0 {
@@ -303,7 +353,9 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
 			assert.Equal(t, tc.want, user.UsedQuota)
 			assert.Equal(t, tc.want, token.UsedQuota)
-			if !tc.refund && !tc.insufficient {
+			if tc.failedStream && tc.want == 0 {
+				assert.Zero(t, user.RequestCount)
+			} else if !tc.refund && !tc.insufficient {
 				assert.Equal(t, 1, user.RequestCount)
 			}
 		})

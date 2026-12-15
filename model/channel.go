@@ -337,10 +337,9 @@ func channelRouteNames(value string) []string {
 	return result
 }
 
-// NormalizeOwnedChannelModels enforces the routing footprint of a partner
-// channel for every writer (including platform and bulk model changes).
+// NormalizeOwnedChannelModels validates each model name for every partner
+// channel writer, including platform and bulk model changes.
 func NormalizeOwnedChannelModels(raw string) (string, error) {
-	const maxModels = 100
 	seen := make(map[string]bool)
 	var names []string
 	for part := range strings.SplitSeq(raw, ",") {
@@ -348,7 +347,7 @@ func NormalizeOwnedChannelModels(raw string) (string, error) {
 		if name == "" || seen[name] {
 			continue
 		}
-		if len(name) > 255 || strings.ContainsAny(name, "\x00\r\n") || len(names) >= maxModels {
+		if len(name) > 255 || strings.ContainsAny(name, "\x00\r\n") {
 			return "", common.NewMessage("Invalid parameters")
 		}
 		names = append(names, name)
@@ -681,6 +680,11 @@ func (channel *Channel) GetWeight() int {
 
 func (channel *Channel) GetBaseURL() string {
 	if channel.BaseURL == nil {
+		// Relay and retry must resolve the same origin. Only native OpenAI
+		// opts into a default for NULL. Keep other providers fail-closed.
+		if channel.Type == constant.ChannelTypeOpenAI {
+			return constant.GetChannelBaseURL(channel.Type)
+		}
 		return ""
 	}
 	url := *channel.BaseURL
@@ -1046,16 +1050,20 @@ func persistChannelStatus(channelId int, usingKey string, status int, reason str
 		}
 		overridesKeyExhaustion := manual && status == common.ChannelStatusManuallyDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if oldStatus == status && !changeBlock && !overridesKeyExhaustion {
+		info := channel.GetOtherInfo()
+		clearRecovery := (manual || oldStatus != status) && ClearSKU429Recovery(info)
+		if oldStatus == status && !changeBlock && !overridesKeyExhaustion && !clearRecovery {
 			return nil, nil
 		}
 		if status == common.ChannelStatusAutoDisabled && !common.IsMasterNode && channelPluginHasHook(channel, "scheduled") {
 			bump = true
 		}
 		if channel.ChannelInfo.IsMultiKey {
+			if clearRecovery {
+				channel.SetOtherInfo(info)
+			}
 			handlerMultiKeyUpdate(channel, usingKey, status, reason)
 		} else {
-			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
@@ -1147,10 +1155,25 @@ func SetPlatformChannelStatuses(ids []int, status int, reason string, hooks ...C
 	return changed, err
 }
 
+const (
+	SKU429RecoveryLeaseKey = "sku_429_recovery_lease"
+	SKU429RecoveryPhaseKey = "sku_429_recovery_phase"
+)
+
+func ClearSKU429Recovery(info map[string]any) bool {
+	_, hadLease := info[SKU429RecoveryLeaseKey]
+	_, hadPhase := info[SKU429RecoveryPhaseKey]
+	delete(info, SKU429RecoveryLeaseKey)
+	delete(info, SKU429RecoveryPhaseKey)
+	return CancelChannelAutomation(info) || hadLease || hadPhase
+}
+
 func setPlatformChannelStatus(tx *gorm.DB, channel *Channel, status int, reason string) (bool, error) {
 	blocked := channel.OwnerUserID != 0 && status == common.ChannelStatusManuallyDisabled
 	info := channel.GetOtherInfo()
-	if channel.Status == status && channel.PlatformBlocked == blocked && info["status_reason"] != ChannelStatusReasonAllKeysDisabled {
+	// A human can reassert the current paused status to cancel recovery.
+	cancelledRecovery := ClearSKU429Recovery(info)
+	if channel.Status == status && channel.PlatformBlocked == blocked && info["status_reason"] != ChannelStatusReasonAllKeysDisabled && !cancelledRecovery {
 		return false, nil
 	}
 	channel.Status, channel.PlatformBlocked = status, blocked
