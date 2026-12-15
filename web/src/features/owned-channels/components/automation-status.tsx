@@ -36,6 +36,7 @@ const reasons: Record<string, string> = {
   rate_limit: 'Upstream rate limit',
   technical: 'High technical failure rate',
   credential_or_deployment: 'Check key or deployment',
+  probe_deferred: 'Connectivity tests are busy; try again shortly',
   probe_failed: 'Stream check failed. Check the key and deployment.',
   insufficient_samples: 'Insufficient samples',
   review: 'Needs review',

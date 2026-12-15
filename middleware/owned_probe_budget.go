@@ -9,6 +9,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
+// Callers must be able to distinguish local admission failures from an
+// upstream HTTP 429 without parsing a translated error message.
+var (
+	ErrOwnedProbeBudgetUnavailable = common.NewMessage("Connectivity test budget unavailable; retry shortly")
+	ErrOwnedProbeBudgetExhausted   = common.NewMessage("Connectivity test request limit reached; use a smaller batch or retry in one minute")
+)
+
 const ownedProbeBudgetScript = `
 local cost = tonumber(ARGV[1])
 local owner = tonumber(redis.call('GET', KEYS[1]) or '0')
@@ -43,20 +50,20 @@ func reserveProbeRequests(ctx context.Context, ownerID, count int) error {
 	var allowed bool
 	if common.RedisEnabled {
 		if common.RDB == nil {
-			return common.NewMessage("Connectivity test budget unavailable; retry shortly")
+			return ErrOwnedProbeBudgetUnavailable
 		}
 		const prefix = redisRateLimitNamespace + ":{owned-channel-probes}:"
 		keys := []string{prefix + strconv.Itoa(ownerID), prefix + "total"}
 		value, err := common.RDB.Eval(ctx, ownedProbeBudgetScript, keys, count, ownerLimit, totalLimit).Int()
 		if err != nil {
-			return common.NewMessage("Connectivity test budget unavailable; retry shortly")
+			return ErrOwnedProbeBudgetUnavailable
 		}
 		allowed = value == 1
 	} else {
 		allowed = localOwnedProbeWindow.take(time.Now().Unix()/60, ownerID, count, ownerLimit, totalLimit)
 	}
 	if !allowed {
-		return common.NewMessage("Connectivity test request limit reached; use a smaller batch or retry in one minute")
+		return ErrOwnedProbeBudgetExhausted
 	}
 	return nil
 }

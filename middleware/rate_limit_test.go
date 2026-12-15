@@ -325,4 +325,23 @@ func TestOwnedChannelEndpointLimits(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(r, "/A", "192.0.2.1:80").Code)
 	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(r, "/A", "192.0.2.2:80").Code)
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(r, "/B", "192.0.2.1:80").Code)
+	for _, path := range []string{"/api/channel/", "/api/owned-channel/", "/api/channel/status/batch"} {
+		r.POST(path, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	}
+	for _, tc := range []struct {
+		path   string
+		size   int
+		status int
+	}{
+		{"/api/channel/", 3 << 20, http.StatusNoContent},
+		{"/api/owned-channel/", 3 << 20, http.StatusNoContent},
+		{"/api/channel/", (4 << 20) + 1, http.StatusRequestEntityTooLarge},
+		{"/api/channel/status/batch", (1 << 20) + 1, http.StatusRequestEntityTooLarge},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(make([]byte, tc.size)))
+		req.ContentLength = -1
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, tc.status, w.Code, tc.path)
+	}
 }

@@ -77,6 +77,13 @@ func (m sessionMatrix) verifySupplierAuth(a, b, root *matrixSession, ownerID, ow
 	require.Contains(t, request(raw, "GET", path+strconv.Itoa(own), ownerID, 200), `"success":true`)
 	request(raw, "GET", path+strconv.Itoa(other), 0, 404)
 	request(raw, "POST", path, 0, 403)
+	request(raw, "PUT", path+"tag", 0, 403)
+	for _, suffix := range []string{"batch/tag", "tag/enabled", "tag/disabled", "copy/" + strconv.Itoa(own)} {
+		request(raw, "POST", path+suffix, 0, 403)
+	}
+	for _, suffix := range []string{"test", "update_balance", "update_balance/" + strconv.Itoa(own)} {
+		request(raw, "GET", path+suffix, 0, 403)
+	}
 	self := request(raw, "GET", "/api/user/self", 0, 200)
 	require.Contains(t, self, `"username":"supplier-a"`)
 	require.NotContains(t, self, `"group"`)
@@ -144,7 +151,29 @@ func verifySupplierUploader(t *testing.T, handler http.Handler, raw string, owne
 	call("POST", path+id+"/key", "{}", 404, false)
 	call("POST", path+"weights/apply", "{}", 404, false)
 	call("POST", path+"priority/reorder", "{}", 404, false)
-	call("GET", "/api/log/", "", 404, false)
+	call("GET", "/api/log/?channel="+id, "", 200, true)
+	call("GET", "/api/log/?channel="+strconv.Itoa(foreign), "", 404, false)
+	call("DELETE", "/api/log/", "", 404, false)
+	call("POST", path+"copy/"+strconv.Itoa(foreign), "{}", 404, false)
+	call("POST", path+"batch/tag", `{"ids":[`+id+`],"tag":"imported"}`, 200, true)
+	require.Contains(t, call("GET", path+id, "", 200, true), `"tag":"imported"`)
+	require.Contains(t, call("GET", path+"tag/models?tag=imported", "", 200, true), "gpt-6.2-astra")
+	call("PUT", path+"tag", `{"tag":"imported","new_tag":"renamed"}`, 200, true)
+	require.Contains(t, call("GET", path+id, "", 200, true), `"tag":"renamed"`)
+	call("PUT", path+"tag", `{"tag":"renamed","new_tag":"imported"}`, 200, true)
+	call("POST", path+"tag/disabled", `{"tag":"imported"}`, 200, true)
+	call("POST", path+"tag/enabled", `{"tag":"imported"}`, 200, false)
+	call("GET", "/api/log/stat?channel="+id, "", 200, true)
+	call("GET", "/api/log/search?channel="+id, "", 200, true)
+	// This uploader has no admission grant. Advanced fields must never
+	// implicitly activate a draft or return credentials through the read API.
+	call("PUT", path, `{"id":`+id+`,"header_override":"{\"X-Provider\":\"private-fixture-only\"}","proxy":"socks5://1.1.1.1:1080","base_url":"https://8.8.8.8"}`, 200, true)
+	require.Contains(t, call("GET", path+id, "", 200, true), `"has_proxy":true`)
+	var clone struct{ ID int }
+	require.NoError(t, common.UnmarshalJsonStr(call("POST", path+"copy/"+id, "{}", 200, true), &clone))
+	require.Positive(t, clone.ID)
+	require.NotEqual(t, item.ID, clone.ID)
+	call("DELETE", path+strconv.Itoa(clone.ID), "", 200, true)
 	call("POST", "/v1/chat/completions", "{}", 404, false)
 	call("DELETE", path+id, "", 200, true)
 	call("GET", path+id, "", 404, false)

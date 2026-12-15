@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
 	"slices"
@@ -36,14 +37,56 @@ import (
 // always use the origin-bound public HTTPS transport.
 type OwnedProbeTransportKey struct{}
 
-const maxOwnedProbeChecks = 256
+const (
+	maxOwnedProbeChecks    = 256
+	ownedProbeBatchTimeout = 45 * time.Second
+)
 
-var ownedProbeBatches = make(chan struct{}, 4)
+var (
+	ownedProbeBatches = make(chan struct{}, 4)
+	errOwnedProbeBusy = common.NewMessage("Connectivity tests are busy; try again shortly")
+)
+
+type ownedProbeMode uint8
+
+const (
+	ownedProbeVerification ownedProbeMode = iota
+	ownedProbeRecovery
+	ownedProbeManual
+	ownedProbeBackground
+)
+
+type ownedProbeCounts struct {
+	Total     int `json:"total"`
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"`
+	Skipped   int `json:"skipped"`
+}
 
 type ownedConnectivityResult struct {
-	Model string  `json:"model"`
-	Time  float64 `json:"time"`
-	Error string  `json:"error,omitempty"`
+	ownedProbeCounts
+	ErrorCode     string  `json:"error_code,omitempty"`
+	SkippedReason string  `json:"skipped_reason,omitempty"`
+	Model         string  `json:"model"`
+	Time          float64 `json:"time"`
+	Error         string  `json:"error,omitempty"`
+}
+
+func (r *ownedConnectivityResult) skip(count int, code string, err error) {
+	if count <= 0 {
+		return
+	}
+	r.Skipped += count
+	if r.SkippedReason == "" {
+		r.SkippedReason = code
+	}
+	if r.Error == "" {
+		r.ErrorCode = code
+		r.Error = err.Error()
+		if code == "batch_timeout" {
+			r.Error = common.NewMessage("Connectivity test timed out").Error()
+		}
+	}
 }
 
 type ownedProbeTarget struct {
@@ -77,6 +120,16 @@ func TestOwnedChannelConnectivity(c *gin.Context) {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
+	// A caller without a selection historically received an overall verdict.
+	// Keep that verdict while also returning completed and skipped checks.
+	if len(req.Models) == 0 {
+		for _, result := range results {
+			if result.Error != "" {
+				c.JSON(http.StatusOK, gin.H{"success": false, "message": result.Error, "error_code": result.ErrorCode, "data": results})
+				return
+			}
+		}
+	}
 	common.ApiSuccess(c, results)
 }
 
@@ -94,16 +147,24 @@ func ownedVerificationMatches(a, b *model.Channel) bool {
 }
 
 func verifyOwnedChannel(ctx context.Context, ch *model.Channel, keys []string) error {
-	_, err := runOwnedChannelProbes(ctx, ch, keys, nil)
+	_, err := probeOwnedChannelEndpoints(ctx, ch, keys, nil, "", false, ownedProbeVerification)
 	return err
 }
 
 func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selectedModels []string) ([]ownedConnectivityResult, error) {
-	return probeOwnedChannelEndpoints(ctx, ch, keys, selectedModels, "", false)
+	return probeOwnedChannelEndpoints(ctx, ch, keys, selectedModels, "", false, ownedProbeManual)
 }
 
-func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, selectedModels []string, requested constant.EndpointType, stream bool) ([]ownedConnectivityResult, error) {
-	strict, _ := ctx.Value(supplierStreamProofKey{}).(bool)
+func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, selectedModels []string, requested constant.EndpointType, stream bool, mode ownedProbeMode) ([]ownedConnectivityResult, error) {
+	strict := mode == ownedProbeRecovery
+	collect := mode == ownedProbeManual || mode == ownedProbeBackground
+	if mode == ownedProbeManual {
+		// The synchronous web client waits 50s. Bound the entire request as
+		// well as each individual batch so partial results can reach it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ownedProbeBatchTimeout)
+		defer cancel()
+	}
 	if (ch.OwnerUserID == 0 && !strict) || !ch.SupportsOwnedChannelAPIKeys() {
 		return nil, common.NewMessage("This channel type does not support self-service key management")
 	}
@@ -119,13 +180,16 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 		}
 	}
 	models := ch.GetModels()
-	collect := len(selectedModels) > 0
-	if collect {
+	if len(selectedModels) > 0 {
 		if len(selectedModels) > len(models) {
 			return nil, common.NewMessage("Invalid parameters")
 		}
+		configured := make(map[string]bool, len(models))
+		for _, name := range models {
+			configured[name] = true
+		}
 		for _, name := range selectedModels {
-			if !slices.Contains(models, name) {
+			if !configured[name] {
 				return nil, common.NewMessage("Invalid parameters")
 			}
 		}
@@ -137,25 +201,15 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 	if err := validateOwnedCloudChannel(ch, keys, false); err != nil {
 		return nil, err
 	}
-	select {
-	case ownedProbeBatches <- struct{}{}:
-		defer func() { <-ownedProbeBatches }()
-	default:
-		return nil, common.NewMessage("Connectivity tests are busy; try again shortly")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	baseURL := ch.GetBaseURL()
-	if service.ValidateOwnedChannelBaseURL(ctx, baseURL) != nil {
-		return nil, common.NewMessage("Invalid base URL")
-	}
 	settings := dto.ChannelSettings{OwnedBaseURL: &baseURL}
 	if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &settings) != nil {
 		return nil, common.NewMessage("Invalid parameters")
 	}
 	// An override or plugin can replace the candidate credential, model, request
 	// or token budget. A fixed smoke request cannot attest to that configuration.
-	if nonemptyOverride(ch.HeaderOverride) || nonemptyOverride(ch.ParamOverride) || len(settings.RequestPlugins) != 0 || len(settings.TaskPluginBindings()) != 0 || settings.SystemPrompt != "" || settings.ForceFormat {
+	if nonemptyOverride(ch.HeaderOverride) && !supplierProvided(ch, supplierHeaderProof, ch.HeaderOverride) ||
+		nonemptyOverride(ch.ParamOverride) && !supplierProvided(ch, supplierParamProof, ch.ParamOverride) || len(settings.RequestPlugins) != 0 || len(settings.TaskPluginBindings()) != 0 || settings.SystemPrompt != "" || settings.ForceFormat {
 		return nil, common.NewMessage("Connectivity testing requires a channel without custom headers, parameter overrides, prompts, or request plugins")
 	}
 	var other dto.ChannelOtherSettings
@@ -195,7 +249,7 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 			targets = append(targets, ownedProbeTarget{modelIndex: i, name: name, kind: kind})
 		}
 	}
-	if len(keys) > maxOwnedProbeChecks/len(targets) {
+	if !collect && len(keys) > maxOwnedProbeChecks/len(targets) {
 		return nil, common.NewMessage("A connectivity test supports up to 256 key and model combinations")
 	}
 	client, err := service.GetHttpClientWithProxySettings(settings.Proxy, settings)
@@ -209,88 +263,241 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 			client = &copy
 		}
 	}
-	cost := len(keys) * len(targets)
-	if ch.Type == constant.ChannelTypeVertexAi && other.VertexKeyType == dto.VertexKeyTypeJSON {
-		cost *= 2 // The service account must exchange a fresh assertion and then make the inference call.
-	}
-	if ch.OwnerUserID == 0 {
-		err = middleware.ReserveRecoveryProbeRequests(ctx, cost)
-	} else {
-		err = middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, cost)
-	}
-	if err != nil {
-		return nil, err
-	}
-	type attempt struct {
-		elapsed time.Duration
-		err     error
-	}
-	attempts := make([]attempt, len(keys)*len(targets))
-	checks, checkCtx := errgroup.WithContext(ctx)
-	checks.SetLimit(4)
-	for i, key := range keys {
-		position := i + 1
-		if savedPositions != nil {
-			position = savedPositions[i]
-		}
-		for j, target := range targets {
-			if checkCtx.Err() != nil {
-				break
-			}
-			checks.Go(func() error {
-				requestCtx, cancel := context.WithTimeout(checkCtx, 10*time.Second)
-				defer cancel()
-				start := time.Now()
-				reason := probeOwnedModel(requestCtx, client, ch, settings, other, target.name, key, target.kind, stream)
-				var err error
-				if strict {
-					switch reason {
-					case "HTTP 429":
-						return errSupplierProbeLimited
-					case "HTTP 401", "authorization failed", "deployment missing":
-						return errSupplierProbeHard
-					}
-				}
-				if reason != "" {
-					err = common.NewMessage("Connectivity test failed for model {{model}}, key {{index}} ({{reason}})", map[string]any{"model": target.name, "index": position, "reason": reason})
-				}
-				if collect {
-					attempts[i*len(targets)+j] = attempt{time.Since(start), err}
-					return nil
-				}
-				return err
-			})
-		}
-	}
-	if err := checks.Wait(); err != nil {
-		return nil, err
-	}
-	if ctx.Err() != nil {
-		return nil, common.NewMessage("Connectivity test timed out")
-	}
-	if !collect {
-		return nil, nil
-	}
-	results := make([]ownedConnectivityResult, len(models))
-	for j, name := range models {
-		results[j].Model = name
-	}
-	for i := range keys {
-		for j, target := range targets {
-			check := attempts[i*len(targets)+j]
+	plan := ownedProbePlan{ch: ch, keys: keys, positions: savedPositions, targets: targets, stream: stream,
+		client: client, settings: settings, other: other, strict: strict}
+	var results []ownedConnectivityResult
+	if collect {
+		results = make([]ownedConnectivityResult, len(models))
+		for _, target := range targets {
 			result := &results[target.modelIndex]
-			result.Time = max(result.Time, check.elapsed.Seconds())
-			if check.err != nil && result.Error == "" {
-				result.Error = check.err.Error()
-			}
+			result.Model = target.name
+			result.Total += len(keys)
 		}
+	}
+	// Only allocate one batch of attempts. Never materialize an unbounded
+	// key × model × endpoint product or enqueue one goroutine per entry.
+	total := len(keys) * len(targets)
+	for start := 0; start < total; {
+		n, err := plan.runBatch(ctx, start, min(maxOwnedProbeChecks, total-start), results)
+		if n > 0 && mode == ownedProbeBackground && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			// A timed-out batch already accounted for its own pending checks.
+			// Later batches have independent deadlines in background jobs.
+			start += n
+			continue
+		}
+		if err != nil {
+			code := localProbeDeferral(err)
+			if !collect || code == "" {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return nil, common.NewMessage("Connectivity test timed out")
+				}
+				return nil, err
+			}
+			for i := range results {
+				result := &results[i]
+				result.skip(result.Total-result.Succeeded-result.Failed-result.Skipped, code, err)
+			}
+			break
+		}
+		start += n
 	}
 	return results, nil
 }
 
+type ownedProbePlan struct {
+	ch             *model.Channel
+	keys           []string
+	positions      []int
+	targets        []ownedProbeTarget
+	client         *http.Client
+	settings       dto.ChannelSettings
+	other          dto.ChannelOtherSettings
+	stream, strict bool
+}
+
+// A failed local reservation did not test the upstream. A request's own
+// deadline, by contrast, is a completed attempt with a timeout outcome.
+func localProbeDeferral(err error) string {
+	switch {
+	case errors.Is(err, errOwnedProbeBusy):
+		return "busy"
+	case errors.Is(err, middleware.ErrOwnedProbeBudgetExhausted):
+		return "budget_exhausted"
+	case errors.Is(err, middleware.ErrOwnedProbeBudgetUnavailable):
+		return "budget_unavailable"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "batch_timeout"
+	}
+	return ""
+}
+
+func (p *ownedProbePlan) runBatch(ctx context.Context, start, count int, results []ownedConnectivityResult) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	select {
+	case ownedProbeBatches <- struct{}{}:
+		defer func() { <-ownedProbeBatches }()
+	default:
+		return 0, errOwnedProbeBusy
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownedProbeBatchTimeout)
+	defer cancel()
+	if start == 0 && service.ValidateOwnedChannelBaseURL(ctx, p.ch.GetBaseURL()) != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, common.NewMessage("Invalid base URL")
+	}
+	cost := 1
+	if p.ch.Type == constant.ChannelTypeVertexAi && p.other.VertexKeyType == dto.VertexKeyTypeJSON {
+		cost = 2 // Each service account exchanges a fresh assertion before inference.
+	}
+	for {
+		var err error
+		if p.ch.OwnerUserID == 0 {
+			err = middleware.ReserveRecoveryProbeRequests(ctx, count*cost)
+		} else {
+			err = middleware.ReserveOwnedProbeRequests(ctx, p.ch.OwnerUserID, count*cost)
+		}
+		if err == nil {
+			break
+		}
+		// Rejected reservations consume no quota. Let interactive and
+		// background checks use the remaining allowance, without retries
+		// on store failures or splitting verification/recovery proofs.
+		if results == nil || count == 1 || !errors.Is(err, middleware.ErrOwnedProbeBudgetExhausted) {
+			return 0, err
+		}
+		count /= 2
+	}
+	timeout := 10 * time.Second
+	if results != nil {
+		timeout = 15 * time.Second
+	}
+	type attempt struct {
+		elapsed time.Duration
+		reason  string
+		done    bool
+	}
+	attempts := make([]attempt, count)
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.SetLimit(4)
+	deadline, _ := ctx.Deadline()
+	for index := range count {
+		if checkCtx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		checks.Go(func() error {
+			// SetLimit can block submission across a deadline. The deadline
+			// may pass before the timer goroutine propagates cancellation.
+			if checkCtx.Err() != nil || !time.Now().Before(deadline) {
+				return nil
+			}
+			keyIndex := (start + index) / len(p.targets)
+			target := p.targets[(start+index)%len(p.targets)]
+			requestCtx, cancel := context.WithTimeout(checkCtx, timeout)
+			defer cancel()
+			began := time.Now()
+			reason := probeOwnedModel(requestCtx, p.client, p.ch, p.settings, p.other, target.name, p.keys[keyIndex], target.kind, p.stream, p.strict)
+			if (checkCtx.Err() != nil || !time.Now().Before(deadline)) && (reason == "timeout" || reason == "connection failed") {
+				return nil
+			}
+			if results != nil {
+				attempts[index] = attempt{elapsed: time.Since(began), reason: reason, done: true}
+				return nil
+			}
+			if p.strict {
+				switch reason {
+				case "HTTP 429":
+					return errSupplierProbeLimited
+				case "HTTP 401", "authorization failed", "deployment missing":
+					return errSupplierProbeHard
+				}
+			}
+			if reason != "" {
+				return p.failure(keyIndex, target, reason)
+			}
+			return nil
+		})
+	}
+	if err := checks.Wait(); err != nil {
+		return 0, err
+	}
+	batchErr := ctx.Err()
+	if batchErr == nil && !time.Now().Before(deadline) {
+		batchErr = context.DeadlineExceeded
+	}
+	if results != nil {
+		for index, check := range attempts {
+			target := p.targets[(start+index)%len(p.targets)]
+			result := &results[target.modelIndex]
+			if !check.done {
+				result.skip(1, localProbeDeferral(batchErr), batchErr)
+				continue
+			}
+			result.Time = max(result.Time, check.elapsed.Seconds())
+			if check.reason == "" {
+				result.Succeeded++
+				continue
+			}
+			code := ownedProbeFailureCode(check.reason)
+			if code == "configuration" {
+				result.skip(1, code, p.failure((start+index)/len(p.targets), target, check.reason))
+				continue
+			}
+			result.Failed++
+			if result.Failed == 1 {
+				result.Error = p.failure((start+index)/len(p.targets), target, check.reason).Error()
+				result.ErrorCode = code
+			}
+		}
+	}
+	return count, batchErr
+}
+
+func (p *ownedProbePlan) failure(keyIndex int, target ownedProbeTarget, reason string) error {
+	position := keyIndex + 1
+	if p.positions != nil {
+		position = p.positions[keyIndex]
+	}
+	return common.NewMessage("Connectivity test failed for model {{model}}, key {{index}} ({{reason}})", map[string]any{"model": target.name, "index": position, "reason": reason})
+}
+
+func ownedProbeFailureCode(reason string) string {
+	switch reason {
+	case "timeout":
+		return "timeout"
+	case "connection failed":
+		return "network"
+	case "HTTP 429":
+		return "rate_limit"
+	case "HTTP 401", "authorization failed":
+		return "authentication"
+	case "deployment missing":
+		return "deployment"
+	case "invalid stream", "invalid response", "invalid upstream response":
+		return "invalid_response"
+	}
+	if strings.HasPrefix(reason, "HTTP ") {
+		return "upstream_http"
+	}
+	return "configuration"
+}
+
+func ownedProbeTransportFailure(ctx context.Context, err error) string {
+	var networkErr net.Error
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) && networkErr.Timeout() {
+		return "timeout"
+	}
+	return "connection failed"
+}
+
 // The probe accepts no customer request payload or headers. It uses the production
 // adaptor's destination and credential convention, and never enters the billable relay.
-func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string, endpoint constant.EndpointType, stream bool) string {
+func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel, settings dto.ChannelSettings, other dto.ChannelOtherSettings, name, key string, endpoint constant.EndpointType, stream, strict bool) string {
 	apiType, _ := common.ChannelType2APIType(ch.Type)
 	info := &relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: ch.GetBaseURL(),
@@ -406,7 +613,7 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 			return fmt.Sprintf("HTTP %d", status)
 		}
 		if err != nil {
-			return "connection failed"
+			return ownedProbeTransportFailure(ctx, err)
 		}
 		if nova {
 			var response struct {
@@ -459,14 +666,18 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	if err != nil {
 		return "invalid credentials"
 	}
+	// Keep the smoke-test body and token limit fixed, even if normal requests
+	// use a supplier-specified override. Only apply verified static headers.
+	if nonemptyOverride(ch.HeaderOverride) && applyFetchModelsHeaderOverrides(ch, key, upstream.Header) != nil {
+		return "invalid credentials"
+	}
 	response, err := client.Do(upstream)
 	if err != nil {
-		return "connection failed"
+		return ownedProbeTransportFailure(ctx, err)
 	}
 	defer response.Body.Close()
-	strict, _ := ctx.Value(supplierStreamProofKey{}).(bool)
 	if response.StatusCode != http.StatusOK {
-		if strict && (response.StatusCode == 403 || response.StatusCode == 404) {
+		if response.StatusCode == 403 || response.StatusCode == 404 {
 			data, _ := io.ReadAll(io.LimitReader(response.Body, 16<<10))
 			if code := supplierProbeFailure(data); code != "" {
 				return code
@@ -476,7 +687,10 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 	}
 	const maxResponse = 256 << 10
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
-	if err != nil || len(data) > maxResponse {
+	if err != nil {
+		return ownedProbeTransportFailure(ctx, err)
+	}
+	if len(data) > maxResponse {
 		return "invalid response"
 	}
 	if stream {
@@ -486,11 +700,21 @@ func probeOwnedModel(ctx context.Context, client *http.Client, ch *model.Channel
 			}
 		}
 		if !validSupplierTestStream(data, endpoint) {
+			for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+				if part, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); ok {
+					if code := supplierProbeFailure(part); code != "" {
+						return code
+					}
+				}
+			}
 			return "invalid stream"
 		}
 		return ""
 	}
 	if !validOwnedProbeResponse(data, endpoint, ch.Type) {
+		if code := supplierProbeFailure(data); code != "" {
+			return code
+		}
 		return "invalid response"
 	}
 	return ""

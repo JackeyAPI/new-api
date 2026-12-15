@@ -34,7 +34,7 @@ func TestOwnedModelDiscoveryUsesBoundCredentialsWithoutWriting(t *testing.T) {
 			MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled}}, HeaderOverride: new(`{"X-Platform-Secret":"irrelevant-platform-value"}`)}
 	require.NoError(t, db.Create(&channel).Error)
 	request := func(owner int, channelID int, channelType int, url, key string) (int, string) {
-		body := fmt.Sprintf(`{"channel_id":%d,"type":%d,"base_url":%q,"key":%q,"header_override":"ignored","proxy":"ignored"}`, channelID, channelType, url, key)
+		body := fmt.Sprintf(`{"channel_id":%d,"type":%d,"base_url":%q,"key":%q}`, channelID, channelType, url, key)
 		reply := ownedConfigRequest(router, http.MethodPost, "/fetch_models", owner, body)
 		return reply.Code, reply.Body.String()
 	}

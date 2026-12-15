@@ -11,10 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-// Only the recovery path uses this stricter contract. Preserve
-// the historical single-probe behavior of the manual test endpoints.
-type supplierStreamProofKey struct{}
-
 var (
 	errSupplierProbeLimited = errors.New("supplier probe rate limited")
 	errSupplierProbeHard    = errors.New("supplier probe rejected credentials or deployment")
@@ -30,7 +26,7 @@ func probeSupplierStream(ctx context.Context, ch *model.Channel) error {
 	default:
 		return errSupplierUnsupported
 	}
-	_, err := probeOwnedChannelEndpoints(context.WithValue(ctx, supplierStreamProofKey{}, true), ch, nil, nil, "", true)
+	_, err := probeOwnedChannelEndpoints(ctx, ch, nil, nil, "", true, ownedProbeRecovery)
 	return err
 }
 

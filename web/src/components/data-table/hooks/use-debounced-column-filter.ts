@@ -56,7 +56,8 @@ export function useDebouncedColumnFilter({
   }, [value])
 
   React.useEffect(() => {
-    if (debouncedValue === value) return
+    // Reset may have cleared the draft while its previous debounce is still active.
+    if (debouncedValue !== pendingValue || debouncedValue === value) return
 
     onColumnFiltersChangeRef.current((previous) => {
       const filters = previous.filter((filter) => filter.id !== columnId)
@@ -64,7 +65,7 @@ export function useDebouncedColumnFilter({
         ? [...filters, { id: columnId, value: debouncedValue }]
         : filters
     })
-  }, [columnId, debouncedValue, value])
+  }, [columnId, debouncedValue, pendingValue, value])
 
   const updateInputValue = React.useCallback((nextValue: string) => {
     setInputValue(nextValue)

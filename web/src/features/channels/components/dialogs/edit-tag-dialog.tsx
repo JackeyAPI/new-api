@@ -57,7 +57,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   // Form state
   const [newTag, setNewTag] = useState('')
-  const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const [editedModels, setSelectedModels] = useState<string[]>()
   const [customModel, setCustomModel] = useState('')
   const [modelMapping, setModelMapping] = useState('')
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
@@ -72,6 +72,14 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
       ),
     enabled: open && !!currentTag,
   })
+
+  // A tag can contain different inventories. This is only an example.
+  const exampleModels = (tagModelsData?.data ?? '').split(',').filter(Boolean)
+  const selectedModels = editedModels ?? exampleModels
+  const modelsChanged =
+    selectedModels.length > 0 &&
+    editedModels !== undefined &&
+    selectedModels.join(',') !== exampleModels.join(',')
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
@@ -99,15 +107,9 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
       setSelectedGroups([])
       setCustomModel('')
 
-      // Load tag models
-      if (tagModelsData?.data) {
-        const models = tagModelsData.data.split(',').filter(Boolean)
-        setSelectedModels(models)
-      } else {
-        setSelectedModels([])
-      }
+      setSelectedModels(undefined)
     }
-  }, [open, currentTag, tagModelsData])
+  }, [open, currentTag])
 
   const handleAddCustomModel = () => {
     if (!customModel.trim()) return
@@ -160,7 +162,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
     const hasChanges =
       newTag !== currentTag ||
       modelMapping.trim() ||
-      selectedModels.length > 0 ||
+      modelsChanged ||
       selectedGroups.length > 0
 
     if (!hasChanges) {
@@ -180,7 +182,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         params.model_mapping = modelMapping
       }
 
-      if (selectedModels.length > 0) {
+      if (modelsChanged) {
         params.models = selectedModels.join(',')
       }
 

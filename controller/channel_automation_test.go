@@ -345,9 +345,21 @@ func TestAutomationCooldownTrialAndRollBack(t *testing.T) {
 	require.Error(t, run("probe", 0, 0, 0, 0, 0, nil))
 	end++
 	require.NoError(t, run("probe", 0, 0, 0, 0, 0, nil))
+	firstSuccess := end
 	end += 59
 	require.Error(t, run("probe", 0, 0, 0, 0, 0, nil))
 	end++
+	require.NoError(t, run("probe", 0, 0, 0, 0, 0, errOwnedProbeBusy))
+	deferred, err := automationRows(model.DB, []model.Channel{*ch})
+	require.NoError(t, err)
+	require.Equal(t, "isolated", deferred[0].Phase)
+	require.Equal(t, "probe_deferred", deferred[0].Reason)
+	require.Equal(t, end+60, deferred[0].NextProbeAt)
+	require.Equal(t, 1, deferred[0].Probes)
+	require.NotContains(t, ch.GetOtherInfo(), "automation_transient")
+	deferred[0].expireProbes(firstSuccess + 900)
+	require.Zero(t, deferred[0].Probes)
+	end += 60
 	require.NoError(t, run("probe", 0, 0, 0, 0, 0, nil))
 	require.Error(t, run("trial", 6, 0, 0, 0, 0, nil))
 	require.NoError(t, run("trial", 5, 0, 0, 0, 0, nil))

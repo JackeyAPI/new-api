@@ -217,6 +217,7 @@ import {
   changesOwnedUpstream,
   OWNED_CHANNEL_FORM_DEFAULT_VALUES,
   ownedChannelFormSchema,
+  ownedOverride,
   transformOwnedChannelToFormDefaults,
 } from '../../lib/channel-form'
 import {
@@ -743,8 +744,16 @@ function ChannelMutateDrawerContent({
   const currentTaskExtendPluginKeys = formValues.task_extend_plugin_keys
   const currentKey = formValues.key
   const currentModels = formValues.models
+  const canReuseOwnedKey =
+    ownedRow?.can_reuse_key === true &&
+    ownedRow.type === currentType &&
+    currentType !== 33 &&
+    currentType !== 41
   const needsOwnedKey = Boolean(
-    isOwned && ownedRow && changesOwnedUpstream(ownedRow, formValues)
+    isOwned &&
+    ownedRow &&
+    !canReuseOwnedKey &&
+    changesOwnedUpstream(ownedRow, formValues)
   )
   const ownedAddressChanged = Boolean(
     isOwned && ownedRow && changesOwnedAddress(ownedRow, formValues)
@@ -1491,6 +1500,10 @@ function ChannelMutateDrawerContent({
     [channelId]
   )
   const ownedDiscoveryKey = currentKey.trim() || undefined
+  const discoveryProxy = formValues.remove_owned_proxy
+    ? ''
+    : currentProxy?.trim() || undefined
+  const discoveryHeaders = ownedOverride(currentHeaderOverride)
   const ownedRequest = useMemo<ChannelModelDiscoveryRequest>(
     () => ({
       kind: 'owned',
@@ -1499,6 +1512,8 @@ function ChannelMutateDrawerContent({
         type: currentType,
         base_url: currentBaseUrl?.trim() ?? '',
         key: ownedDiscoveryKey,
+        proxy: discoveryProxy,
+        header_override: discoveryHeaders,
         ...(currentType === CHANNEL_TYPE_ADVANCED_CUSTOM
           ? {
               advanced_custom:
@@ -1512,6 +1527,8 @@ function ChannelMutateDrawerContent({
       currentType,
       currentBaseUrl,
       ownedDiscoveryKey,
+      discoveryProxy,
+      discoveryHeaders,
       currentAdvancedCustom,
     ]
   )
@@ -1962,7 +1979,7 @@ function ChannelMutateDrawerContent({
           form.setError('key', {
             type: 'manual',
             message: needsOwnedKey
-              ? 'Changing upstream requires new credentials'
+              ? 'Re-enter the existing key or provide a new one for this upstream.'
               : ERROR_MESSAGES.REQUIRED_KEY,
           })
           setConfigurationSection('connection')
@@ -2265,13 +2282,34 @@ function ChannelMutateDrawerContent({
         <FormItem>
           <FormLabel>{t('Proxy Address')}</FormLabel>
           <FormControl>
-            <Input placeholder={t('socks5://user:pass@host:port')} {...field} />
+            <Input
+              placeholder={t('socks5://user:pass@host:port')}
+              {...(isOwned
+                ? {
+                    type: 'password',
+                    autoComplete: 'new-password',
+                    disabled: isSubmitting || formValues.remove_owned_proxy,
+                  }
+                : {})}
+              {...field}
+            />
           </FormControl>
           <FormDescription>
-            {t(
-              'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
-            )}
+            {isOwned
+              ? t('Use a public HTTP, HTTPS or SOCKS5 proxy.')
+              : t(
+                  'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
+                )}
           </FormDescription>
+          {ownedRow?.has_proxy && !formValues.remove_owned_proxy && (
+            <FormDescription>
+              {ownedRow.proxy_display
+                ? t('Saved proxy {{address}}. Leave blank to keep it.', {
+                    address: ownedRow.proxy_display,
+                  })
+                : t('Saved proxy hidden. Leave blank to keep it.')}
+            </FormDescription>
+          )}
           <FormMessage />
         </FormItem>
       )}
@@ -2734,28 +2772,26 @@ function ChannelMutateDrawerContent({
         )}
       />
 
-      {!isOwned && (
-        <FormField
-          control={form.control}
-          name='auto_ban'
-          render={({ field }) => (
-            <FormItem className='flex items-center justify-between'>
-              <div className='space-y-0.5'>
-                <FormLabel>{t('Auto Ban')}</FormLabel>
-                <FormDescription>
-                  {t(FIELD_DESCRIPTIONS.AUTO_BAN)}
-                </FormDescription>
-              </div>
-              <FormControl>
-                <Switch
-                  checked={field.value === 1}
-                  onCheckedChange={(checked) => field.onChange(checked ? 1 : 0)}
-                />
-              </FormControl>
-            </FormItem>
-          )}
-        />
-      )}
+      <FormField
+        control={form.control}
+        name='auto_ban'
+        render={({ field }) => (
+          <FormItem className='flex items-center justify-between'>
+            <div className='space-y-0.5'>
+              <FormLabel>{t('Auto Ban')}</FormLabel>
+              <FormDescription>
+                {t(FIELD_DESCRIPTIONS.AUTO_BAN)}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                checked={field.value === 1}
+                onCheckedChange={(checked) => field.onChange(checked ? 1 : 0)}
+              />
+            </FormControl>
+          </FormItem>
+        )}
+      />
     </div>
   )
 
@@ -3109,10 +3145,7 @@ function ChannelMutateDrawerContent({
         )}
 
         {currentType === 1 && (
-          <fieldset
-            disabled={isOwned || sensitiveLocked}
-            className='disabled:opacity-60'
-          >
+          <fieldset disabled={sensitiveLocked} className='disabled:opacity-60'>
             <FormField
               control={form.control}
               name='openai_organization'
@@ -3134,6 +3167,20 @@ function ChannelMutateDrawerContent({
       </ChannelBasicSection>
     </div>
   )
+
+  function savedOverrideHint(
+    hasOverride: boolean | undefined,
+    value: string | undefined
+  ) {
+    if (!isOwned || !hasOverride) return null
+    return (
+      <FormDescription>
+        {value?.trim() === '{}'
+          ? t('Saving will remove this override.')
+          : t('Saved override hidden. Leave blank to keep it.')}
+      </FormDescription>
+    )
+  }
 
   const overrideFields = (
     <div
@@ -3159,14 +3206,16 @@ function ChannelMutateDrawerContent({
             <div className='space-y-1'>
               <FormLabel>{t('Status Code Mapping')}</FormLabel>
               <FormDescription>
-                {t('Map upstream status codes to different codes')}
+                {isOwned
+                  ? t('Use only error codes from 400 to 599.')
+                  : t('Map upstream status codes to different codes')}
               </FormDescription>
             </div>
             <FormControl>
               <JsonEditor
                 value={field.value || ''}
                 onChange={field.onChange}
-                disabled={isOwned || isSubmitting}
+                disabled={isSubmitting}
                 keyPlaceholder='400'
                 valuePlaceholder='500'
                 keyLabel='Original Code'
@@ -3251,12 +3300,26 @@ function ChannelMutateDrawerContent({
                     type='button'
                     variant='ghost'
                     size='sm'
-                    onClick={() => field.onChange('')}
+                    onClick={() =>
+                      field.onChange(
+                        ownedRow?.has_param_override &&
+                          (!field.value?.trim() ||
+                            field.value === ownedRow.param_override)
+                          ? '{}'
+                          : ''
+                      )
+                    }
                   >
-                    {t('Clear')}
+                    {ownedRow?.has_param_override &&
+                    (!field.value?.trim() ||
+                      field.value === ownedRow.param_override)
+                      ? t('Remove saved override')
+                      : t('Clear')}
                   </Button>
                 </div>
               </div>
+              {(!ownedRow?.param_override || field.value?.trim() === '{}') &&
+                savedOverrideHint(ownedRow?.has_param_override, field.value)}
               <FormControl>
                 <JsonCodeEditor
                   value={field.value || ''}
@@ -3264,17 +3327,19 @@ function ChannelMutateDrawerContent({
                   name={field.name}
                   onBlur={field.onBlur}
                   textareaRef={field.ref}
-                  disabled={isOwned || sensitiveLocked || isSubmitting}
+                  disabled={sensitiveLocked || isSubmitting}
                   placeholder={t(
                     'Override request parameters. Cannot override stream parameter.'
                   )}
                 />
               </FormControl>
-              <p className='text-muted-foreground text-sm'>
-                {t(
-                  'Rules for all channels are set on the Request processing page'
-                )}
-              </p>
+              {!isOwned && (
+                <p className='text-muted-foreground text-sm'>
+                  {t(
+                    'Rules for all channels are set on the Request processing page'
+                  )}
+                </p>
+              )}
               <FormMessage />
             </FormItem>
           )}
@@ -3298,7 +3363,7 @@ function ChannelMutateDrawerContent({
                   <ChannelRequestPluginsField
                     value={field.value ?? []}
                     onChange={field.onChange}
-                    disabled={isOwned || sensitiveLocked || isSubmitting}
+                    disabled={sensitiveLocked || isSubmitting}
                   />
                 </FormControl>
                 <FormMessage />
@@ -3328,9 +3393,13 @@ function ChannelMutateDrawerContent({
                       field.onChange(
                         JSON.stringify(
                           {
-                            '*': true,
-                            're:^X-Trace-.*$': true,
-                            'X-Foo': '{client_header:X-Foo}',
+                            ...(isOwned
+                              ? {}
+                              : {
+                                  '*': true,
+                                  're:^X-Trace-.*$': true,
+                                  'X-Foo': '{client_header:X-Foo}',
+                                }),
                             Authorization: 'Bearer {api_key}',
                           },
                           null,
@@ -3341,31 +3410,51 @@ function ChannelMutateDrawerContent({
                   >
                     {t('Fill Template')}
                   </Button>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    onClick={() => {
-                      void confirmEnablePassthrough('headers').then(
-                        (confirmed) => {
-                          if (!confirmed) return
-                          field.onChange(JSON.stringify({ '*': true }, null, 2))
-                        }
-                      )
-                    }}
-                  >
-                    {t('Passthrough Template')}
-                  </Button>
+                  {!isOwned && (
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      onClick={() => {
+                        void confirmEnablePassthrough('headers').then(
+                          (confirmed) => {
+                            if (!confirmed) return
+                            field.onChange(
+                              JSON.stringify({ '*': true }, null, 2)
+                            )
+                          }
+                        )
+                      }}
+                    >
+                      {t('Passthrough Template')}
+                    </Button>
+                  )}
                   <Button
                     type='button'
                     variant='ghost'
                     size='sm'
-                    onClick={() => field.onChange('')}
+                    onClick={() =>
+                      field.onChange(
+                        ownedRow?.has_header_override && !field.value?.trim()
+                          ? '{}'
+                          : ''
+                      )
+                    }
                   >
-                    {t('Clear')}
+                    {ownedRow?.has_header_override && !field.value?.trim()
+                      ? t('Remove saved override')
+                      : t('Clear')}
                   </Button>
                 </div>
               </div>
+              {!!ownedRow?.header_override_names?.length &&
+                !field.value?.trim() && (
+                  <FormDescription className='break-all'>
+                    {t('Saved header names (values hidden)')} ·{' '}
+                    {ownedRow.header_override_names.join(', ')}
+                  </FormDescription>
+                )}
+              {savedOverrideHint(ownedRow?.has_header_override, field.value)}
               <FormControl>
                 <JsonCodeEditor
                   value={field.value || ''}
@@ -3373,7 +3462,7 @@ function ChannelMutateDrawerContent({
                   name={field.name}
                   onBlur={field.onBlur}
                   textareaRef={field.ref}
-                  disabled={isOwned || sensitiveLocked || isSubmitting}
+                  disabled={sensitiveLocked || isSubmitting}
                   placeholder={t('Enter JSON to override request headers')}
                   heightClassName='h-40 min-h-40 max-h-40'
                 />
@@ -3383,11 +3472,16 @@ function ChannelMutateDrawerContent({
                 <code className='bg-muted rounded px-1 py-0.5'>
                   {'{api_key}'}
                 </code>{' '}
-                — {t('Channel key')},{' '}
-                <code className='bg-muted rounded px-1 py-0.5'>
-                  {'{client_header:NAME}'}
-                </code>{' '}
-                — {t('Client header value')}
+                — {t('Channel key')}
+                {!isOwned && (
+                  <>
+                    ,{' '}
+                    <code className='bg-muted rounded px-1 py-0.5'>
+                      {'{client_header:NAME}'}
+                    </code>{' '}
+                    — {t('Client header value')}
+                  </>
+                )}
               </FormDescription>
               <FormMessage />
             </FormItem>
@@ -5105,7 +5199,7 @@ function ChannelMutateDrawerContent({
                     if (isOwned && isEditing) {
                       keyDescription = t(
                         needsOwnedKey
-                          ? 'Changing upstream requires new credentials'
+                          ? 'Re-enter the existing key or provide a new one for this upstream.'
                           : 'Enter new key to update, or leave empty to keep current key'
                       )
                       keyDescription = (
@@ -5116,7 +5210,11 @@ function ChannelMutateDrawerContent({
                                 'Upload a service account JSON file or paste its contents.'
                               )
                             : t('One API key per line')}{' '}
-                          {t('New credentials are tested before saving.')}
+                          {canReuseOwnedKey &&
+                            ownedAddressChanged &&
+                            t(
+                              'Save the new address first, or enter a new key to fetch models now.'
+                            )}
                         </>
                       )
                     }
@@ -5490,44 +5588,46 @@ function ChannelMutateDrawerContent({
           </>
         }
         request={
-          <fieldset
-            disabled={isOwned}
-            className='min-w-0 space-y-4 disabled:opacity-60'
-          >
-            {isOwned && managedByPlatform}
+          <div className='min-w-0 space-y-4'>
             {overrideFields}
-            <div
-              role='group'
-              aria-label={t('Request processing')}
-              className={channelConfigurationBlockClassName(
-                configuration.blocks.requestProcessing,
-                'space-y-4'
-              )}
+            <fieldset
+              disabled={isOwned}
+              className='min-w-0 space-y-4 disabled:opacity-60'
             >
-              <CardHeading
-                status={configuration.blocks.requestProcessing}
-                title={t('Request processing')}
-                icon={<Settings className='size-4' />}
-              />
-              <fieldset
-                disabled={sensitiveLocked}
-                className='space-y-4 disabled:opacity-60'
+              {isOwned && managedByPlatform}
+              <div
+                role='group'
+                aria-label={t('Request processing')}
+                className={channelConfigurationBlockClassName(
+                  configuration.blocks.requestProcessing,
+                  'space-y-4'
+                )}
               >
-                <ResponsesWebSocketSetting
-                  channelType={currentType}
-                  supported={responsesWebsocketSupported}
-                  disabled={sensitiveLocked || isSubmitting}
+                <CardHeading
+                  status={configuration.blocks.requestProcessing}
+                  title={t('Request processing')}
+                  icon={<Settings className='size-4' />}
                 />
-                {formatFields}
-                {ollamaOpenAIChatFields}
-                {thinkingFields}
-                {passthroughFields}
-                {systemPromptFields}
-                {systemPromptOverrideFields}
-              </fieldset>
-            </div>
-            {fieldPassthroughFields}
-          </fieldset>
+                <fieldset
+                  disabled={sensitiveLocked}
+                  className='space-y-4 disabled:opacity-60'
+                >
+                  <ResponsesWebSocketSetting
+                    channelType={currentType}
+                    supported={responsesWebsocketSupported}
+                    disabled={sensitiveLocked || isSubmitting}
+                  />
+                  {formatFields}
+                  {ollamaOpenAIChatFields}
+                  {thinkingFields}
+                  {passthroughFields}
+                  {systemPromptFields}
+                  {systemPromptOverrideFields}
+                </fieldset>
+              </div>
+              {fieldPassthroughFields}
+            </fieldset>
+          </div>
         }
         other={
           <>
@@ -5544,13 +5644,40 @@ function ChannelMutateDrawerContent({
                 title={t('Channel Extra Settings')}
                 icon={<Settings className='size-4' />}
               />
+              {isOwned && proxyFields}
+              {ownedRow?.has_proxy && (
+                <FormField
+                  control={form.control}
+                  name='remove_owned_proxy'
+                  render={({ field }) => (
+                    <FormItem className='flex items-center justify-between'>
+                      <FormLabel>{t('Remove saved proxy')}</FormLabel>
+                      <FormControl>
+                        <Switch
+                          checked={field.value === true}
+                          disabled={isSubmitting}
+                          onCheckedChange={(checked) => {
+                            if (checked) {
+                              form.setValue('proxy', '', {
+                                shouldDirty: true,
+                                shouldValidate: true,
+                              })
+                            }
+                            field.onChange(checked)
+                          }}
+                        />
+                      </FormControl>
+                    </FormItem>
+                  )}
+                />
+              )}
               {isOwned && managedByPlatform}
               <fieldset
                 disabled={isOwned || sensitiveLocked}
                 className='space-y-4 disabled:opacity-60'
               >
                 {taskPollingFields}
-                {proxyFields}
+                {!isOwned && proxyFields}
                 {httpProtocolFields}
                 {httpShardsFields}
                 {tlsInsecureSkipVerifyFields}
@@ -5895,6 +6022,7 @@ function ChannelMutateDrawerContent({
 
       {paramOverrideEditorOpen && !sensitiveLocked && (
         <ParamOverrideEditorDialog
+          owned={isOwned}
           open={paramOverrideEditorOpen}
           value={formValues.param_override || ''}
           onOpenChange={setParamOverrideEditorOpen}

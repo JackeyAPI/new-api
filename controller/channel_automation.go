@@ -43,6 +43,7 @@ type automationRow struct {
 	ChangedAt         int64  `json:"changed_at"`
 	NextProbeAt       int64  `json:"next_probe_at"`
 	Probes            int    `json:"probes"`
+	lastProbeAt       int64
 	CooldownStep      int    `json:"cooldown_step"`
 	Retry             bool   `json:"retry"`
 	ExtendedTrial     bool   `json:"extended_trial"`
@@ -88,6 +89,7 @@ func automationSnapshot(ch *model.Channel, g model.SupplierGrant, synced, maySto
 	r.ChangedAt = max(automationNumber(info, "automation_changed"), automationNumber(info, "supplier_changed_at"))
 	r.NextProbeAt = automationNumber(info, "cooldown_until")
 	r.Probes = int(automationNumber(info, "automation_probes"))
+	r.lastProbeAt = automationNumber(info, "automation_probe_success_at")
 	// A past successful probe cannot authorize a restart indefinitely. Leave
 	// the original due time intact so expired evidence can be collected anew.
 	r.expireProbes(time.Now().Unix())

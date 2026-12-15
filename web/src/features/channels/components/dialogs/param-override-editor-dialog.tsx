@@ -89,6 +89,7 @@ type ParamOverrideOperation = {
 }
 
 export type ParamOverrideEditorDialogProps = {
+  owned?: boolean
   open: boolean
   value: string
   onOpenChange: (open: boolean) => void
@@ -124,6 +125,11 @@ const OPERATION_MODE_OPTIONS = [
   { label: 'Copy Request Header', value: 'copy_header' },
   { label: 'Move Request Header', value: 'move_header' },
 ]
+
+// Keep the self-service picker aligned with supplierParamAllowed in the API.
+const OWNED_OPERATION_MODE_OPTIONS = OPERATION_MODE_OPTIONS.filter(
+  ({ value }) => ['set', 'delete', 'move', 'copy'].includes(value)
+)
 
 const OPERATION_MODE_VALUES = new Set(
   OPERATION_MODE_OPTIONS.map((o) => o.value)
@@ -1208,11 +1214,18 @@ export function ParamOverrideEditorDialog(
   // Template preset options filtered by group
   const templatePresetOptions = useMemo(
     () =>
-      Object.entries(TEMPLATE_PRESET_CONFIG).map(([value, config]) => ({
-        value,
-        label: config.label,
-      })),
-    []
+      Object.entries(TEMPLATE_PRESET_CONFIG)
+        .filter(
+          ([value]) =>
+            !props.owned ||
+            value === 'operations_default' ||
+            value === 'legacy_default'
+        )
+        .map(([value, config]) => ({
+          value,
+          label: config.label,
+        })),
+    [props.owned]
   )
 
   const operationCount = useMemo(
@@ -2035,6 +2048,7 @@ export function ParamOverrideEditorDialog(
               <div className='flex min-w-0 flex-1 flex-col overflow-y-auto'>
                 {selectedOperation ? (
                   <RuleEditor
+                    owned={props.owned}
                     operation={selectedOperation}
                     operationIndex={selectedOperationIndex}
                     operations={operations}
@@ -2109,6 +2123,7 @@ export function ParamOverrideEditorDialog(
 // ---------------------------------------------------------------------------
 
 type RuleEditorProps = {
+  owned?: boolean
   operation: ParamOverrideOperation
   operationIndex: number
   operations: ParamOverrideOperation[]
@@ -2154,6 +2169,9 @@ type RuleEditorProps = {
 
 function RuleEditor(ruleEditorProps: RuleEditorProps) {
   const { t } = useTranslation()
+  const modeOptions = ruleEditorProps.owned
+    ? OWNED_OPERATION_MODE_OPTIONS
+    : OPERATION_MODE_OPTIONS
   const operation = ruleEditorProps.operation
   const mode = operation.mode || 'set'
   const returnErrorDraft =
@@ -2208,7 +2226,7 @@ function RuleEditor(ruleEditorProps: RuleEditorProps) {
           <div className='space-y-1.5'>
             <label className='text-xs font-medium'>{t('Operation Type')}</label>
             <Combobox
-              options={OPERATION_MODE_OPTIONS.map((o) => ({
+              options={modeOptions.map((o) => ({
                 value: o.value,
                 label: t(o.label),
               }))}

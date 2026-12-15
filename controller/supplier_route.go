@@ -90,6 +90,10 @@ func supplierRouteAuthorized(g model.SupplierGrant, ch *model.Channel) bool {
 		}
 		seen[group] = true
 	}
+	return supplierHostAuthorized(g, ch)
+}
+
+func supplierHostAuthorized(g model.SupplierGrant, ch *model.Channel) bool {
 	origin := channelOrigin(ch.GetBaseURL())
 	if origin == "" || g.Hosts == nil {
 		return false
@@ -241,7 +245,7 @@ func (p *supplierRoutePlan) commit(c *gin.Context) {
 			return errSupplierGrant
 		}
 		after := &p.candidate
-		info := current.GetOtherInfo()
+		info := after.GetOtherInfo()
 		held := model.ClearSKU429Recovery(info)
 		if !held && ownedVerificationMatches(current, after) {
 			p.result.State = "unchanged"
@@ -279,7 +283,7 @@ func (p *supplierRoutePlan) commit(c *gin.Context) {
 			info["supplier_sync_id"] = id
 		}
 		supplierManualChange(after, info)
-		columns := []string{"weight", "priority", "group", "status", "owned_approved_at", "other_info", "name", "remark", "tag", "type", "base_url", "models", "key", "channel_info", "settings", "other", "model_mapping", "test_model"}
+		columns := []string{"weight", "priority", "group", "status", "owned_approved_at", "other_info", "name", "remark", "tag", "type", "base_url", "models", "key", "channel_info", "settings", "other", "model_mapping", "test_model", "auto_ban", "header_override", "param_override", "OpenAIOrganization", "status_code_mapping", "setting"}
 		result := tx.Model(&model.Channel{}).Where("id = ? AND owner_user_id = ?", current.Id, identity.UserID).Select(columns).Updates(after)
 		if result.Error != nil {
 			return result.Error
@@ -415,6 +419,18 @@ func SetSupplierRoute(c *gin.Context) {
 func guardSupplierMutation(c *gin.Context, tx *gorm.DB, before, after *model.Channel, launchSync *string) error {
 	if before.PlatformBlocked && (after.Status == common.ChannelStatusEnabled || !after.PlatformBlocked) {
 		return errSupplierPlatformBlocked
+	}
+	if before.Key != after.Key && supplierProvided(before, supplierKeyProof, &before.Key) {
+		markSupplierValue(after, supplierKeyProof, &after.Key)
+	}
+	if channelOrigin(before.GetBaseURL()) != channelOrigin(after.GetBaseURL()) {
+		g, err := model.ReadSupplierGrant(tx, before.OwnerUserID)
+		if err != nil {
+			return err
+		}
+		if g.Revision != 0 && !supplierHostAuthorized(g, after) {
+			return errSupplierGrant
+		}
 	}
 	info := after.GetOtherInfo()
 	paused := after.Status == common.ChannelStatusManuallyDisabled && before.Key == after.Key && after.ChannelInfo.IsMultiKey == before.ChannelInfo.IsMultiKey

@@ -50,6 +50,7 @@ import {
 } from './advanced-custom'
 import { readTaskExtendPluginKeys } from './channel-plugin-extensions'
 import { supportsResponsesWebSocket } from './responses-websocket'
+import { assessBaseUrlTrust } from './task-plugin-base-url'
 
 // ============================================================================
 // Form Validation Schema
@@ -85,6 +86,23 @@ function isOptionalProxyURL(value: string | undefined): boolean {
   } catch {
     return false
   }
+}
+
+function isOwnedProxyURL(value: string | undefined) {
+  const url = value?.trim()
+  if (!url) return true
+  // The backend also enforces the full address policy on DNS resolution and dial.
+  if (
+    !isOptionalProxyURL(url) ||
+    url.length > 2048 ||
+    !/^(?:https?|socks5):\/\//i.test(url)
+  ) {
+    return false
+  }
+  return (
+    assessBaseUrlTrust(url.replace(/^socks5:/i, 'https:'))?.privateHost ===
+    false
+  )
 }
 
 export const HTTP_PROTOCOL_AUTO = 'auto'
@@ -147,7 +165,10 @@ function isOptionalModelMapping(value: string | undefined): boolean {
   }
 }
 
-function isOptionalStatusCodeMapping(value: string | undefined): boolean {
+function isOptionalStatusCodeMapping(
+  value: string | undefined,
+  minCode = 100
+): boolean {
   try {
     const parsed = parseOptionalJson(value)
     if (parsed === undefined) return true
@@ -158,9 +179,9 @@ function isOptionalStatusCodeMapping(value: string | undefined): boolean {
       return (
         Number.isInteger(fromCode) &&
         Number.isInteger(toCode) &&
-        fromCode >= 100 &&
+        fromCode >= minCode &&
         fromCode <= 599 &&
-        toCode >= 100 &&
+        toCode >= minCode &&
         toCode <= 599
       )
     })
@@ -445,7 +466,22 @@ export const channelFormSchema = z
   })
 
 export const ownedChannelFormSchema = z
-  .object({ ...channelFormSchema.shape, models: z.string() })
+  .object({
+    ...channelFormSchema.shape,
+    models: z.string(),
+    remove_owned_proxy: z.boolean().optional(),
+    proxy: z
+      .string()
+      .optional()
+      .refine(isOwnedProxyURL, ERROR_MESSAGES.INVALID_PROXY),
+    status_code_mapping: z
+      .string()
+      .optional()
+      .refine(
+        (value) => isOptionalStatusCodeMapping(value, 400),
+        'Use only error codes from 400 to 599.'
+      ),
+  })
   .superRefine((data, ctx) => {
     if (!data.name.trim() || [...data.name.trim()].length > 100) {
       addRequiredIssue(ctx, 'name', ERROR_MESSAGES.REQUIRED_NAME)
@@ -578,7 +614,9 @@ export function changesOwnedAddress(
   )
 }
 
-export type ChannelFormValues = z.infer<typeof channelFormSchema>
+export type ChannelFormValues = z.infer<typeof channelFormSchema> & {
+  remove_owned_proxy?: boolean
+}
 
 // ============================================================================
 // Default Form Values
@@ -656,6 +694,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
 
 export const OWNED_CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   ...CHANNEL_FORM_DEFAULT_VALUES,
+  remove_owned_proxy: false,
   group: [],
   priority: 1,
   status: CHANNEL_STATUS.MANUAL_DISABLED,
@@ -672,6 +711,12 @@ export function transformOwnedChannelToFormDefaults(
     priority: channel.priority ?? 1,
     test_model: channel.test_model ?? '',
     tag: channel.tag ?? '',
+    auto_ban: channel.auto_ban ?? 1,
+    openai_organization: channel.openai_organization ?? '',
+    status_code_mapping: channel.status_code_mapping ?? '',
+    // Only the owner's validated generation parameters are editable defaults.
+    header_override: '',
+    param_override: channel.param_override ?? '',
     name: channel.name,
     type: channel.type,
     base_url: channel.base_url,
@@ -723,6 +768,13 @@ function ownedCloudFormOptions(
   }
 }
 
+// Blank input preserves the stored value. An empty JSON object explicitly clears it.
+export function ownedOverride(raw?: string) {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  return /^\{\s*\}$/.test(trimmed) ? '' : trimmed
+}
+
 export function transformOwnedChannelFormToPayload(
   values: ChannelFormValues,
   initial?: OwnedChannel,
@@ -734,8 +786,21 @@ export function transformOwnedChannelFormToPayload(
   const initialMapping = initial?.model_mapping
     ? JSON.stringify(initial.model_mapping)
     : ''
+  const proxy = values.remove_owned_proxy
+    ? ''
+    : values.proxy?.trim() || undefined
+  const headerOverride = ownedOverride(values.header_override)
+  const paramOverride = ownedOverride(values.param_override)
+  const organization =
+    values.type === 1 ? (values.openai_organization?.trim() ?? '') : ''
+  const statusMapping = values.status_code_mapping?.trim() ?? ''
+  const autoBan = values.auto_ban ?? 1
   const tag = values.tag?.trim() ?? ''
   const testModel = values.test_model?.trim() ?? ''
+  const checkBinding =
+    keys ||
+    strategyChanged ||
+    (initial && changesOwnedUpstream(initial, values))
   let keyMode = values.key_mode
   if (initial && changesOwnedAddress(initial, values)) keyMode = 'replace'
   const keyOptions = !initial
@@ -749,13 +814,27 @@ export function transformOwnedChannelFormToPayload(
     : {
         key_mode: keys ? keyMode : undefined,
         key_strategy: strategyChanged ? values.multi_key_type : undefined,
-        expected_base_url:
-          keys || strategyChanged ? initial.base_url : undefined,
-        expected_type: keys || strategyChanged ? initial.type : undefined,
+        expected_base_url: checkBinding ? initial.base_url : undefined,
+        expected_type: checkBinding ? initial.type : undefined,
       }
   return {
     name: values.name.trim(),
     ...(tag !== (initial?.tag ?? '') ? { tag } : {}),
+    ...(autoBan !== (initial?.auto_ban ?? 1) ? { auto_ban: autoBan } : {}),
+    ...(organization !== (initial?.openai_organization ?? '')
+      ? { openai_organization: organization }
+      : {}),
+    ...(statusMapping !== (initial?.status_code_mapping ?? '')
+      ? { status_code_mapping: statusMapping }
+      : {}),
+    ...(paramOverride !== undefined &&
+    paramOverride !== initial?.param_override?.trim()
+      ? { param_override: paramOverride }
+      : {}),
+    ...(proxy !== undefined ? { proxy } : {}),
+    ...(headerOverride !== undefined
+      ? { header_override: headerOverride }
+      : {}),
     ...(mapping !== initialMapping ? { model_mapping: mapping } : {}),
     ...(testModel !== (initial?.test_model ?? '')
       ? { test_model: testModel }

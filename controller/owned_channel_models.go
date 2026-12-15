@@ -25,6 +25,12 @@ import (
 )
 
 type ownedModelPreview struct {
+	Proxy          *string `json:"proxy"`
+	Setting        *string `json:"setting"`
+	HeaderOverride *string `json:"header_override"`
+	// Populated only after validation and credential binding checks.
+	proxy          string
+	headers        *string
 	ChannelID      int                       `json:"channel_id"`
 	Type           int                       `json:"type"`
 	BaseURL        string                    `json:"base_url"`
@@ -33,8 +39,22 @@ type ownedModelPreview struct {
 }
 
 type ownedDiscoveryCredential struct {
-	key       string
-	protected []string
+	key         string
+	protected   []string
+	shortValues []string
+	sameTarget  bool
+}
+
+// Short proxy usernames and header flags often occur inside ordinary model
+// names. Suppress an exact echo of these, while keys always use substring matching.
+func (c *ownedDiscoveryCredential) protectOption(values ...string) {
+	for _, value := range values {
+		if len(value) >= 4 {
+			c.protected = append(c.protected, value)
+		} else if value != "" {
+			c.shortValues = append(c.shortValues, value)
+		}
+	}
 }
 
 func GetOwnedChannelDefaultBaseURLs(c *gin.Context) {
@@ -124,6 +144,10 @@ func fetchOwnedModels(c *gin.Context, preview ownedModelPreview) {
 		common.ApiErrorT(c, "Invalid base URL")
 		return
 	}
+	if err := preview.resolveTransport(ctx, stored, &credential); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	models, err := preview.fetch(ctx, owner, credential)
 	if err != nil {
 		common.ApiError(c, err)
@@ -142,8 +166,9 @@ func (preview ownedModelPreview) discoveryCredential(stored *model.Channel) (own
 		}
 	}
 	protected := keys
+	sameTarget := false
 	if stored != nil {
-		sameTarget := stored.Type == preview.Type && sameOwnedChannelAddress(stored.GetBaseURL(), preview.BaseURL)
+		sameTarget = stored.Type == preview.Type && sameOwnedChannelAddress(stored.GetBaseURL(), preview.BaseURL)
 		if sameTarget && preview.Type == constant.ChannelTypeAdvancedCustom {
 			previous, err := readOwnedAdvancedCustom(stored)
 			savedRoute, saved := previous.ModelListRoute()
@@ -161,7 +186,7 @@ func (preview ownedModelPreview) discoveryCredential(stored *model.Channel) (own
 			for index, key := range storedKeys {
 				status := stored.ChannelInfo.MultiKeyStatusList[index]
 				if key != "" && (status == 0 || status == common.ChannelStatusEnabled) {
-					return ownedDiscoveryCredential{key, protected}, nil
+					return ownedDiscoveryCredential{key: key, protected: protected, sameTarget: true}, nil
 				}
 			}
 		}
@@ -169,12 +194,67 @@ func (preview ownedModelPreview) discoveryCredential(stored *model.Channel) (own
 	if len(keys) == 0 {
 		return ownedDiscoveryCredential{}, common.NewMessage("Please enter API key first")
 	}
-	return ownedDiscoveryCredential{keys[0], protected}, nil
+	return ownedDiscoveryCredential{key: keys[0], protected: protected, sameTarget: sameTarget}, nil
+}
+
+// An omitted option inherits a verified value only for the same model-list
+// destination. An explicit empty value clears it for this preview only.
+// Never silently bypass a configured proxy or forward a stored secret to a
+// different destination. No discovery request changes the saved channel.
+func (preview *ownedModelPreview) resolveTransport(ctx context.Context, stored *model.Channel, credential *ownedDiscoveryCredential) error {
+	invalid := common.NewMessage("Invalid parameters")
+	parsed, explicitProxy, err := parseSupplierProxy(preview.Setting, preview.Proxy)
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		if (explicitProxy || preview.HeaderOverride != nil) && strings.TrimSpace(preview.Key) == "" && !supplierProvided(stored, supplierKeyProof, &stored.Key) {
+			return common.NewMessage("Changing upstream requires new credentials")
+		}
+		var settings struct {
+			Proxy string `json:"proxy"`
+		}
+		if stored.Setting != nil && *stored.Setting != "" && common.UnmarshalJsonStr(*stored.Setting, &settings) != nil {
+			return invalid
+		}
+		if settings.Proxy != "" && !explicitProxy {
+			if !credential.sameTarget || !supplierProvided(stored, supplierProxyProof, &settings.Proxy) {
+				return common.NewMessage("Remove platform overrides before changing upstream")
+			}
+			parsed, _, err = parseSupplierProxy(nil, &settings.Proxy)
+			if err != nil || parsed == nil {
+				return invalid
+			}
+		}
+		if preview.HeaderOverride == nil && supplierProvided(stored, supplierHeaderProof, stored.HeaderOverride) {
+			if !credential.sameTarget {
+				return common.NewMessage("Changing upstream requires new credentials")
+			}
+			preview.HeaderOverride = stored.HeaderOverride
+		}
+	}
+	if preview.HeaderOverride != nil {
+		preview.headers, err = cleanSupplierOption(preview.HeaderOverride, maxSupplierOverrideBytes, supplierHeaderAllowed)
+		if err != nil {
+			return err
+		}
+	}
+	if parsed != nil {
+		preview.proxy = parsed.String()
+		if service.ValidateOwnedChannelProxy(ctx, preview.proxy) != nil {
+			return invalid
+		}
+		if parsed.User != nil {
+			password, _ := parsed.User.Password()
+			credential.protectOption(parsed.User.Username(), password, parsed.User.String())
+		}
+	}
+	return nil
 }
 
 func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credential ownedDiscoveryCredential) ([]string, error) {
 	failed := common.NewMessage("Failed to fetch models")
-	baseClient, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{OwnedBaseURL: &preview.BaseURL})
+	baseClient, err := service.GetHttpClientWithProxySettings(preview.proxy, dto.ChannelSettings{OwnedBaseURL: &preview.BaseURL})
 	if err != nil {
 		return nil, failed
 	}
@@ -206,6 +286,14 @@ func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credentia
 		if route.Auth != nil {
 			header = http.Header{}
 			header.Set(strings.TrimSpace(route.Auth.Name), strings.ReplaceAll(route.Auth.Value, "{api_key}", credential.key))
+		}
+	}
+	if preview.headers != nil {
+		if err := applyFetchModelsHeaderOverrides(&model.Channel{HeaderOverride: preview.headers}, credential.key, header); err != nil {
+			return nil, failed
+		}
+		for _, values := range header {
+			credential.protectOption(values...)
 		}
 	}
 	header.Set("Accept", "application/json")
@@ -244,7 +332,7 @@ func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credentia
 		for _, name := range names {
 			name = strings.TrimSpace(name)
 			if name == "" || len(name) > 255 || strings.Contains(name, ",") || strings.IndexFunc(name, unicode.IsControl) >= 0 || seenModels[name] ||
-				slices.ContainsFunc(credential.protected, func(key string) bool { return key != "" && strings.Contains(name, key) }) {
+				slices.Contains(credential.shortValues, name) || slices.ContainsFunc(credential.protected, func(key string) bool { return key != "" && strings.Contains(name, key) }) {
 				continue
 			}
 			seenModels[name] = true

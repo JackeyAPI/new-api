@@ -55,6 +55,10 @@ export type OwnedChannel = AutomationStatus & {
   weight?: number
   group?: string
   priority?: number
+  balance?: number
+  balance_updated_time?: number
+  response_time?: number
+  test_time?: number
   owned_approved_at: number
   service_state: 'pending' | 'ready' | 'paused' | 'automatic' | 'blocked'
   status_at?: number
@@ -71,6 +75,16 @@ export type OwnedChannel = AutomationStatus & {
   models: string
   base_url: string
   platform_blocked: boolean
+  can_reuse_key?: boolean
+  proxy_display?: string
+  header_override_names?: string[]
+  param_override?: string
+  has_proxy?: boolean
+  has_header_override?: boolean
+  has_param_override?: boolean
+  openai_organization?: string
+  status_code_mapping?: string
+  auto_ban?: number
   remark: string
   advanced_custom?: AdvancedCustomConfig
   cloud?: OwnedCloudOptions
@@ -91,6 +105,7 @@ export type OwnedChannelPage<T> = {
   items: T[]
   total: number
   count_capped?: boolean
+  type_counts?: Record<number, number>
   page: number
   page_size: number
 }
@@ -169,6 +184,12 @@ export type OwnedChannelConfig = Pick<
   priority?: number
   status?: number
   model_mapping?: string
+  openai_organization?: string
+  status_code_mapping?: string
+  auto_ban?: number
+  proxy?: string
+  header_override?: string
+  param_override?: string
   tag?: string
   test_model?: string
   keys?: string

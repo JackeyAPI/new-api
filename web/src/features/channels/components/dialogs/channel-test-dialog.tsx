@@ -77,9 +77,18 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { testOwnedChannel } from '@/features/owned-channels/api'
+import {
+  type OwnedProbeResult,
+  testOwnedChannel,
+} from '@/features/owned-channels/api'
+import {
+  ownedProbeFeedback,
+  ownedProbeStatus,
+} from '@/features/owned-channels/lib/probe-result'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { updateChannel } from '../../api'
@@ -115,7 +124,13 @@ type ModelRow = {
   model: string
 }
 
-type TestStatus = 'idle' | 'testing' | 'success' | 'error'
+type TestStatus =
+  | 'idle'
+  | 'testing'
+  | 'success'
+  | 'error'
+  | 'skipped'
+  | 'incomplete'
 
 type TestResult = {
   status: TestStatus
@@ -123,6 +138,17 @@ type TestResult = {
   completedAt?: number
   error?: string
   errorCode?: string
+  probe?: OwnedProbeResult
+}
+
+function ownedTestResult(probe: OwnedProbeResult): TestResult {
+  return {
+    status: ownedProbeStatus(probe),
+    responseTime: Math.round(probe.time * 1000),
+    completedAt: Date.now(),
+    error: probe.error,
+    probe,
+  }
 }
 
 type BatchProgress = {
@@ -359,7 +385,8 @@ function ChannelTestDialogContent({
   currentRow,
   owned = false,
 }: ChannelTestDialogContentProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const currentChannelId = currentRow.id
   const batchStopRequestedRef = useRef(false)
@@ -603,13 +630,8 @@ function ChannelTestDialogContent({
       try {
         if (owned) {
           const [result] = await testOwnedChannel(currentRow.id, [model])
-          if (!result) throw new Error(t('Test failed'))
-          finalResult = {
-            status: result.error ? 'error' : 'success',
-            responseTime: Math.round(result.time * 1000),
-            completedAt: Date.now(),
-            error: result.error,
-          }
+          if (!result) throw new Error(t('Incomplete'))
+          finalResult = ownedTestResult(result)
           updateTestResult(model, finalResult)
           return finalResult
         }
@@ -636,9 +658,12 @@ function ChannelTestDialogContent({
         )
       } catch (error: unknown) {
         finalResult = {
-          status: 'error',
+          status: owned ? 'incomplete' : 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error:
+            error instanceof Error
+              ? error.message
+              : t(owned ? 'Incomplete' : 'Test failed'),
         }
         updateTestResult(model, finalResult)
       } finally {
@@ -695,12 +720,16 @@ function ChannelTestDialogContent({
       let completedCount = 0
       let successCount = 0
       let failedCount = 0
+      let incompleteCount = 0
 
       try {
         const createFallbackResult = (error?: unknown): TestResult => ({
-          status: 'error',
+          status: owned ? 'incomplete' : 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error:
+            error instanceof Error
+              ? error.message
+              : t(owned ? 'Incomplete' : 'Test failed'),
         })
 
         const recordBatchResult = (result: TestResult) => {
@@ -708,9 +737,16 @@ function ChannelTestDialogContent({
           completedCount += 1
           if (result.status === 'success') {
             successCount += 1
+          } else if (
+            result.status === 'skipped' ||
+            result.status === 'incomplete'
+          ) {
+            incompleteCount += 1
+          } else {
+            failedCount += 1
           }
-          failedCount = completedCount - successCount
 
+          if (owned) return
           setBatchProgress({
             total: uniqueModels.length,
             completed: completedCount,
@@ -720,32 +756,34 @@ function ChannelTestDialogContent({
         }
 
         if (owned) {
-          for (const model of uniqueModels) {
-            updateTestResult(model, { status: 'testing' })
-          }
+          // A supplier request returns one combined response. Merge each
+          // phase once instead of copying all prior results per model.
+          setFailureDetails((current) =>
+            current && uniqueModels.includes(current.model) ? null : current
+          )
+          const pending = Object.fromEntries<TestResult>(
+            uniqueModels.map((model) => [model, { status: 'testing' }])
+          )
+          setTestResults((previous) => ({ ...previous, ...pending }))
+          const byModel = new Map<string, OwnedProbeResult>()
+          let fallback: TestResult | undefined
           try {
             const batch = await testOwnedChannel(currentChannelId, uniqueModels)
-            const byModel = new Map(batch.map((entry) => [entry.model, entry]))
-            for (const model of uniqueModels) {
-              const entry = byModel.get(model)
-              const result: TestResult = entry
-                ? {
-                    status: entry.error ? 'error' : 'success',
-                    responseTime: Math.round(entry.time * 1000),
-                    completedAt: Date.now(),
-                    error: entry.error,
-                  }
-                : createFallbackResult()
-              updateTestResult(model, result)
-              recordBatchResult(result)
-            }
+            for (const entry of batch) byModel.set(entry.model, entry)
           } catch (error) {
-            for (const model of uniqueModels) {
-              const failure = createFallbackResult(error)
-              updateTestResult(model, failure)
-              recordBatchResult(failure)
-            }
+            fallback = createFallbackResult(error)
           }
+          const finished = Object.fromEntries(
+            uniqueModels.map((model) => {
+              const entry = byModel.get(model)
+              const result = entry
+                ? ownedTestResult(entry)
+                : (fallback ?? createFallbackResult())
+              recordBatchResult(result)
+              return [model, result]
+            })
+          )
+          setTestResults((previous) => ({ ...previous, ...finished }))
         }
         for (
           let startIndex = 0;
@@ -794,7 +832,18 @@ function ChannelTestDialogContent({
           batchStopRequestedRef.current && completedCount < uniqueModels.length
 
         dismissBatchProgressToast()
-        if (stopped) {
+        if (incompleteCount) {
+          toast.warning(
+            t(
+              '{{success}} succeeded, {{failed}} failed, {{incomplete}} incomplete',
+              {
+                success: formatNumber(successCount, locale),
+                failed: formatNumber(failedCount, locale),
+                incomplete: formatNumber(incompleteCount, locale),
+              }
+            )
+          )
+        } else if (stopped) {
           toast.info(
             t(
               'Batch test stopped: {{completed}}/{{total}} completed, {{success}} succeeded, {{failed}} failed',
@@ -835,6 +884,7 @@ function ChannelTestDialogContent({
     [
       currentChannelId,
       owned,
+      locale,
       dismissBatchProgressToast,
       refreshChannelLists,
       t,
@@ -1288,6 +1338,16 @@ function TestStatusCell({ result }: { result?: TestResult }) {
     )
   }
 
+  if (result.status === 'skipped' || result.status === 'incomplete') {
+    return (
+      <StatusBadge
+        label={t(result.status === 'skipped' ? 'Skipped' : 'Incomplete')}
+        variant='warning'
+        copyable={false}
+      />
+    )
+  }
+
   return <StatusBadge label={t('Failed')} variant='danger' copyable={false} />
 }
 
@@ -1343,24 +1403,35 @@ function FailureResultContent({
   model: string
   onOpenDetails: (details: FailureDetailsState) => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const feedback = result.probe && ownedProbeFeedback(result.probe, t, locale)
   const errorText = result.error?.trim()
   const isModelPriceError = result.errorCode === MODEL_PRICE_ERROR_CODE
   const modelPriceSummary = t(
     'Model price is not configured. Please complete model pricing in settings.'
   )
-  const { summary, details } = getFailureStatusDisplay({
+  const display = getFailureStatusDisplay({
     errorText,
     fallbackSummary: t('Test failed'),
     isModelPriceError,
     modelPriceSummary,
   })
 
+  const summary = feedback?.message ?? display.summary
+  const details = summary === display.summary ? display.details : errorText
   return (
     <div className='flex min-w-0 items-center gap-2 text-xs whitespace-normal'>
-      <p className='text-muted-foreground line-clamp-2 min-w-0 flex-1 leading-snug wrap-break-word'>
-        {summary}
-      </p>
+      {feedback ? (
+        <div className='text-muted-foreground min-w-0 flex-1 leading-snug wrap-break-word'>
+          {feedback.counts && <p>{feedback.counts}</p>}
+          <p>{summary}</p>
+        </div>
+      ) : (
+        <p className='text-muted-foreground line-clamp-2 min-w-0 flex-1 leading-snug wrap-break-word'>
+          {summary}
+        </p>
+      )}
       <div className='flex shrink-0 flex-wrap items-center justify-end gap-1.5'>
         {isModelPriceError && (
           <Button

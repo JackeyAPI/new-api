@@ -175,3 +175,153 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	require.NoError(t, db.First(&stored, id).Error)
 	assert.Equal(t, common.ChannelStatusManuallyDisabled, stored.Status)
 }
+
+func TestOwnedChannelLists(t *testing.T) {
+	db := supplierWriteDB(t)
+	grant := supplierGrantFixture()
+	grant.Groups = []string{"default", "vip", "svip"}
+	require.NoError(t, db.Create(&grant).Error)
+	const label = "Live%_!"
+	add := func(owner, kind int, name, tag, groups, address string, weight uint, priority int64, balance float64) int {
+		t.Helper()
+		row := model.Channel{
+			OwnerUserID: owner, Name: name, Tag: &tag, Type: kind, Key: "private-material", Group: groups, BaseURL: &address,
+			Models: "gpt-model", Weight: &weight, Priority: &priority, Balance: balance, ResponseTime: int(balance) * 10, TestTime: int64(balance) * 100,
+		}
+		require.NoError(t, db.Create(&row).Error)
+		return row.Id
+	}
+	const host = "https://1.1.1.1"
+	a := add(1720, 1, "Beta", label, "default,vip", host, 6, 0, 4)
+	b := add(1720, 3, "Alpha", label, "vip,default", host, 9, 1, 2)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", b).Update("status", common.ChannelStatusAutoDisabled).Error)
+	prefix := add(1720, 1, "Prefix", label, "svip", host, 5, 0, 3)
+	hiddenGroup := add(1720, 1, "Hidden group", label, "vip,private", host, 100, 100, 6)
+	hiddenHost := add(1720, 1, "Hidden host", label, "vip", "https://8.8.8.8", 99, 99, 7)
+	add(1720, 1, "Case", "live%_!", "vip", host, 3, 0, 8)
+	add(1720, 1, "Wildcard", "LiveAb!", "vip", host, 2, 0, 9)
+	add(1720, 1, "Private URL", "other", "vip", host+"?key=hidden-value", 2, 0, 10)
+	add(1721, 1, "Other", label, "vip", host, 30, 1, 1)
+	add(0, 1, "Platform", label, "vip", host, 40, 1, 1)
+
+	type result struct {
+		Success bool
+		Data    struct {
+			Items []struct {
+				Id, Weight, Priority int
+				Group                string
+				Balance              float64
+				ResponseTime         int   `json:"response_time"`
+				TestTime             int64 `json:"test_time"`
+			}
+			Total      int
+			TypeCounts map[int]int `json:"type_counts"`
+		}
+	}
+	const exact = "tag=Live%25_%21&group=vip"
+	for _, route := range []struct {
+		name    string
+		handler gin.HandlerFunc
+	}{{"owned", GetOwnedChannels}, {"supplier", SupplierChannels}} {
+		t.Run(route.name, func(t *testing.T) {
+			request := func(params string, success bool) result {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Set("id", 1720)
+				c.Set("role", common.RoleChannelAdminUser)
+				c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?"+params, nil)
+				route.handler(c)
+				var reply result
+				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &reply))
+				require.Equal(t, success, reply.Success, params)
+				assert.NotContains(t, rec.Body.String(), "hidden-value")
+				assert.NotContains(t, rec.Body.String(), "private-material")
+				return reply
+			}
+			got := request(exact, true).Data
+			require.Len(t, got.Items, 2)
+			assert.Equal(t, 2, got.Total)
+			assert.Equal(t, b, got.Items[0].Id)
+			assert.Equal(t, a, got.Items[1].Id)
+			assert.Equal(t, float64(4), got.Items[1].Balance)
+			assert.Equal(t, 40, got.Items[1].ResponseTime)
+			assert.EqualValues(t, 400, got.Items[1].TestTime)
+			filtered := request(exact+"&model=gpt&type=1", true).Data
+			require.Len(t, filtered.Items, 1)
+			assert.Equal(t, a, filtered.Items[0].Id)
+			assert.Equal(t, 1, filtered.Total)
+			assert.Equal(t, map[int]int{1: 1, 3: 1}, filtered.TypeCounts)
+			assert.Equal(t, map[int]int{3: 1}, request(exact+"&status=disabled", true).Data.TypeCounts)
+			assert.Empty(t, request("group=private", true).Data.Items)
+			assert.Empty(t, request("group=%25", true).Data.Items)
+			assert.Empty(t, request("tag=Live", true).Data.Items)
+			byBalance := request("tag=Live%25_%21&sort_by=balance&sort_order=asc&size=1&p=2", true).Data
+			require.Len(t, byBalance.Items, 1)
+			assert.Equal(t, 5, byBalance.Total)
+			assert.Equal(t, prefix, byBalance.Items[0].Id)
+			unknownSort := request("tag=Live%25_%21&sort_by=other&page_size=1", true).Data.Items
+			require.Len(t, unknownSort, 1)
+			assert.Equal(t, hiddenHost, unknownSort[0].Id)
+			for _, item := range []struct {
+				field         string
+				first, second int
+			}{
+				{"weight", a, b}, {"priority", a, b}, {"id", a, b},
+				{"name", b, a}, {"balance", b, a}, {"response_time", b, a}, {"test_time", b, a},
+			} {
+				ordered := exact + "&ps=1&sort_by=" + item.field
+				for _, page := range []struct {
+					params string
+					want   int
+				}{
+					{"&sort_order=asc&p=1", item.first}, {"&sort_order=asc&p=2", item.second},
+					{"&sort_order=desc&p=1", item.second}, {"&sort_order=desc&p=2", item.first},
+				} {
+					q := ordered + page.params
+					got := request(q, true).Data
+					require.Len(t, got.Items, 1, q)
+					assert.Equal(t, 2, got.Total)
+					assert.Equal(t, page.want, got.Items[0].Id, q)
+				}
+			}
+			for _, field := range []string{"weight", "priority"} {
+				rows := request("tag=Live%25_%21&sort_by="+field, true).Data.Items
+				require.Len(t, rows, 5)
+				assert.Equal(t, b, rows[0].Id)
+				for _, row := range rows {
+					if row.Id == hiddenGroup || row.Id == hiddenHost {
+						assert.Empty(t, row.Group)
+						assert.Zero(t, row.Weight)
+						assert.Zero(t, row.Priority)
+					}
+				}
+			}
+			for _, q := range []string{
+				"tag=", "tag=%20", "tag=x&tag=y", "tag=%zz", "tag=%ff", "tag[]=other",
+				"group=%20", "group=vip,default", "group=vip&group=svip", "group=vip%00", "group[0]=vip",
+				"type=oops", "status=bogus",
+			} {
+				request(q, false)
+			}
+			if route.name == "supplier" {
+				assert.Empty(t, request("keyword=hidden-value", true).Data.Items)
+				assert.Equal(t, 1, request(exact+"&keyword=1.1.1.1&status=0&type=-1", true).Data.Total)
+				for _, params := range []string{"group=&status=&type=", "group=all&status=all&type=-1", "group=null&id_sort=true"} {
+					assert.Equal(t, 5, request("tag=Live%25_%21&"+params, true).Data.Total, params)
+				}
+			} else {
+				request("group=", false)
+			}
+			require.NoError(t, db.Model(&grant).Update("enabled", false).Error)
+			assert.Empty(t, request(exact, true).Data.Items)
+			for _, field := range []string{"weight", "priority"} {
+				revoked := request("tag=Live%25_%21&sort_by="+field, true).Data.Items
+				require.Len(t, revoked, 5)
+				assert.Equal(t, hiddenHost, revoked[0].Id)
+				assert.Equal(t, hiddenGroup, revoked[1].Id)
+			}
+			require.NoError(t, db.Model(&grant).Update("enabled", true).Error)
+		})
+	}
+}

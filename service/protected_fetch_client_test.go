@@ -380,14 +380,21 @@ func TestOwnedChannelOutboundProxyReceivesOnlyValidatedIP(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer server.Close()
-	proxyURL := mustParseURL(t, server.URL)
-	dial, err := ownedDialerForProxy(proxyURL)
+	// Only the fixture transport substitutes the local server, after both
+	// public DNS checks and the proxy's numeric TCP pin have succeeded.
+	proxyURL := mustParseURL(t, "http://proxy.example:3128")
+	resolver := staticSSRFResolver{"proxy.example": {{IP: net.ParseIP("1.1.1.1")}}}
+	dial, err := ownedDialerWithResolver(proxyURL, resolver, func(ctx context.Context, network, address string) (net.Conn, error) {
+		require.Equal(t, "1.1.1.1:3128", address)
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	})
 	require.NoError(t, err)
 	_, err = dial(t.Context(), "tcp", "127.0.0.1:443")
 	require.Error(t, err)
 	assert.Empty(t, destinations)
 	_, err = dial(t.Context(), "tcp", "8.8.8.8:443")
 	require.Error(t, err)
+	require.Len(t, destinations, 1)
 	assert.Equal(t, "CONNECT 8.8.8.8:443", <-destinations)
 }
 

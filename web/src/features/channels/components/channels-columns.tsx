@@ -218,7 +218,6 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
 
   return (
     <>
@@ -235,8 +234,8 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
         desc={t(
-          'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          'Set priority to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
+          { value: pendingValue, tag }
         )}
         confirmText={t('Update')}
         handleConfirm={() => {
@@ -307,7 +306,6 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
 
   return (
     <>
@@ -324,8 +322,8 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
         desc={t(
-          'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          'Set weight to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
+          { value: pendingValue, tag }
         )}
         confirmText={t('Update')}
         handleConfirm={() => {

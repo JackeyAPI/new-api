@@ -153,7 +153,11 @@ func GetClaudeAuthHeader(token string) http.Header {
 }
 
 func GetResponseBody(method, url string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	req, err := http.NewRequest(method, url, nil)
+	return getBalanceBody(context.Background(), method, url, channel, headers)
+}
+
+func getBalanceBody(ctx context.Context, method, url string, channel *model.Channel, headers http.Header) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +168,9 @@ func GetResponseBody(method, url string, channel *model.Channel, headers http.He
 	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
 	if err != nil {
 		return nil, err
+	}
+	if channel.OwnerUserID > 0 {
+		client = supplierBalanceClient(ctx, client)
 	}
 	res, err := client.Do(req)
 	if err != nil {
@@ -353,11 +360,19 @@ func getDeepSeekBalanceUSD(response DeepSeekUsageResponse, usdExchangeRate float
 }
 
 func updateChannelDeepSeekBalance(channel *model.Channel) (float64, error) {
+	balance, err := queryChannelDeepSeekBalance(context.Background(), channel)
+	if err == nil {
+		channel.UpdateBalance(balance)
+	}
+	return balance, err
+}
+
+func queryChannelDeepSeekBalance(ctx context.Context, channel *model.Channel) (float64, error) {
 	url := "https://api.deepseek.com/user/balance"
 	if channel.OwnerUserID != 0 {
 		url = strings.TrimRight(channel.GetBaseURL(), "/") + "/user/balance"
 	}
-	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+	body, err := getBalanceBody(ctx, "GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
@@ -370,7 +385,6 @@ func updateChannelDeepSeekBalance(channel *model.Channel) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	channel.UpdateBalance(balance)
 	return balance, nil
 }
 
@@ -440,12 +454,20 @@ func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
 }
 
 func updateChannelSub2APIBalance(channel *model.Channel) (float64, error) {
+	balance, err := queryChannelSub2APIBalance(context.Background(), channel)
+	if err == nil {
+		channel.UpdateBalance(balance)
+	}
+	return balance, err
+}
+
+func queryChannelSub2APIBalance(ctx context.Context, channel *model.Channel) (float64, error) {
 	baseURL := channel.GetBaseURL()
 	if baseURL == "" {
 		return 0, errors.New("Sub2API channel is missing base_url")
 	}
 	url := fmt.Sprintf("%s/v1/usage", strings.TrimRight(baseURL, "/"))
-	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+	body, err := getBalanceBody(ctx, "GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
@@ -482,7 +504,6 @@ func updateChannelSub2APIBalance(channel *model.Channel) (float64, error) {
 	if subscription != nil && subscription.DailyLimitUSD == nil && subscription.WeeklyLimitUSD == nil && subscription.MonthlyLimitUSD == nil {
 		return 0, errors.New("Sub2API /v1/usage reports an unlimited subscription without a finite balance")
 	}
-	channel.UpdateBalance(*balance)
 	return *balance, nil
 }
 
@@ -490,11 +511,19 @@ func updateChannelSub2APIBalance(channel *model.Channel) (float64, error) {
 // upstream also returns its owner's quota, the smaller of the two is what the
 // key can still spend. Quota converts to USD with the upstream's quota_per_unit.
 func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
+	balance, err := queryChannelNewAPIBalance(context.Background(), channel)
+	if err == nil {
+		channel.UpdateBalance(balance)
+	}
+	return balance, err
+}
+
+func queryChannelNewAPIBalance(ctx context.Context, channel *model.Channel) (float64, error) {
 	baseURL := strings.TrimRight(channel.GetBaseURL(), "/")
 	if baseURL == "" {
 		return 0, errors.New("New API channel is missing base_url")
 	}
-	body, err := GetResponseBody("GET", baseURL+"/api/usage/token/", channel, GetAuthHeader(channel.Key))
+	body, err := getBalanceBody(ctx, "GET", baseURL+"/api/usage/token/", channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
@@ -526,7 +555,7 @@ func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
 		return 0, common.NewMessage(`The upstream key has unlimited quota. Turn on "Allow querying user quota" for this key on the upstream to see the real balance.`)
 	}
 
-	body, err = GetResponseBody("GET", baseURL+"/api/status", channel, nil)
+	body, err = getBalanceBody(ctx, "GET", baseURL+"/api/status", channel, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -542,7 +571,6 @@ func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
 		return 0, errors.New("New API /api/status response is missing quota_per_unit")
 	}
 	balance := remaining / status.Data.QuotaPerUnit
-	channel.UpdateBalance(balance)
 	return balance, nil
 }
 
@@ -688,14 +716,25 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 	default:
 		return 0, common.NewMessage("Not implemented yet")
 	}
+	balance, err := queryChannelOpenAIBalance(context.Background(), channel, baseURL, false)
+	if err == nil {
+		channel.UpdateBalance(balance)
+	}
+	return balance, err
+}
+
+func queryChannelOpenAIBalance(ctx context.Context, channel *model.Channel, baseURL string, requireAmount bool) (float64, error) {
 	url := fmt.Sprintf("%s/v1/dashboard/billing/subscription", baseURL)
 
-	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+	body, err := getBalanceBody(ctx, "GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
 	subscription := OpenAISubscriptionResponse{}
 	err = common.Unmarshal(body, &subscription)
+	if requireAmount && !hasSupplierAmount(body, "hard_limit_usd") {
+		return 0, common.NewMessage("Balance update failed")
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -706,17 +745,19 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 		startDate = now.AddDate(0, 0, -100).Format("2006-01-02")
 	}
 	url = fmt.Sprintf("%s/v1/dashboard/billing/usage?start_date=%s&end_date=%s", baseURL, startDate, endDate)
-	body, err = GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+	body, err = getBalanceBody(ctx, "GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
 	usage := OpenAIUsageResponse{}
 	err = common.Unmarshal(body, &usage)
+	if requireAmount && !hasSupplierAmount(body, "total_usage") {
+		return 0, common.NewMessage("Balance update failed")
+	}
 	if err != nil {
 		return 0, err
 	}
 	balance := subscription.HardLimitUSD - usage.TotalUsage/100
-	channel.UpdateBalance(balance)
 	return balance, nil
 }
 

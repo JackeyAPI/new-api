@@ -84,15 +84,19 @@ export function ChannelPriorityHandle(props: { id: number }) {
   )
 }
 
+export type ChannelSortField = ChannelSortBy | 'weight'
+
 export function ChannelSortControl(props: {
-  field: ChannelSortBy
+  field: ChannelSortField
+  includeWeight?: boolean
   desc: boolean
   disabled?: boolean
-  onChange: (field: ChannelSortBy, desc: boolean) => void
+  onChange: (field: ChannelSortField, desc: boolean) => void
 }) {
   const { t } = useTranslation()
   const options = [
     { value: 'priority', label: t('Priority') },
+    ...(props.includeWeight ? [{ value: 'weight', label: t('Weight') }] : []),
     { value: 'id', label: t('ID') },
     { value: 'name', label: t('Name') },
     { value: 'balance', label: t('Balance') },
@@ -105,7 +109,7 @@ export function ChannelSortControl(props: {
         value={props.field}
         disabled={props.disabled}
         onValueChange={(value) => {
-          if (value) props.onChange(value as ChannelSortBy, props.desc)
+          if (value) props.onChange(value as ChannelSortField, props.desc)
         }}
         items={options}
       >

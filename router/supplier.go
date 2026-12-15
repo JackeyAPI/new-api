@@ -42,26 +42,45 @@ func WithSupplierAPI(main http.Handler) (http.Handler, error) {
 	for _, path := range []string{"/group", "/group/"} {
 		discovery.GET(path, controller.SupplierGroups)
 	}
+	logs := discovery.Group("/log", middleware.OwnedChannelConsumptionRateLimit())
+	for _, suffix := range []string{"", "/", "/search", "/self", "/self/search"} {
+		logs.GET(suffix, controller.SupplierLogs)
+	}
+	for _, scope := range []string{"", "/self"} {
+		logs.GET(scope+"/stat", controller.SupplierLogsStat)
+		logs.GET(scope+"/export", controller.ExportSupplierLogs)
+	}
 	read := discovery.Group("/channel")
 	write := supplier.Group("/api/channel", middleware.SupplierAuth(model.SupplierWriteScope), middleware.OwnedChannelWriteBodyLimit())
 	// Do not redirect POST/PUT or risk losing Authorization on a redirect.
 	for _, suffix := range []string{"", "/"} {
 		read.GET(suffix, controller.SupplierChannels)
-		write.POST(suffix, middleware.UserCriticalRateLimit("owned-channel-create"), controller.SupplierAddChannel)
-		write.PUT(suffix, middleware.UserCriticalRateLimit("owned-channel-config"), controller.SupplierUpdateChannel)
+		write.POST(suffix, controller.SupplierAddChannel)
+		write.PUT(suffix, controller.SupplierUpdateChannel)
 	}
 	read.GET("/search", controller.SupplierChannels)
 	read.GET("/default_base_urls", controller.GetOwnedChannelDefaultBaseURLs)
 	read.GET("/models", controller.ChannelListModels)
 	read.GET("/models_enabled", controller.SupplierModels)
+	read.GET("/tag/models", controller.SupplierTagModels)
 	read.GET("/:id", controller.SupplierChannel)
+	read.GET("/test/task/:task_id", controller.SupplierGetChannelTestTask)
+	read.GET("/update_balance/task/:task_id", controller.SupplierGetChannelBalanceTask)
+	write.GET("/test", controller.SupplierTestAllChannels)
 	write.GET("/test/:id", controller.SupplierTestChannel)
-	write.POST("/multi_key/manage", middleware.UserCriticalRateLimit("owned-channel-key"), controller.SupplierMultiKey)
-	write.POST("/:id/route", middleware.UserCriticalRateLimit("owned-channel-config"), controller.SetSupplierRoute)
-	write.POST("/:id/status", middleware.UserCriticalRateLimit("owned-channel-status"), controller.SupplierChannelStatus)
-	write.POST("/status/batch", middleware.UserCriticalRateLimit("owned-channel-status"), controller.SupplierChannelStatus)
-	write.DELETE("/:id", middleware.UserCriticalRateLimit("owned-channel-delete"), controller.SupplierDeleteChannel)
-	write.POST("/batch", middleware.UserCriticalRateLimit("owned-channel-delete"), controller.SupplierDeleteChannel)
+	write.GET("/update_balance", controller.SupplierUpdateAllChannelsBalance)
+	write.GET("/update_balance/:id", controller.SupplierUpdateChannelBalance)
+	write.POST("/copy/:id", controller.SupplierCopyChannel)
+	write.PUT("/tag", controller.SupplierEditTagChannels)
+	write.POST("/tag/enabled", controller.SupplierEnableTagChannels)
+	write.POST("/tag/disabled", controller.SupplierDisableTagChannels)
+	write.POST("/batch/tag", controller.SupplierBatchSetChannelTag)
+	write.POST("/multi_key/manage", controller.SupplierMultiKey)
+	write.POST("/:id/route", controller.SetSupplierRoute)
+	write.POST("/:id/status", controller.SupplierChannelStatus)
+	write.POST("/status/batch", controller.SupplierChannelStatus)
+	write.DELETE("/:id", controller.SupplierDeleteChannel)
+	write.POST("/batch", controller.SupplierDeleteChannel)
 	write.GET("/fetch_models/:id", controller.SupplierFetchModels)
 	write.POST("/fetch_models", controller.SupplierFetchModels)
 

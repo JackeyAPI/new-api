@@ -64,10 +64,14 @@ func AuthorizedChannelTransaction(ctx context.Context, ownerID, channelID int, a
 	})
 }
 
+// OwnedChannelIDChunk limits SQL parameters per query, not IDs per operation.
+// Keep space for the owner predicate on SQLite builds with 999 variables.
+const OwnedChannelIDChunk = 500
+
 // OwnedChannelBatchTransaction checks every target under the same owner lock
 // before allowing any writes. A missing and a foreign row look identical.
 func OwnedChannelBatchTransaction(ctx context.Context, owner int, ids []int, change func(*gorm.DB, []Channel) error) error {
-	if owner <= 0 || len(ids) == 0 || len(ids) > 256 {
+	if owner <= 0 || len(ids) == 0 {
 		return gorm.ErrRecordNotFound
 	}
 	ids = slices.Clone(ids)
@@ -77,11 +81,15 @@ func OwnedChannelBatchTransaction(ctx context.Context, owner int, ids []int, cha
 	}
 	return OwnedChannelTransaction(ctx, owner, 0, func(tx *gorm.DB, _ *Channel) error {
 		var rows []Channel
-		if err := lockForUpdate(tx).Where("owner_user_id = ? AND id IN ?", owner, ids).Order("id").Find(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) != len(ids) {
-			return gorm.ErrRecordNotFound
+		for batch := range slices.Chunk(ids, OwnedChannelIDChunk) {
+			var part []Channel
+			if err := lockForUpdate(tx).Where("owner_user_id = ? AND id IN ?", owner, batch).Order("id").Find(&part).Error; err != nil {
+				return err
+			}
+			if len(part) != len(batch) {
+				return gorm.ErrRecordNotFound
+			}
+			rows = append(rows, part...)
 		}
 		return change(tx, rows)
 	})

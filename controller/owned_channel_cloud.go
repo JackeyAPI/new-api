@@ -27,8 +27,6 @@ type ownedCloudOptions struct {
 	VertexRegion          string            `json:"vertex_region,omitempty"`
 }
 
-const maxOwnedCloudCredentials = 16
-
 var (
 	ownedAzureVersion = regexp.MustCompile(`^(v1|preview|[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?)$`)
 	ownedAWSRegion    = regexp.MustCompile(`^[a-z]{2}(-[a-z0-9]{2,12}){1,3}-[1-9][0-9]?$`)
@@ -91,7 +89,7 @@ func setOwnedCloudOptions(ch *model.Channel, cfg *ownedCloudOptions) error {
 	}
 	for name, value := range values {
 		if value != "" {
-			settings[name], _ = json.Marshal(value)
+			settings[name], _ = common.Marshal(value)
 		}
 	}
 	encoded, err := common.Marshal(settings)
@@ -127,7 +125,7 @@ func validateOwnedCloudChannel(ch *model.Channel, keys []string, deriveURL bool)
 	}
 	invalid := common.NewMessage("Invalid cloud upstream configuration or credential format")
 	cfg := ownedCloudConfig(ch)
-	if cfg == nil || len(keys) == 0 || len(keys) > maxOwnedCloudCredentials {
+	if cfg == nil || len(keys) == 0 || len(keys) > maxOwnedChannelKeys {
 		return invalid
 	}
 	switch ch.Type {
@@ -211,7 +209,7 @@ func parseOwnedCredentials(channelType int, input string) ([]string, error) {
 		return parseOwnedVertexCredentials(input)
 	}
 	if channelType == constant.ChannelTypeAws {
-		return parseOwnedKeyLines(input, 8192, maxOwnedCloudCredentials)
+		return parseOwnedKeyLines(input, 8192, maxOwnedChannelKeys)
 	}
 	return parseOwnedChannelKeys(input)
 }
@@ -232,7 +230,7 @@ func ownedCredentialHint(channelType int, key string) string {
 func parseOwnedVertexCredentials(input string) ([]string, error) {
 	invalid := common.NewMessage("Invalid Vertex AI service account JSON")
 	raw := strings.TrimSpace(input)
-	if len(raw) > maxOwnedCloudCredentials*12288 {
+	if len(raw) > maxOwnedChannelKeys*12288 {
 		return nil, invalid
 	}
 	var accounts []vertex.Credentials
@@ -246,7 +244,7 @@ func parseOwnedVertexCredentials(input string) ([]string, error) {
 			return nil, invalid
 		}
 	}
-	if len(accounts) == 0 || len(accounts) > maxOwnedCloudCredentials {
+	if len(accounts) == 0 || len(accounts) > maxOwnedChannelKeys {
 		return nil, invalid
 	}
 	keys := make([]string, 0, len(accounts))

@@ -247,13 +247,13 @@ test.each([
   { type: 1, url: 'https://saved.example:8443' },
   { type: 14, url: 'https://saved.example' },
 ])(
-  'a draft change to $type / $url requires a new API Key',
+  'a change to $type / $url without a matching reuse grant requires explicit credentials',
   async ({ type, url }) => {
     const user = userEvent.setup()
     const patch = vi
       .spyOn(api, 'patch')
       .mockResolvedValue({ data: { success: true } })
-    renderDrawer(draft)
+    renderDrawer({ ...draft, can_reuse_key: type === 14 })
     await screen.findByDisplayValue(draft.base_url)
     await waitFor(() =>
       expect(screen.getByRole('textbox', { name: 'API Key' })).toBeEnabled()
@@ -269,7 +269,9 @@ test.each([
     })
     await user.click(screen.getByRole('button', { name: 'Update Channel' }))
     expect(
-      await screen.findAllByText('Changing upstream requires new credentials')
+      await screen.findAllByText(
+        'Re-enter the existing key or provide a new one for this upstream.'
+      )
     ).toHaveLength(1)
     expect(patch).not.toHaveBeenCalled()
     fireEvent.change(screen.getByRole('textbox', { name: /^API Key/ }), {
@@ -291,6 +293,253 @@ test.each([
     )
   }
 )
+
+test('a reusable same-provider key stays private during a host change and discovery waits for save', async () => {
+  const user = userEvent.setup()
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post')
+  renderDrawer({ ...draft, can_reuse_key: true })
+  await screen.findByText('••••ABCD')
+  fireEvent.change(screen.getByDisplayValue(draft.base_url), {
+    target: { value: 'https://new.example/v1' },
+  })
+  expect(screen.getByRole('textbox', { name: /^API Key/ })).toHaveValue('')
+  expect(screen.getByText(/Save the new address first/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  expect(post).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({
+        expected_base_url: draft.base_url,
+        expected_type: draft.type,
+        base_url: 'https://new.example/v1',
+      })
+    )
+  )
+  expect(patch.mock.calls[0][1]).not.toHaveProperty('keys', expect.anything())
+})
+
+test('saving an unrelated edit keeps existing write-only overrides and preserves the auto-ban flag', async () => {
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({
+    ...draft,
+    has_header_override: true,
+    has_param_override: true,
+    auto_ban: 0,
+  })
+  await screen.findByText('••••ABCD')
+  await userEvent.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  expect(screen.getByLabelText('Request Header Override')).toBeEnabled()
+  expect(screen.getByLabelText('Request Header Override')).toHaveValue('')
+  expect(screen.getByLabelText('Parameter Override')).toHaveValue('')
+  expect(
+    screen.getAllByText('Saved override hidden. Leave blank to keep it.')
+  ).toHaveLength(2)
+  expect(
+    screen.queryByRole('button', { name: 'Passthrough Template' })
+  ).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  expect(screen.getByRole('switch', { name: 'Auto Ban' })).not.toBeChecked()
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(patch).toHaveBeenCalled())
+  for (const key of ['header_override', 'param_override', 'auto_ban']) {
+    expect(patch.mock.calls[0][1]).not.toHaveProperty(key)
+  }
+})
+
+test('a saved supplier proxy is write-only and omitted when blank', async () => {
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({ ...draft, has_proxy: true })
+  await screen.findByText('••••ABCD')
+  await userEvent.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  const proxy = screen.getByLabelText('Proxy Address')
+  expect(proxy).toHaveValue('')
+  expect(proxy).toBeEnabled()
+  expect(
+    screen.getByText('Saved proxy hidden. Leave blank to keep it.')
+  ).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(patch).toHaveBeenCalled())
+  expect(patch.mock.calls[0][1]).not.toHaveProperty('proxy')
+})
+
+test('removing a saved proxy submits an explicit empty value', async () => {
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({ ...draft, has_proxy: true })
+  await screen.findByText('••••ABCD')
+  await userEvent.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  await userEvent.click(
+    screen.getByRole('switch', { name: 'Remove saved proxy' })
+  )
+  expect(screen.getByLabelText('Proxy Address')).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({ proxy: '' })
+    )
+  )
+})
+
+test.each([
+  'https://proxy.example',
+  'http://proxy.example:80',
+  'socks5://proxy.example:1080',
+])('supplier proxies require public addresses and accept %s', async (next) => {
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer(draft)
+  await screen.findByText('••••ABCD')
+  await userEvent.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  const proxy = screen.getByLabelText('Proxy Address')
+  for (const value of [
+    'http://10.1.2.3:8000',
+    'socks5h://proxy.example:1080',
+    'socks5://127.0.0.1:1080',
+  ]) {
+    fireEvent.change(proxy, { target: { value } })
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Update Channel' })
+    )
+    expect(patch).not.toHaveBeenCalled()
+    expect(proxy).toHaveAttribute('aria-invalid', 'true')
+  }
+  fireEvent.change(proxy, { target: { value: next } })
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({ proxy: next })
+    )
+  )
+})
+
+test('an owner can update the organization, code mapping, auto-ban and both override fields', async () => {
+  const user = userEvent.setup()
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({
+    ...draft,
+    auto_ban: 1,
+    openai_organization: 'org-before',
+    status_code_mapping: '{"502":"504"}',
+  })
+  await screen.findByText('••••ABCD')
+  const org = screen.getByRole('textbox', { name: 'OpenAI Organization' })
+  expect(org).toHaveValue('org-before')
+  expect(org).toBeEnabled()
+  fireEvent.change(org, { target: { value: 'org-after' } })
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  await user.click(screen.getByRole('switch', { name: 'Auto Ban' }))
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  const status = screen.getByDisplayValue('504')
+  expect(status).toBeEnabled()
+  fireEvent.change(status, { target: { value: '503' } })
+  fireEvent.input(screen.getByLabelText('Request Header Override'), {
+    target: { value: '{"X-Environment":"staging"}' },
+  })
+  fireEvent.input(screen.getByLabelText('Parameter Override'), {
+    target: { value: '{"temperature":0.4}' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({
+        auto_ban: 0,
+        openai_organization: 'org-after',
+        header_override: '{"X-Environment":"staging"}',
+        param_override: '{"temperature":0.4}',
+        status_code_mapping: expect.stringContaining('503'),
+      })
+    )
+  )
+})
+
+test('only an explicit removal clears a saved override', async () => {
+  const user = userEvent.setup()
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({ ...draft, has_header_override: true })
+  await screen.findByText('••••ABCD')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  await user.click(
+    screen.getByRole('button', { name: 'Remove saved override' })
+  )
+  expect(screen.getByLabelText('Request Header Override')).toHaveValue('{}')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({ header_override: '' })
+    )
+  )
+  expect(patch.mock.calls[0][1]).not.toHaveProperty('param_override')
+})
+
+test('a new Azure multi-key channel supports more than sixteen credentials', async () => {
+  const user = userEvent.setup()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, data: { id: 50 } } })
+  renderDrawer()
+  await user.click(screen.getByRole('option', { name: 'Azure Built-in #3' }))
+  await user.click(screen.getByRole('combobox', { name: 'Add Mode' }))
+  await user.click(await screen.findByRole('option', { name: /Multi.*Key/i }))
+  fireEvent.change(
+    screen.getByRole('textbox', { name: /^AZURE_OPENAI_ENDPOINT/ }),
+    {
+      target: { value: 'https://models.example' },
+    }
+  )
+  const keys = Array.from({ length: 17 }, (_, i) => `demo-key-${i}`).join('\n')
+  fireEvent.change(screen.getByRole('textbox', { name: /^API Key/ }), {
+    target: { value: keys },
+  })
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/owned-channel/',
+      expect.objectContaining({ type: 3, mode: 'multi_to_single', keys })
+    )
+  )
+})
+
+test('an existing Azure channel accepts a full 256-key replacement', async () => {
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({
+    ...draft,
+    type: 3,
+    cloud: { azure_version: '2025-04-01-preview' },
+  })
+  await screen.findByText('••••ABCD')
+  const keys = Array.from({ length: 256 }, (_, i) => `demo-key-${i}`).join('\n')
+  fireEvent.change(screen.getByRole('textbox', { name: /^API Key/ }), {
+    target: { value: keys },
+  })
+  await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith(
+      '/api/owned-channel/42',
+      expect.objectContaining({ keys, key_mode: 'replace' })
+    )
+  )
+})
 
 test('a production channel owner can change target settings, tag, priority and deployment mapping', async () => {
   const patch = vi
@@ -496,3 +745,80 @@ test.each(['single', 'batch', 'multi_to_single'])(
     })
   }
 )
+
+test.each(['new', 'existing'])(
+  'discovery uses the edited proxy and headers before saving a %s channel',
+  async (mode) => {
+    const user = userEvent.setup()
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { success: true, data: ['fresh-model'] } })
+    if (mode === 'new') {
+      renderDrawer()
+      await user.click(
+        screen.getByRole('option', { name: 'OpenAI Built-in #1' })
+      )
+      fireEvent.change(screen.getByRole('textbox', { name: /^Base URL/ }), {
+        target: { value: 'https://models.example' },
+      })
+      fireEvent.change(screen.getByRole('textbox', { name: /^API Key/ }), {
+        target: { value: 'draft-key' },
+      })
+    } else {
+      renderDrawer({ ...draft, has_proxy: true, has_header_override: true })
+      await screen.findByText('••••ABCD')
+    }
+    await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+    fireEvent.change(screen.getByLabelText('Proxy Address'), {
+      target: { value: 'https://public.example:8888' },
+    })
+    await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+    fireEvent.input(screen.getByLabelText('Request Header Override'), {
+      target: { value: '{"X-Env":"staging"}' },
+    })
+    await user.click(screen.getAllByRole('tab')[0])
+    await user.click(
+      screen.getByRole('button', { name: 'Fetch from Upstream' })
+    )
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/api/owned-channel/fetch_models',
+        expect.objectContaining({
+          proxy: 'https://public.example:8888',
+          header_override: '{"X-Env":"staging"}',
+        }),
+        expect.anything()
+      )
+    )
+  }
+)
+
+test('masked previews remain read-only and unchanged parameters are omitted from unrelated edits', async () => {
+  const user = userEvent.setup()
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  renderDrawer({
+    ...draft,
+    has_proxy: true,
+    proxy_display: 'https://masked.example:9999',
+    has_header_override: true,
+    header_override_names: ['X-Tenant'],
+    has_param_override: true,
+    param_override: '{"temperature":0.3}',
+  })
+  await screen.findByText('••••ABCD')
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  expect(screen.getByText(/masked\.example/)).toBeVisible()
+  expect(screen.getByLabelText('Proxy Address')).toHaveValue('')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  expect(screen.getByText(/X-Tenant/)).toBeVisible()
+  expect(screen.getByLabelText('Parameter Override')).toHaveValue(
+    '{"temperature":0.3}'
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(patch).toHaveBeenCalled())
+  for (const field of ['proxy', 'header_override', 'param_override']) {
+    expect(patch.mock.calls[0][1]).not.toHaveProperty(field)
+  }
+})

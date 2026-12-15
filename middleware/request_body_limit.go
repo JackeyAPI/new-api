@@ -54,7 +54,15 @@ func OwnedChannelWriteBodyLimit() gin.HandlerFunc {
 		if c.Request.Method == http.MethodGet || c.Request.Body == nil {
 			return
 		}
-		const limit = 1 << 20
+		limit := int64(1 << 20)
+		switch c.FullPath() {
+		case "/api/channel", "/api/channel/", "/api/owned-channel/", "/api/owned-channel/:id", "/api/owned-channel/:id/keys":
+			// 256 Vertex service accounts can take 3 MiB before JSON
+			// escaping. Keep status, tag and delete requests at 1 MiB.
+			if c.Request.Method != http.MethodDelete {
+				limit = 4 << 20
+			}
+		}
 		if c.Request.ContentLength > limit {
 			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
 			return

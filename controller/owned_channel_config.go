@@ -22,6 +22,7 @@ import (
 // and security fields never enter a persisted struct through JSON binding.
 type ownedChannelConfig struct {
 	supplierRouteInput
+	supplierOptions
 	routeDigests    map[int][32]byte
 	Name            *string                   `json:"name"`
 	Remark          *string                   `json:"remark"`
@@ -50,6 +51,9 @@ func readOwnedConfig(c *gin.Context, create bool) (ownedChannelConfig, []string,
 }
 
 func validateOwnedConfig(c *gin.Context, req ownedChannelConfig, create bool) (ownedChannelConfig, []string, error) {
+	if err := validateSupplierProxy(c.Request.Context(), req.supplierOptions); err != nil {
+		return req, nil, err
+	}
 	if create && (req.Name == nil || req.Keys == nil || req.BaseURL == nil) {
 		return req, nil, common.NewMessage("Invalid parameters")
 	}
@@ -143,6 +147,10 @@ func checkOwnedRebind(stored *model.Channel, keys []string) error {
 			return common.NewMessage("Changing upstream requires new credentials")
 		}
 	}
+	return checkRebindOverrides(stored)
+}
+
+func checkRebindOverrides(stored *model.Channel) error {
 	// These settings belong to the platform and may contain authorization headers,
 	// plugin secrets or provider-specific request data. Only the platform can
 	// explicitly remove them before a supplier redirects the channel.
@@ -249,6 +257,9 @@ func (req ownedChannelConfig) apply(channel *model.Channel, keys []string) error
 	if _, err := readOwnedAdvancedCustom(channel); err != nil {
 		return err
 	}
+	if err := req.applyOptions(channel); err != nil {
+		return err
+	}
 	if req.Keys != nil {
 		keyMode := req.KeyMode
 		if keyMode == "" {
@@ -257,6 +268,9 @@ func (req ownedChannelConfig) apply(channel *model.Channel, keys []string) error
 		if err := updateOwnedChannelKeys(channel, ownedChannelKeyRequest{Action: keyMode}, keys); err != nil {
 			return err
 		}
+	}
+	if req.Keys != nil && req.KeyMode != "append" || before.Key != channel.Key && supplierProvided(&before, supplierKeyProof, &before.Key) {
+		markSupplierValue(channel, supplierKeyProof, &channel.Key)
 	}
 	if err := validateOwnedCloudChannel(channel, channel.GetKeys(), true); err != nil {
 		return err
@@ -267,7 +281,7 @@ func (req ownedChannelConfig) apply(channel *model.Channel, keys []string) error
 			return common.NewMessage("Changing upstream requires new credentials")
 		}
 		if bindingChanged {
-			if err := checkOwnedRebind(&before, keys); err != nil {
+			if err := checkSupplierRebind(&before, channel, keys); err != nil {
 				return err
 			}
 		}
@@ -458,7 +472,7 @@ func updateSupplierConfig(c *gin.Context, stored *model.Channel, req ownedChanne
 	if assigned {
 		before := *stored
 		before.Key = candidate.Key
-		if in.Priority.set || req.Group != nil || req.Weight != nil || ownedTargetChanged(&before, &candidate) {
+		if in.Priority.set || req.Group != nil || req.Weight != nil || supplierTargetChanged(&before, &candidate) {
 			common.ApiErrorT(c, "Production channel configuration requires platform approval")
 			return
 		}
@@ -582,7 +596,7 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 		if channel.Status == common.ChannelStatusEnabled && channel.HasOwnedRouteAssignment() {
 			result.oldGroups, result.oldModels = channel.Group, channel.Models
 		}
-		prevKeys, prevInfo := channel.Key, channel.OtherInfo
+		prevInfo := channel.OtherInfo
 		prevTestModel, prevMapping := channel.TestModel, channel.ModelMapping
 		original := *channel
 		before = ownedAuditSnapshot(channel)
@@ -601,9 +615,9 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 			}
 		}
 		after := ownedAuditSnapshot(channel)
-		result.changed = prevKeys != channel.Key || prevInfo != channel.OtherInfo || !reflect.DeepEqual(before, after)
+		result.changed = supplierTargetChanged(&original, channel) || prevInfo != channel.OtherInfo || !reflect.DeepEqual(before, after)
 		if result.changed {
-			columns := []string{"name", "remark", "tag", "priority", "type", "base_url", "models", "key", "channel_info", "status", "other_info", "settings", "other"}
+			columns := []string{"name", "remark", "tag", "priority", "type", "base_url", "models", "key", "channel_info", "status", "other_info", "settings", "other", "auto_ban", "header_override", "param_override", "OpenAIOrganization", "status_code_mapping", "setting"}
 			if !equalStringPtr(prevMapping, channel.ModelMapping) {
 				columns = append(columns, "model_mapping")
 			}
@@ -686,6 +700,8 @@ func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
 		"key_count": len(keys), "keys": hints, "strategy": channel.ChannelInfo.MultiKeyMode,
 		"test_model": channel.TestModel, "model_mapping": channel.ModelMapping,
 		"advanced_custom": routes, "cloud": ownedCloudConfig(channel),
+		"has_header_override": nonemptyOverride(channel.HeaderOverride), "has_param_override": nonemptyOverride(channel.ParamOverride),
+		"has_proxy": supplierProxy(channel) != "", "auto_ban": channel.GetAutoBan(),
 	}
 }
 
@@ -763,7 +779,12 @@ func updatePlatformOwnedChannel(c *gin.Context, patch *PatchChannel, original *m
 		}
 		if ownedTargetChanged(stored, &current) || stored.Group != current.Group || stored.GetWeight() != current.GetWeight() || stored.GetPriority() != current.GetPriority() {
 			info := stored.GetOtherInfo()
-			if model.CancelChannelAutomation(info) {
+			changed := model.CancelChannelAutomation(info)
+			if stored.Key != current.Key && info[supplierKeyProof] != nil {
+				delete(info, supplierKeyProof)
+				changed = true
+			}
+			if changed {
 				current.SetOtherInfo(info)
 				columns = append(columns, "other_info")
 			}
@@ -806,6 +827,10 @@ func needsOwnedAdmission(before, after *model.Channel) bool {
 		return true
 	}
 	return (before.OwnedApprovedAt > 0 || after.HasOwnedRouteAssignment()) && ownedTargetChanged(before, after)
+}
+
+func supplierTargetChanged(before, after *model.Channel) bool {
+	return ownedTargetChanged(before, after) || !equalStringPtr(before.StatusCodeMapping, after.StatusCodeMapping) || !reflect.DeepEqual(before.AutoBan, after.AutoBan)
 }
 
 func ownedTargetChanged(before, after *model.Channel) bool {

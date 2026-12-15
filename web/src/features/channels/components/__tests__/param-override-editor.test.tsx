@@ -353,3 +353,40 @@ test('prune-object conditions offer Regex and preserve literal and empty pattern
     ],
   })
 })
+
+test.each([true, false])(
+  'visual presets reflect channel ownership (owned=%s)',
+  async (owned) => {
+    const user = userEvent.setup()
+    render(
+      <ParamOverrideEditorDialog
+        open
+        owned={owned}
+        value={JSON.stringify({
+          operations: [{ mode: 'set', path: 'temperature', value: 0.2 }],
+        })}
+        onOpenChange={vi.fn()}
+        onSave={vi.fn()}
+      />
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Visual' })).toHaveFocus()
+    )
+    await user.click(screen.getByDisplayValue('New Format Template'))
+    expect(
+      screen.getByRole('option', { name: 'Legacy Format Template' })
+    ).toBeVisible()
+    expect(
+      Boolean(
+        screen.queryByRole('option', { name: 'Codex CLI Header Passthrough' })
+      )
+    ).toBe(!owned)
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByDisplayValue('Set Field'))
+    expect(screen.getByRole('option', { name: 'Move Field' })).toBeVisible()
+    expect(
+      Boolean(screen.queryByRole('option', { name: 'Set Request Header' }))
+    ).toBe(!owned)
+    if (owned) expect(screen.getAllByRole('option')).toHaveLength(4)
+  }
+)

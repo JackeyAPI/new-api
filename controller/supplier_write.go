@@ -22,6 +22,7 @@ import (
 // platform defaults without ever granting access to those columns.
 type supplierChannelInput struct {
 	supplierRouteInput
+	supplierOptions
 	ID           int                   `json:"id"`
 	Type         *int                  `json:"type"`
 	Tag          *string               `json:"tag"`
@@ -39,11 +40,11 @@ type supplierChannelInput struct {
 }
 
 // Map "other" and "settings" into the existing allowlist. Never copy raw
-// settings, channel_info, headers, overrides, credentials or plugins to a row.
+// settings or channel_info. Advanced fields have their own typed validators.
 func (in supplierChannelInput) config(c *gin.Context, stored *model.Channel, mode string) (ownedChannelConfig, []string, error) {
 	create := stored == nil
 	invalid := common.NewMessage("Invalid parameters")
-	req := ownedChannelConfig{supplierRouteInput: in.supplierRouteInput, Tag: in.Tag, TestModel: in.TestModel, ModelMapping: in.ModelMapping, Name: in.Name, Remark: in.Remark, Type: in.Type, Models: in.Models, BaseURL: in.BaseURL, Mode: mode}
+	req := ownedChannelConfig{supplierOptions: in.supplierOptions, supplierRouteInput: in.supplierRouteInput, Tag: in.Tag, TestModel: in.TestModel, ModelMapping: in.ModelMapping, Name: in.Name, Remark: in.Remark, Type: in.Type, Models: in.Models, BaseURL: in.BaseURL, Mode: mode}
 	if strings.TrimSpace(in.Key) != "" {
 		req.Keys = &in.Key
 		if !create {
@@ -321,7 +322,7 @@ func SupplierUpdateChannel(c *gin.Context) {
 		return
 	}
 	if input.Weight == nil && input.Group == nil && !input.Priority.set && input.Status == nil && input.Tag == nil && input.Name == nil && input.Remark == nil && input.Type == nil && input.BaseURL == nil && input.Models == nil &&
-		req.Cloud == nil && req.AdvancedCustom == nil && req.Keys == nil && req.KeyStrategy == "" && input.TestModel == nil && input.ModelMapping == nil {
+		req.Cloud == nil && req.AdvancedCustom == nil && req.Keys == nil && req.KeyStrategy == "" && input.TestModel == nil && input.ModelMapping == nil && input.supplierOptions == (supplierOptions{}) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}

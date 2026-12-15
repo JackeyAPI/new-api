@@ -2,6 +2,10 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,7 +79,7 @@ func supplierWriteResult(t *testing.T, rec *httptest.ResponseRecorder, success b
 func TestSupplierWriteBatch(t *testing.T) {
 	db := supplierWriteDB(t)
 	t.Setenv("OWNED_CHANNEL_LIMIT", "3")
-	const batch = `{"mode":"batch","channel":{"type":3,"name":"Azure","base_url":"https://1.1.1.1","other":"2025-04-01-preview","settings":"{\"azure_responses_version\":\"v1\",\"unknown\":\"secret-option\"}","key":"secret-A\n\nsecret-B\nsecret-A","models":"gpt-5.2","owner_user_id":1721,"group":"private","status":1,"weight":999,"priority":0,"owned_approved_at":100,"model_mapping":"{}","header_override":"secret-header","setting":"secret-settings","param_override":"secret-param","tag":"tag1","channel_info":{"is_multi_key":true}}}`
+	const batch = `{"mode":"batch","channel":{"type":3,"name":"Azure","base_url":"https://1.1.1.1","other":"2025-04-01-preview","settings":"{\"azure_responses_version\":\"v1\",\"unknown\":\"secret-option\"}","key":"secret-A\n\nsecret-B\nsecret-A","models":"gpt-5.2","owner_user_id":1721,"group":"private","status":1,"weight":999,"priority":0,"owned_approved_at":100,"model_mapping":"{}","tag":"tag1","channel_info":{"is_multi_key":true}}}`
 	ctx := t.Context()
 	var replies [2]*httptest.ResponseRecorder
 	var wg sync.WaitGroup
@@ -180,7 +184,8 @@ func TestSupplierWriteApproved(t *testing.T) {
 	rec := supplierRequest(ctx, 1721, http.MethodPut, update(`"name":"stolen","key":"secret-other"`))
 	require.Equal(t, http.StatusNotFound, rec.Code)
 	supplierWriteResult(t, rec, false)
-	put(`"base_url":"https://8.8.8.8"`, false)
+	put(`"base_url":"https://8.8.8.8"`, true)
+	assert.Equal(t, "secret-original", row().Key)
 	put(`"base_url":"https://1.1.1.1/another"`, true)
 	put(`"name":"pending","status":2,"group":"private","weight":500,"priority":1`, true)
 	ch := row()
@@ -196,7 +201,7 @@ func TestSupplierWriteApproved(t *testing.T) {
 		put(bad, false)
 	}
 	assert.Equal(t, "secret-original", row().Key)
-	res := put(`"key":"secret-next","key_mode":"append","name":"renamed","models":"gpt-5.2","type":1,"owner_user_id":1721,"header_override":"secret-header"`, true)
+	res := put(`"key":"secret-next","key_mode":"append","name":"renamed","models":"gpt-5.2","type":1,"owner_user_id":1721`, true)
 	assert.Equal(t, r.Data.ID, res.Data.ID)
 	assert.Equal(t, common.ChannelStatusEnabled, res.Data.Status)
 	ch = row()
@@ -562,4 +567,133 @@ func TestSupplierMultiKey(t *testing.T) {
 	assert.Equal(t, ch.GetPriority(), active.GetPriority())
 	assert.Equal(t, ch.GetWeight(), active.GetWeight())
 	assert.Equal(t, ch.OwnerUserID, active.OwnerUserID)
+}
+
+func TestSupplierCloudCredentialBatches(t *testing.T) {
+	db := supplierWriteDB(t)
+	ctx := service.WithOwnedChannelTestDNS(t.Context(), ownedFixtureDNS{})
+	for _, tc := range []struct {
+		kind                                int
+		name, base, suffix, other, settings string
+	}{
+		{constant.ChannelTypeAzure, "azure", "https://1.1.1.1", "", "2025-04-01-preview", ""},
+		{constant.ChannelTypeAws, "bedrock", "", "|us-east-1", "", `{"aws_key_type":"api_key","aws_api_type":"invoke_model"}`},
+		{constant.ChannelTypeVertexAi, "vertex", "", "", "global", `{"vertex_key_type":"api_key","vertex_project_id":"demo-project"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := make([]string, 257)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("secret-%d%s", i, tc.suffix)
+			}
+			send := func(mode string, n int, ok bool) supplierWriteReply {
+				t.Helper()
+				in := gin.H{"name": tc.name, "type": tc.kind, "models": "demo", "key": strings.Join(keys[:n], "\n"), "base_url": tc.base, "other": tc.other, "settings": tc.settings}
+				body, err := common.Marshal(gin.H{"mode": mode, "channel": in})
+				require.NoError(t, err)
+				return supplierWriteResult(t, supplierRequest(ctx, 1720, http.MethodPost, string(body)), ok)
+			}
+			split := send("batch", 20, true)
+			require.Len(t, split.Data.IDs, 20)
+			id := send("multi_to_single", 256, true).Data.ID
+			var stored model.Channel
+			require.NoError(t, db.Take(&stored, id).Error)
+			assert.Equal(t, keys[:256], stored.GetKeys())
+			send("multi_to_single", 257, false)
+		})
+	}
+	t.Run("vertex-service-accounts", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKCS8PrivateKey(key)
+		require.NoError(t, err)
+		privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+		accounts := make([]gin.H, 17)
+		for i := range accounts {
+			accounts[i] = gin.H{
+				"project_id": "demo-project", "client_email": "fixture@demo-project.iam.gserviceaccount.com",
+				"private_key": privateKey, "private_key_id": fmt.Sprintf("demo-%d", i),
+			}
+		}
+		raw, err := common.Marshal(accounts)
+		require.NoError(t, err)
+		body, err := common.Marshal(gin.H{"mode": "batch", "channel": gin.H{
+			"type": constant.ChannelTypeVertexAi, "name": "vertex", "models": "demo", "other": "global",
+			"settings": `{"vertex_key_type":"json"}`, "key": string(raw),
+		}})
+		require.NoError(t, err)
+		w := supplierRequest(ctx, 1720, http.MethodPost, string(body))
+		require.NotContains(t, w.Body.String(), "BEGIN PRIVATE KEY")
+		require.Len(t, supplierWriteResult(t, w, true).Data.IDs, len(accounts))
+	})
+}
+
+func TestSupplierTagIsolation(t *testing.T) {
+	db, user := setupSupplierDirect(t)
+	call := func(h gin.HandlerFunc, body string) *httptest.ResponseRecorder {
+		return supplierSessionCall(t.Context(), user, common.RoleChannelAdminUser, h, http.MethodPost, 0, body, "")
+	}
+	id := supplierWriteResult(t, call(SupplierAddChannel, supplierAstraBody), true).Data.ID
+	foreign := model.Channel{OwnerUserID: 1721, Name: "Other", Key: "foreign-test", Status: common.ChannelStatusEnabled, Tag: new("same")}
+	require.NoError(t, db.Create(&foreign).Error)
+	read := func(id int) *model.Channel {
+		var ch model.Channel
+		require.NoError(t, db.Take(&ch, id).Error)
+		return &ch
+	}
+	tag := func(value string) string { return fmt.Sprintf(`{"ids":[%d],"tag":%s}`, id, value) }
+	require.Equal(t, 404, call(SupplierBatchSetChannelTag, fmt.Sprintf(`{"ids":[%d,%d],"tag":"same"}`, id, foreign.Id)).Code)
+	require.Empty(t, read(id).GetTag())
+	require.Contains(t, call(SupplierBatchSetChannelTag, tag(`"bad\nlabel"`)).Body.String(), `"success":false`)
+	require.Contains(t, call(SupplierBatchSetChannelTag, tag(`"  same  "`)).Body.String(), `"data":1`)
+	require.Equal(t, "same", read(id).GetTag())
+	var ability model.Ability
+	require.NoError(t, db.Where("channel_id = ?", id).Take(&ability).Error)
+	require.NotNil(t, ability.Tag)
+	assert.Equal(t, "same", *ability.Tag)
+	require.Contains(t, call(SupplierDisableTagChannels, `{"tag":"  "}`).Body.String(), `"success":false`)
+	require.Contains(t, call(SupplierDisableTagChannels, `{"tag":"same","status":1}`).Body.String(), `"success":true`)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, read(id).Status)
+	assert.Equal(t, common.ChannelStatusEnabled, read(foreign.Id).Status)
+	require.Contains(t, call(SupplierEnableTagChannels, `{"tag":"same"}`).Body.String(), `"success":true`)
+	assert.Equal(t, common.ChannelStatusEnabled, read(id).Status)
+	_, err := model.SetPlatformChannelStatuses([]int{id}, common.ChannelStatusManuallyDisabled, "manual operation")
+	require.NoError(t, err)
+	require.Contains(t, call(SupplierEnableTagChannels, `{"tag":"same"}`).Body.String(), `"code":"platform_blocked"`)
+	require.Contains(t, call(SupplierBatchSetChannelTag, tag("null")).Body.String(), `"success":true`)
+	held := read(id)
+	assert.True(t, held.PlatformBlocked)
+	assert.Nil(t, held.Tag)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, held.Status)
+	assert.Equal(t, "same", read(foreign.Id).GetTag())
+}
+
+func TestSupplierLargeBatchAtomicity(t *testing.T) {
+	db, user := setupSupplierDirect(t)
+	// Force a second SQL batch and verify a foreign final ID rolls back all prior IDs.
+	rows := make([]model.Channel, 502)
+	for i := range rows {
+		rows[i] = model.Channel{OwnerUserID: user.UserID, Status: common.ChannelStatusEnabled, Type: 1, Name: "fixture", Key: "sample", Models: "demo"}
+	}
+	rows[len(rows)-1].OwnerUserID = 1721
+	require.NoError(t, db.CreateInBatches(rows, 15).Error)
+	var ids []int
+	require.NoError(t, db.Model(&model.Channel{}).Order("id").Pluck("id", &ids).Error)
+	require.Len(t, ids, len(rows))
+	call := func(handler gin.HandlerFunc, ids []int) *httptest.ResponseRecorder {
+		body, err := common.Marshal(ChannelStatusBatchRequest{Ids: ids, Status: common.ChannelStatusManuallyDisabled})
+		require.NoError(t, err)
+		return supplierSessionCall(t.Context(), user, common.RoleChannelAdminUser, handler, http.MethodPost, 0, string(body), "")
+	}
+	require.Equal(t, 404, call(SupplierChannelStatus, ids).Code)
+	var n int64
+	require.NoError(t, db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Count(&n).Error)
+	require.EqualValues(t, len(rows), n)
+	owned := ids[:len(ids)-1]
+	require.Contains(t, call(SupplierChannelStatus, owned).Body.String(), `"data":501`)
+	require.Equal(t, 404, call(SupplierDeleteChannel, ids).Code)
+	require.Contains(t, call(SupplierDeleteChannel, owned).Body.String(), `"data":501`)
+	require.NoError(t, db.Model(&model.Channel{}).Where("owner_user_id = ?", user.UserID).Count(&n).Error)
+	assert.Zero(t, n)
+	require.NoError(t, db.Model(&model.Channel{}).Where("owner_user_id = ?", 1721).Count(&n).Error)
+	assert.EqualValues(t, 1, n)
 }

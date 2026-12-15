@@ -402,6 +402,9 @@ test('an approved channel can be deleted even during a platform hold after confi
   await userEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }))
   const dialog = within(await screen.findByRole('alertdialog'))
   expect(remove).not.toHaveBeenCalled()
+  expect(
+    dialog.getByText(/no longer see this channel’s past usage/)
+  ).toBeVisible()
   await userEvent.click(dialog.getByRole('button', { name: 'Delete' }))
   await waitFor(() =>
     expect(remove).toHaveBeenCalledWith('/api/owned-channel/27')
@@ -819,7 +822,7 @@ test('draft requires explicit group selection and reports an unpriced model with
   ).toBeVisible()
   expect(post).not.toHaveBeenCalled()
   await user.click(dialog.getByPlaceholderText('Authorized groups'))
-  await user.click(await screen.findByText('test'))
+  await user.click(await screen.findByRole('option', { name: 'test' }))
   await user.keyboard('{Escape}')
   await user.click(dialog.getByRole('button', { name: 'Launch channel' }))
   await waitFor(() =>
@@ -951,4 +954,215 @@ test('an unavailable preview does not perform or prevent the actual weight chang
       status: 1,
     })
   )
+})
+
+test('exact tag and authorized group filters reset the page and remain clearable after an empty result', async () => {
+  const user = userEvent.setup()
+  const get = vi.spyOn(api, 'get').mockImplementation(async (path, config) => {
+    if (path === '/api/owned-channel/grant') {
+      return { data: { success: true, data: grant } }
+    }
+    if ((config?.params as { tag?: string } | undefined)?.tag) return page([])
+    return page([active], 21)
+  })
+  renderChannels()
+  const group = await screen.findByRole('combobox', {
+    name: 'Filter by exact group...',
+  })
+  await user.selectOptions(
+    group,
+    await screen.findByRole('option', { name: 'sku' })
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Go to next page' })
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/owned-channel/', {
+      params: { p: 2, page_size: 20, group: 'sku' },
+    })
+  )
+  const tag = screen.getByRole('textbox', { name: 'Filter by exact tag...' })
+  await user.type(tag, ' Live%_! ')
+  expect(await screen.findByText('No Channels Found')).toBeVisible()
+  expect(get).toHaveBeenCalledWith('/api/owned-channel/', {
+    params: { p: 1, page_size: 20, group: 'sku', tag: 'Live%_!' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Reset' }))
+  expect(await screen.findByText(active.name)).toBeVisible()
+  expect(tag).toHaveValue('')
+  expect(group).toHaveValue('')
+})
+
+test('sorting by weight resets pagination and switching direction preserves the sort field', async () => {
+  const user = userEvent.setup()
+  const get = vi.spyOn(api, 'get').mockResolvedValue(page([channel], 21))
+  renderChannels()
+  await user.click(
+    await screen.findByRole('button', { name: 'Go to next page' })
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/owned-channel/', {
+      params: { p: 2, page_size: 20 },
+    })
+  )
+  const by = screen.getByRole('combobox', { name: 'Sort channels by' })
+  expect(by).toHaveTextContent('ID')
+  await user.click(by)
+  await user.click(await screen.findByRole('option', { name: 'Weight' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/owned-channel/', {
+      params: { p: 1, page_size: 20, sort_by: 'weight', sort_order: 'desc' },
+    })
+  )
+  screen.getByRole('button', { name: 'Descending' }).focus()
+  await user.keyboard('{Enter}')
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/owned-channel/', {
+      params: { p: 1, page_size: 20, sort_by: 'weight', sort_order: 'asc' },
+    })
+  )
+  expect(screen.getByRole('button', { name: 'Ascending' })).toBeEnabled()
+})
+
+test('the channel list distinguishes unqueried balances and untested latency from measured values', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page([
+      {
+        ...channel,
+        type: 3,
+        balance: 0,
+        balance_updated_time: 0,
+        test_time: 0,
+        response_time: 0,
+      },
+      {
+        ...channel,
+        id: 28,
+        name: 'Measured',
+        balance: 12.34,
+        balance_updated_time: 1750000100,
+        response_time: 876,
+        test_time: 1750000000,
+      },
+    ])
+  )
+  renderChannels()
+  expect(await screen.findByText('Balance · —')).toBeVisible()
+  expect(screen.getByText('Response · —')).toBeVisible()
+  expect(screen.getByText('Last Tested · —')).toBeVisible()
+  expect(screen.getByText(/Balance · .*12.34/)).toBeVisible()
+  expect(screen.getByText(/Response · .*876 ms/)).toBeVisible()
+  expect(
+    screen.getByRole('combobox', { name: 'Filter by exact group...' })
+  ).toBeDisabled()
+})
+
+test('supplier batch tests distinguish skipped and incomplete models from upstream failures', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page([{ ...channel, models: 'ready,limited,partial,queued' }])
+  )
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: [
+        {
+          model: 'ready',
+          time: 0.01,
+          total: 2,
+          succeeded: 2,
+          failed: 0,
+          skipped: 0,
+        },
+        {
+          model: 'limited',
+          time: 0.03,
+          error: 'HTTP 429',
+          error_code: 'rate_limit',
+          total: 2,
+          succeeded: 1,
+          failed: 1,
+          skipped: 0,
+        },
+        {
+          model: 'partial',
+          time: 0.02,
+          error: 'timeout',
+          error_code: 'batch_timeout',
+          total: 2,
+          succeeded: 1,
+          failed: 0,
+          skipped: 1,
+        },
+        {
+          model: 'queued',
+          time: 0,
+          error: 'busy',
+          error_code: 'busy',
+          total: 2,
+          succeeded: 0,
+          failed: 0,
+          skipped: 2,
+        },
+      ],
+    },
+  })
+  const warning = vi.spyOn(toast, 'warning')
+  renderChannels()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Open menu' })
+  )
+  await userEvent.click(
+    await screen.findByRole('menuitem', { name: 'Test Connection' })
+  )
+  const dialog = within(
+    await screen.findByRole('dialog', { name: /Test Channel Connection/ })
+  )
+  await userEvent.click(
+    dialog.getByRole('button', { name: 'Test all 4 models' })
+  )
+  expect(await dialog.findByText('Incomplete')).toBeVisible()
+  expect(dialog.getByText('Skipped')).toBeVisible()
+  expect(dialog.getByText('Failed')).toBeVisible()
+  expect(dialog.getByText('Upstream rate limit')).toBeVisible()
+  expect(dialog.getByText('1 succeeded, 0 failed, 1 skipped')).toBeVisible()
+  expect(
+    dialog.getByText('Connectivity tests are busy; try again shortly')
+  ).toBeVisible()
+  expect(
+    dialog.getByRole('button', { name: 'Select successful models (1)' })
+  ).toBeEnabled()
+  expect(warning).toHaveBeenCalledWith('1 succeeded, 1 failed, 2 incomplete')
+})
+
+test('a partially checked quick test warns with the remaining count and budget reason', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: [
+        {
+          model: channel.models,
+          time: 0.1,
+          error_code: 'budget_exhausted',
+          total: 3,
+          succeeded: 2,
+          failed: 0,
+          skipped: 1,
+        },
+      ],
+    },
+  })
+  const warning = vi.spyOn(toast, 'warning')
+  const success = vi.spyOn(toast, 'success')
+  renderChannels()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Test Connection' })
+  )
+  await waitFor(() =>
+    expect(warning).toHaveBeenCalledWith(
+      'Connectivity test request limit reached; use a smaller batch or retry in one minute',
+      { description: '2 succeeded, 0 failed, 1 skipped' }
+    )
+  )
+  expect(success).not.toHaveBeenCalled()
 })

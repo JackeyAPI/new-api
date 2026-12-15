@@ -33,16 +33,24 @@ func supplierChannelView(ch *model.Channel, grant ...model.SupplierGrant) gin.H 
 	if ch.TestModel != nil && slices.Contains(ch.GetModels(), *ch.TestModel) {
 		testModel = ch.TestModel
 	}
-	return gin.H{
+	result := gin.H{
 		"id": ch.Id, "name": ch.Name, "type": ch.Type, "base_url": view.BaseURL,
 		"models": ch.Models, "status": ch.Status, "remark": ch.Remark, "key": "",
 		"tag": ch.GetTag(), "model_mapping": mapping, "test_model": testModel,
 		"created_time": ch.CreatedTime, "response_time": ch.ResponseTime, "test_time": ch.TestTime,
+		"can_reuse_key": view.CanReuseKey, "has_header_override": view.HasHeaderOverride, "has_param_override": view.HasParamOverride, "has_proxy": view.HasProxy,
+		"proxy_display": view.ProxyDisplay, "header_override_names": view.HeaderOverrideNames,
+		"auto_ban": view.AutoBan, "openai_organization": view.OpenAIOrganization, "status_code_mapping": view.StatusCodeMapping,
+		"balance": ch.Balance, "balance_updated_time": ch.BalanceUpdatedTime,
 		"other": clean.Other, "settings": clean.OtherSettings, "channel_info": info,
 		"group": view.Group, "priority": view.Priority, "weight": view.Weight,
 		"protected_until": view.ProtectedUntil, "multi_key": view.MultiKey, "automation_state": view.AutomationState, "automation_reason": view.AutomationReason,
 		"cooldown_until": view.CooldownUntil, "share_alert_at": view.ShareAlertAt, "service_state": view.ServiceState, "platform_blocked": view.PlatformBlocked,
 	}
+	if view.ParamOverride != "" {
+		result["param_override"] = view.ParamOverride
+	}
+	return result
 }
 
 func supplierRows(c *gin.Context) *gorm.DB {
@@ -74,63 +82,17 @@ func SupplierChannel(c *gin.Context) {
 	}
 }
 
-// Filtering, pagination, totals and type counts must use the same owner fence.
-// Platform group, tag, balance, weight and priority are not searchable.
 func SupplierChannels(c *gin.Context) {
-	page := ownedChannelPage(c)
-	query := applyChannelStatusFilter(supplierRows(c), parseStatusFilter(c.Query("status")))
-	escape := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
-	if term := strings.TrimSpace(c.Query("keyword")); term != "" {
-		pattern := "%" + escape.Replace(term) + "%"
-		if id, err := strconv.Atoi(term); err == nil && id > 0 {
-			query = query.Where("(id = ? OR name LIKE ? ESCAPE '!' OR base_url LIKE ? ESCAPE '!')", id, pattern, pattern)
-		} else {
-			query = query.Where("(name LIKE ? ESCAPE '!' OR base_url LIKE ? ESCAPE '!')", pattern, pattern)
-		}
-	}
-	if term := strings.TrimSpace(c.Query("model")); term != "" {
-		query = query.Where("models LIKE ? ESCAPE '!'", "%"+escape.Replace(term)+"%")
-	}
-	var counts []struct {
-		Type  int
-		Total int64
-	}
-	if err := query.Session(&gorm.Session{}).Select("type, count(*) AS total").Group("type").Scan(&counts).Error; err != nil {
-		common.ApiErrorT(c, "Failed to load channel")
+	page, ok := listOwnedChannels(c, true)
+	if !ok {
 		return
 	}
-	typeCounts := make(map[int]int64)
-	filter, err := strconv.Atoi(c.Query("type"))
-	if err != nil {
-		filter = -1
+	items := make([]gin.H, 0, len(page.rows))
+	for i := range page.rows {
+		items = append(items, supplierChannelView(&page.rows[i], page.grant))
 	}
-	var total int64
-	for _, row := range counts {
-		typeCounts[row.Type] = row.Total
-		if filter < 0 || row.Type == filter {
-			total += row.Total
-		}
-	}
-	if filter >= 0 {
-		query = query.Where("type = ?", filter)
-	}
-	sortColumn := c.Query("sort_by")
-	if !slices.Contains([]string{"id", "name", "response_time", "test_time"}, sortColumn) {
-		sortColumn = "id"
-	}
-	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
-	order := model.NewChannelSortOptions(sortColumn, c.Query("sort_order"), idSort)
-	var rows []model.Channel
-	if err := order.Apply(query).Omit("key").Limit(page.GetPageSize()).Offset(page.GetStartIdx()).Find(&rows).Error; err != nil {
-		common.ApiErrorT(c, "Failed to load channel")
-		return
-	}
-	items := make([]gin.H, 0, len(rows))
-	grant := supplierReadGrant(c)
-	for i := range rows {
-		items = append(items, supplierChannelView(&rows[i], grant))
-	}
-	common.ApiSuccess(c, gin.H{"total": total, "page": page.GetPage(), "page_size": page.GetPageSize(), "type_counts": typeCounts, "items": items})
+	page.SetItems(items)
+	common.ApiSuccess(c, page)
 }
 
 func SupplierModels(c *gin.Context) {
@@ -178,13 +140,22 @@ func SupplierTestChannel(c *gin.Context) {
 	if !middleware.AllowOwnedChannelProbe(c) {
 		return
 	}
-	probes, err := probeOwnedChannelEndpoints(c.Request.Context(), ch, nil, []string{name}, endpoint, stream)
+	probes, err := probeOwnedChannelEndpoints(c.Request.Context(), ch, nil, []string{name}, endpoint, stream, ownedProbeManual)
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
 	}
 	result := probes[0]
-	resp := gin.H{"success": result.Error == "", "message": result.Error, "time": result.Time}
+	resp := gin.H{
+		"success": result.Error == "", "message": result.Error, "time": result.Time,
+		"total": result.Total, "succeeded": result.Succeeded, "failed": result.Failed, "skipped": result.Skipped,
+	}
+	if result.ErrorCode != "" {
+		resp["error_code"] = result.ErrorCode
+	}
+	if result.SkippedReason != "" {
+		resp["skipped_reason"] = result.SkippedReason
+	}
 	if strict && result.Error == "" {
 		resp["completed"] = true
 	}
@@ -239,12 +210,16 @@ func SupplierFetchModels(c *gin.Context) {
 		}
 		preview.ChannelID, preview.Type, preview.BaseURL = ch.Id, ch.Type, ch.GetBaseURL()
 	} else {
-		var req fetchModelsRequest
-		if common.DecodeJsonBody(c.Request.Body, &req) != nil || req.ChannelID < 0 || req.TaskPluginKey != "" || nonemptyOverride(req.HeaderOverride) || nonemptyOverride(req.Proxy) {
+		var req struct {
+			fetchModelsRequest
+			Setting *string `json:"setting"`
+		}
+		if common.DecodeJsonBody(c.Request.Body, &req) != nil || req.ChannelID < 0 || req.TaskPluginKey != "" {
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
 		preview.ChannelID, preview.Type, preview.Key = req.ChannelID, req.Type, req.Key
+		preview.Proxy, preview.Setting, preview.HeaderOverride = req.Proxy, req.Setting, req.HeaderOverride
 		if req.BaseURL != nil {
 			preview.BaseURL = *req.BaseURL
 		}

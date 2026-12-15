@@ -154,6 +154,9 @@ func UpdateOwnedChannelKeys(c *gin.Context) {
 			return err
 		}
 		if len(submitted) > 0 {
+			if request.Action == "replace" {
+				markSupplierValue(channel, supplierKeyProof, &channel.Key)
+			}
 			if err := validateOwnedCloudChannel(channel, channel.GetKeys(), false); err != nil {
 				return err
 			}
@@ -191,11 +194,7 @@ func updateOwnedChannelKeys(channel *model.Channel, request ownedChannelKeyReque
 				}
 			}
 		}
-		limit := maxOwnedChannelKeys
-		if isOwnedCloudChannel(channel.Type) {
-			limit = maxOwnedCloudCredentials
-		}
-		if len(next) > limit {
+		if len(next) > maxOwnedChannelKeys {
 			return common.NewMessage("Invalid parameters")
 		}
 		setOwnedChannelKeys(channel, keys, next)

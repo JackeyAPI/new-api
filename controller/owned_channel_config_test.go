@@ -107,8 +107,10 @@ func TestOwnedChannelConfigAndAudit(t *testing.T) {
 	assert.Contains(t, ownedConfigRequest(router, "GET", "/?name=%25one", 21, "").Body.String(), "owner%one")
 	assert.NotContains(t, ownedConfigRequest(router, "GET", "/?name=%25one", 22, "").Body.String(), "owner%one")
 	assert.Equal(t, 404, ownedConfigRequest(router, "PATCH", path, 22, `{"name":"not yours"}`).Code)
+	// An unproven legacy key cannot be redirected; retyping the key constitutes a replacement.
+	require.NoError(t, db.Model(&channel).UpdateColumn("other_info", "{}").Error)
 	assert.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"base_url":"https://8.8.8.8"}`).Body.String(), `"success":false`)
-	assert.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"base_url":"https://8.8.8.8","type":1,"keys":"private-sentinel-key"}`).Body.String(), `"success":false`)
+	assert.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, `{"base_url":"https://8.8.8.8","type":1,"keys":"private-sentinel-key","key_mode":"append"}`).Body.String(), `"success":false`)
 	require.NoError(t, db.Model(&channel).UpdateColumn("header_override", `{"Authorization":"platform-private"}`).Error)
 	change := `{"base_url":"https://8.8.8.8","type":1,"keys":"replacement-secret-key","models":"gamma","name":"new"}`
 	assert.Contains(t, ownedConfigRequest(router, "PATCH", path, 21, change).Body.String(), `"success":false`)

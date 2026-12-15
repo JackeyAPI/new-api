@@ -51,7 +51,7 @@ func ownedTargets(ctx context.Context, resolver ssrfResolver, host string) ([]ne
 		return nil, errors.New("owned channel upstream has no addresses")
 	}
 	for _, address := range addresses {
-		if address.Zone != "" || !address.IP.IsGlobalUnicast() || !ownedPublicNetwork.IsIPAccessAllowed(address.IP) {
+		if address.Zone != "" || !IsOwnedPublicIP(address.IP) {
 			return nil, errors.New("owned channel upstream requires a public IP address")
 		}
 	}
@@ -69,6 +69,36 @@ func ValidateOwnedChannelBaseURL(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
+	return validateOwnedPublicHost(ctx, host)
+}
+
+// IsOwnedPublicIP applies the same restrictions to both hops of a supplier
+// connection, independent of the platform's configurable fetch policy.
+func IsOwnedPublicIP(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && ownedPublicNetwork.IsIPAccessAllowed(ip)
+}
+
+// ValidateOwnedChannelProxy checks a new proxy configuration. Do not include
+// the original URL in errors since it may contain credentials.
+func ValidateOwnedChannelProxy(ctx context.Context, raw string) error {
+	p, err := common.ParseProxyURLStrict(raw)
+	if err != nil || p == nil {
+		return err
+	}
+	if err = validateOwnedProxyAuthority(p); err != nil {
+		return err
+	}
+	return validateOwnedPublicHost(ctx, p.Hostname())
+}
+
+func validateOwnedProxyAuthority(p *url.URL) error {
+	// The shared URL parser validates scheme and port. Also reject zones,
+	// opaque URLs and malformed authorities before resolving a hostname.
+	_, err := common.OwnedChannelAuthority(&url.URL{Scheme: p.Scheme, Host: p.Host, Opaque: p.Opaque}, p.Scheme)
+	return err
+}
+
+func validateOwnedPublicHost(ctx context.Context, host string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var resolver ssrfResolver = net.DefaultResolver
@@ -77,7 +107,7 @@ func ValidateOwnedChannelBaseURL(ctx context.Context, rawURL string) error {
 			resolver = lookup
 		}
 	}
-	_, err = ownedTargets(ctx, resolver, host)
+	_, err := ownedTargets(ctx, resolver, host)
 	return err
 }
 
@@ -93,6 +123,16 @@ func WithOwnedChannelTestDNS(ctx context.Context, resolver ssrfResolver) context
 }
 
 type ownedDialFunc func(context.Context, string, string) (net.Conn, error)
+
+// x/net/proxy takes a Dialer and uses DialContext when available. Never
+// default to its direct dialer, which would resolve proxy hosts a second time.
+func (d ownedDialFunc) Dial(network, address string) (net.Conn, error) {
+	return d(context.Background(), network, address)
+}
+
+func (d ownedDialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d(ctx, network, address)
+}
 
 func ownedPublicDialer(resolver ssrfResolver, dial ownedDialFunc) ownedDialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -119,35 +159,49 @@ func ownedPublicDialer(resolver ssrfResolver, dial ownedDialFunc) ownedDialFunc 
 	}
 }
 
-// Direct and explicit platform proxy connections both receive only a checked
-// numeric destination. TLS still verifies the original upstream hostname.
 func ownedDialerForProxy(proxyURL *url.URL) (ownedDialFunc, error) {
 	forward := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	dial := forward.DialContext
-	if proxyURL != nil {
-		switch proxyURL.Scheme {
-		case "socks5", "socks5h":
-			d, err := proxy.FromURL(proxyURL, forward)
-			if err != nil {
-				return nil, errors.New("invalid owned channel SOCKS proxy")
-			}
-			contextDialer, ok := d.(proxy.ContextDialer)
-			if !ok {
-				return nil, errors.New("owned channel proxy does not support cancellation")
-			}
-			dial = contextDialer.DialContext
-		case "http", "https":
-			dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-				return ownedProxyTunnel(ctx, forward, proxyURL, address)
-			}
-		default:
-			return nil, errors.New("unsupported owned channel proxy scheme")
-		}
-	}
-	return ownedPublicDialer(net.DefaultResolver, dial), nil
+	return ownedDialerWithResolver(proxyURL, net.DefaultResolver, forward.DialContext)
 }
 
-func ownedProxyTunnel(ctx context.Context, forward *net.Dialer, p *url.URL, target string) (net.Conn, error) {
+// Validate and pin the proxy TCP peer independently of the tunnel target.
+// Even SOCKS5H receives a checked numeric destination. Each TLS handshake
+// continues to authenticate its original hostname.
+func ownedDialerWithResolver(proxyURL *url.URL, resolver ssrfResolver, rawDial ownedDialFunc) (ownedDialFunc, error) {
+	if proxyURL == nil {
+		return ownedPublicDialer(resolver, rawDial), nil
+	}
+	if err := validateOwnedProxyAuthority(proxyURL); err != nil {
+		return nil, err
+	}
+	forward := ownedPublicDialer(resolver, rawDial)
+	var dial ownedDialFunc
+	switch proxyURL.Scheme {
+	case "socks5", "socks5h":
+		d, err := proxy.FromURL(proxyURL, forward)
+		if err != nil {
+			return nil, errors.New("invalid owned channel SOCKS proxy")
+		}
+		contextDialer, ok := d.(proxy.ContextDialer)
+		if !ok {
+			return nil, errors.New("owned channel proxy does not support cancellation")
+		}
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			timeout, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return contextDialer.DialContext(timeout, network, address)
+		}
+	case "http", "https":
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return ownedProxyTunnel(ctx, forward, proxyURL, address)
+		}
+	default:
+		return nil, errors.New("unsupported owned channel proxy scheme")
+	}
+	return ownedPublicDialer(resolver, dial), nil
+}
+
+func ownedProxyTunnel(ctx context.Context, forward ownedDialFunc, p *url.URL, target string) (net.Conn, error) {
 	timeout, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	port := p.Port()
@@ -158,16 +212,17 @@ func ownedProxyTunnel(ctx context.Context, forward *net.Dialer, p *url.URL, targ
 		}
 	}
 	address := net.JoinHostPort(p.Hostname(), port)
-	var conn net.Conn
-	var err error
-	if p.Scheme == "https" {
-		dialer := tls.Dialer{NetDialer: forward, Config: &tls.Config{ServerName: p.Hostname()}}
-		conn, err = dialer.DialContext(timeout, "tcp", address)
-	} else {
-		conn, err = forward.DialContext(timeout, "tcp", address)
-	}
+	conn, err := forward(timeout, "tcp", address)
 	if err != nil {
 		return nil, err
+	}
+	if p.Scheme == "https" {
+		secure := tls.Client(conn, &tls.Config{ServerName: p.Hostname()})
+		if err := secure.HandshakeContext(timeout); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = secure
 	}
 	// Honor cancellation during CONNECT, and clear deadlines on the returned tunnel.
 	stop := context.AfterFunc(timeout, func() { _ = conn.Close() })

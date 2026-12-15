@@ -58,7 +58,8 @@ func CancelChannelAutomation(info map[string]any) bool {
 // across platform edits and omit it from imports and clones.
 func IsSupplierRoutingMetadata(key string) bool {
 	switch key {
-	case "supplier_launch_at", "supplier_sync_id", "share_alert_at", "supplier_awaiting_start", "supplier_config_version", "supplier_changed_at":
+	case "supplier_proxy_proof", "supplier_key_proof", "supplier_header_proof", "supplier_param_proof", "supplier_org_proof",
+		"supplier_launch_at", "supplier_sync_id", "share_alert_at", "supplier_awaiting_start", "supplier_config_version", "supplier_changed_at":
 		return true
 	}
 	return false

@@ -20,6 +20,8 @@ import type { PaginationState } from '@tanstack/react-table'
 import { z } from 'zod'
 
 import type { ApiResponse } from '@/features/auth/types'
+import type { ChannelSortField } from '@/features/channels/components/channel-priority-controls'
+import type { ChannelSortOrder } from '@/features/channels/types'
 import { api } from '@/lib/api'
 import {
   createServerError,
@@ -55,10 +57,20 @@ function pageParams(pagination: PaginationState) {
   return { p: pagination.pageIndex + 1, page_size: pagination.pageSize }
 }
 
+export type OwnedChannelFilters = {
+  model?: string
+  status?: string
+  type?: string
+  tag?: string
+  group?: string
+  sort_by?: ChannelSortField
+  sort_order?: ChannelSortOrder
+}
+
 export async function getOwnedChannels(
   pagination: PaginationState,
   name = '',
-  filters?: { model?: string; status?: string; type?: string },
+  filters?: OwnedChannelFilters,
   signal?: AbortSignal
 ) {
   const response = await api.get<ApiResponse<OwnedChannelPage<OwnedChannel>>>(
@@ -211,14 +223,30 @@ export async function getChannelStatement(
   return body(response.data)
 }
 
+export type OwnedProbeResult = {
+  model: string
+  time: number
+  error?: string
+  error_code?: string
+  skipped_reason?: string
+  total?: number
+  succeeded?: number
+  failed?: number
+  skipped?: number
+}
+
 export async function testOwnedChannel(id: number, models: string[]) {
-  const response = await api.post<
-    ApiResponse<{ model: string; time: number; error?: string }[]>
-  >(`${channelPath}/${id}/test`, { models }, { timeout: 50000 })
+  const response = await api.post<ApiResponse<OwnedProbeResult[]>>(
+    `${channelPath}/${id}/test`,
+    { models },
+    { timeout: 50000 }
+  )
   return body(response.data)
 }
 
 export async function fetchOwnedChannelModels(data: {
+  proxy?: string
+  header_override?: string
   type: number
   base_url: string
   channel_id?: number

@@ -21,6 +21,7 @@ import { Link } from '@tanstack/react-router'
 import type {
   ColumnDef,
   ColumnFiltersState,
+  OnChangeFn,
   PaginationState,
 } from '@tanstack/react-table'
 import {
@@ -61,12 +62,17 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ChannelCard } from '@/features/channels/components/channel-card'
+import {
+  ChannelSortControl,
+  type ChannelSortField,
+} from '@/features/channels/components/channel-priority-controls'
 import { ChannelRowActionsLayoutContext } from '@/features/channels/components/channel-row-actions-context'
 import { ChannelTypeLogo } from '@/features/channels/components/channel-type-badge'
 import { OwnedChannelTestDialog } from '@/features/channels/components/dialogs/channel-test-dialog'
@@ -79,6 +85,7 @@ import {
 } from '@/features/channels/constants'
 import { getChannelTypeLabel } from '@/features/channels/lib'
 import { toIntlLocale } from '@/i18n/languages'
+import { formatCurrencyFromUSD } from '@/lib/currency'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
@@ -87,12 +94,14 @@ import {
   deleteOwnedChannel,
   getOwnedChannels,
   getMyGrant,
+  type OwnedChannelFilters,
   setOwnedChannelStatus,
   testOwnedChannel,
 } from './api'
 import { AutomationDetails } from './components/automation-status'
 import { SupplierRouteDialog } from './components/route-dialog'
 import { ServiceStatus } from './components/status'
+import { ownedProbeFeedback, ownedProbeStatus } from './lib/probe-result'
 import {
   isPlatformDisabled,
   PLATFORM_DISABLED_MESSAGE,
@@ -117,18 +126,32 @@ export function OwnedChannels() {
   })
   const [selection, setDialog] = useState<ActiveDialog | null>(null)
   const [name, setName] = useState('')
+  const [group, setGroup] = useState('')
+  const [sort, setSort] = useState<{ field: ChannelSortField; desc: boolean }>({
+    field: 'id',
+    desc: true,
+  })
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([])
   const [viewMode, setViewMode] = useDataTableViewMode({
     storageKey: 'channels:view-mode',
     defaultMode: 'card',
   })
+  const resetPage = () => {
+    setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+  }
+  const onColumnFiltersChange: OnChangeFn<ColumnFiltersState> = (change) => {
+    setColumnFilters(change)
+    resetPage()
+  }
   const modelFilter = useDebouncedColumnFilter({
     columnFilters,
     columnId: 'model',
-    onColumnFiltersChange: (change) => {
-      setColumnFilters(change)
-      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
-    },
+    onColumnFiltersChange,
+  })
+  const tagFilter = useDebouncedColumnFilter({
+    columnFilters,
+    columnId: 'tag',
+    onColumnFiltersChange,
   })
   const type = (
     columnFilters.find((filter) => filter.id === 'type')?.value as
@@ -140,10 +163,16 @@ export function OwnedChannels() {
       | string[]
       | undefined
   )?.[0]
-  const filters = {
+  const filters: OwnedChannelFilters = {
+    ...(group ? { group } : {}),
+    ...(tagFilter.value.trim() ? { tag: tagFilter.value.trim() } : {}),
     ...(modelFilter.value.trim() ? { model: modelFilter.value.trim() } : {}),
     ...(type && type !== 'all' ? { type } : {}),
     ...(status && status !== 'all' ? { status } : {}),
+  }
+  if (sort.field !== 'id' || !sort.desc) {
+    filters.sort_by = sort.field
+    filters.sort_order = sort.desc ? 'desc' : 'asc'
   }
   const queryClient = useQueryClient()
   const query = useQuery({
@@ -190,6 +219,7 @@ export function OwnedChannels() {
     !permissions.isError
       ? permissions.data
       : undefined
+  const groups = grant?.groups ?? []
   const remove = useMutation({
     mutationFn: deleteOwnedChannel,
     retry: false,
@@ -289,13 +319,7 @@ export function OwnedChannels() {
       {
         id: 'lastCall',
         header: t('Last recorded call'),
-        cell: ({ row }) => {
-          const channel = row.original
-          if (!channel.activity_available) return t('Unavailable')
-          return channel.last_call_at
-            ? formatTimestamp(channel.last_call_at)
-            : t('No recorded calls')
-        },
+        cell: ({ row }) => <ChannelActivity channel={row.original} />,
       },
       {
         id: 'actions',
@@ -321,13 +345,10 @@ export function OwnedChannels() {
       setName((previous) =>
         (typeof change === 'function' ? change(previous) : change).trim()
       )
-      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
+      resetPage()
     },
     columnFilters,
-    onColumnFiltersChange: (change) => {
-      setColumnFilters(change)
-      setPagination((previous) => ({ ...previous, pageIndex: 0 }))
-    },
+    onColumnFiltersChange,
     getRowId: (channel) => String(channel.id),
     enableRowSelection: false,
     manualFiltering: true,
@@ -337,9 +358,18 @@ export function OwnedChannels() {
 
   return (
     <>
-      <SectionPageLayout fixedContent>
+      <SectionPageLayout fixedContent stackActionsOnMobile>
         <SectionPageLayout.Title>{t('Channels')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          <ChannelSortControl
+            includeWeight
+            field={sort.field}
+            desc={sort.desc}
+            onChange={(field, desc) => {
+              setSort({ field, desc })
+              resetPage()
+            }}
+          />
           {permissions.isError && (
             <Button
               variant='outline'
@@ -385,17 +415,58 @@ export function OwnedChannels() {
                   collapsibleOnMobile: true,
                   searchPlaceholder: t('Filter by name or ID...'),
                   searchDebounceMs: 500,
-                  onReset: modelFilter.resetInput,
+                  hasAdditionalFilters: !!group,
+                  onReset: () => {
+                    modelFilter.resetInput()
+                    tagFilter.resetInput()
+                    setGroup('')
+                  },
                   additionalSearch: (
-                    <Input
-                      aria-label={t('Filter by model...')}
-                      placeholder={t('Filter by model...')}
-                      value={modelFilter.inputValue}
-                      onChange={modelFilter.onChange}
-                      onCompositionStart={modelFilter.onCompositionStart}
-                      onCompositionEnd={modelFilter.onCompositionEnd}
-                      className='w-full sm:w-[150px] lg:w-[180px]'
-                    />
+                    <>
+                      <Input
+                        aria-label={t('Filter by model...')}
+                        placeholder={t('Filter by model...')}
+                        value={modelFilter.inputValue}
+                        onChange={modelFilter.onChange}
+                        onCompositionStart={modelFilter.onCompositionStart}
+                        onCompositionEnd={modelFilter.onCompositionEnd}
+                        className='w-full sm:w-[150px] lg:w-[180px]'
+                      />
+                      <Input
+                        aria-label={t('Filter by exact tag...')}
+                        placeholder={t('Filter by exact tag...')}
+                        value={tagFilter.inputValue}
+                        onChange={tagFilter.onChange}
+                        onCompositionStart={tagFilter.onCompositionStart}
+                        onCompositionEnd={tagFilter.onCompositionEnd}
+                        maxLength={255}
+                        className='w-full sm:w-[150px] lg:w-[180px]'
+                      />
+                      <NativeSelect
+                        aria-label={t('Filter by exact group...')}
+                        value={group}
+                        onChange={(event) => {
+                          setGroup(event.target.value)
+                          resetPage()
+                        }}
+                        disabled={!group && !groups.length}
+                        className='w-full sm:w-[190px]'
+                      >
+                        <NativeSelectOption value=''>
+                          {t('Filter by exact group...')}
+                        </NativeSelectOption>
+                        {group && !groups.includes(group) && (
+                          <NativeSelectOption value={group}>
+                            {group}
+                          </NativeSelectOption>
+                        )}
+                        {groups.map((value) => (
+                          <NativeSelectOption key={value} value={value}>
+                            {value}
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                    </>
                   ),
                   filters: [
                     {
@@ -412,6 +483,7 @@ export function OwnedChannels() {
                         ...OWNED_CHANNEL_TYPE_OPTIONS.map((option) => ({
                           label: t(option.label),
                           value: String(option.value),
+                          count: query.data?.type_counts?.[option.value],
                         })),
                       ],
                       singleSelect: true,
@@ -483,7 +555,15 @@ export function OwnedChannels() {
             if (!open && !remove.isPending) setDialog(null)
           }}
           title={t('Delete Channel')}
-          desc={`#${dialog.channel.id} · ${dialog.channel.name}`}
+          desc={
+            <>
+              #{dialog.channel.id} · {dialog.channel.name}
+              <br />
+              {t(
+                'After deletion you can no longer see this channel’s past usage in the supplier portal. Pause the channel or export its logs first.'
+              )}
+            </>
+          }
           confirmText={t('Delete')}
           destructive
           isLoading={remove.isPending}
@@ -522,6 +602,46 @@ export function OwnedChannels() {
   )
 }
 
+function ChannelActivity(props: { channel: OwnedChannel }) {
+  const { t, i18n } = useTranslation()
+  const channel = props.channel
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  let lastCall = t('Unavailable')
+  if (channel.activity_available) {
+    lastCall = channel.last_call_at
+      ? formatTimestamp(channel.last_call_at)
+      : t('No recorded calls')
+  }
+
+  return (
+    <div className='max-w-40 space-y-1 text-xs [overflow-wrap:anywhere] tabular-nums'>
+      <p>{lastCall}</p>
+      <p>
+        {t('Balance')} ·{' '}
+        {channel.balance_updated_time && channel.balance != null
+          ? formatCurrencyFromUSD(channel.balance, {
+              digitsLarge: 2,
+              digitsSmall: 4,
+              abbreviate: false,
+            })
+          : '—'}
+      </p>
+      <p>
+        {t('Response')} ·{' '}
+        {channel.test_time && channel.response_time != null
+          ? t('{{value}} ms', {
+              value: formatNumber(channel.response_time, locale),
+            })
+          : '—'}
+      </p>
+      <p>
+        {t('Last Tested')} ·{' '}
+        {channel.test_time ? formatTimestamp(channel.test_time) : '—'}
+      </p>
+    </div>
+  )
+}
+
 function OwnedChannelActions({
   channel,
   open,
@@ -529,7 +649,8 @@ function OwnedChannelActions({
   channel: OwnedChannel
   open: (dialog: ActiveDialog) => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const layout = useContext(ChannelRowActionsLayoutContext)
   const held = isPlatformDisabled(channel)
   const enabled = !held && channel.status === CHANNEL_STATUS.ENABLED
@@ -543,10 +664,18 @@ function OwnedChannelActions({
     meta: { errorToast: false },
     onError: (error) => handleServerError(error),
     onSuccess: ([result]) => {
-      if (result?.error) toast.error(result.error)
-      else if (result) {
-        toast.success(t('All enabled keys passed connectivity checks'))
+      if (!result) {
+        toast.warning(t('Incomplete'))
+        return
       }
+      const status = ownedProbeStatus(result)
+      if (status === 'success') {
+        toast.success(t('All enabled keys passed connectivity checks'))
+        return
+      }
+      const { message, counts } = ownedProbeFeedback(result, t, locale)
+      if (status === 'error') toast.error(message, { description: counts })
+      else toast.warning(message, { description: counts })
     },
   })
   function quickTest() {

@@ -13,9 +13,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
@@ -145,7 +148,7 @@ func TestOwnedProbeAstraAzureDeployment(t *testing.T) {
 				ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, transport)
 				require.NoError(t, verifyOwnedChannel(ctx, channel, nil))
 			} else {
-				reason := probeOwnedModel(t.Context(), &http.Client{Transport: transport}, channel, dto.ChannelSettings{}, dto.ChannelOtherSettings{}, channel.Models, channel.Key, tc.endpoint, false)
+				reason := probeOwnedModel(t.Context(), &http.Client{Transport: transport}, channel, dto.ChannelSettings{}, dto.ChannelOtherSettings{}, channel.Models, channel.Key, tc.endpoint, false, false)
 				require.Empty(t, reason)
 			}
 			assert.EqualValues(t, 1, calls.Load())
@@ -263,4 +266,167 @@ func TestOwnedProbeRejectsEmptySuccess(t *testing.T) {
 	} {
 		assert.False(t, validOwnedProbeResponse([]byte(tc.body), tc.protocol, constant.ChannelTypeOpenAI), tc.protocol)
 	}
+}
+
+func TestOwnedProbeManualSplitAndBudget(t *testing.T) {
+	previous := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", "257")
+	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE", "10000")
+	ch := model.Channel{OwnerUserID: 82691, Type: constant.ChannelTypeOpenAI, Models: "a,b,c", BaseURL: new("https://1.1.1.1")}
+	keys := make([]string, 86)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key-%d", i)
+	}
+	var calls, active atomic.Int32
+	ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(func(r *http.Request) (*http.Response, error) {
+		assert.LessOrEqual(t, active.Add(1), int32(4))
+		defer active.Add(-1)
+		calls.Add(1)
+		deadline, ok := r.Context().Deadline()
+		assert.True(t, ok)
+		assert.InDelta(t, 15, time.Until(deadline).Seconds(), 1)
+		return probeTestSuccess(r)
+	}))
+	results, err := runOwnedChannelProbes(ctx, &ch, keys, ch.GetModels())
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	assert.EqualValues(t, 257, calls.Load())
+	for i, result := range results {
+		assert.Equal(t, ch.GetModels()[i], result.Model)
+		raw, err := common.Marshal(result)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"total":86`)
+		if i < 2 {
+			assert.Empty(t, result.Error)
+			assert.Contains(t, string(raw), `"succeeded":86`)
+		} else {
+			assert.NotEmpty(t, result.Error)
+			assert.Contains(t, string(raw), `"succeeded":85`)
+			assert.Contains(t, string(raw), `"failed":0`)
+			assert.Contains(t, string(raw), `"skipped":1`)
+			assert.Contains(t, string(raw), `"error_code":"budget_exhausted"`)
+		}
+	}
+}
+
+func TestOwnedProbeManualErrorsAndTimeoutScope(t *testing.T) {
+	db, identity := setupSupplierDirect(t)
+	ch := supplierOpsFixture(t, db, identity.UserID)
+	for _, tc := range []struct {
+		code   string
+		status int
+		body   string
+		err    error
+	}{
+		{"timeout", 0, "", context.DeadlineExceeded},
+		{"network", 0, "", fmt.Errorf("secret-host")},
+		{"rate_limit", 429, "secret-upstream", nil},
+		{"rate_limit", 200, `{"error":{"code":"rate_limit_exceeded"}}`, nil},
+		{"authentication", 401, "", nil},
+		{"deployment", 404, `{"error":{"code":"DeploymentNotFound"}}`, nil},
+		{"upstream_http", 404, "", nil},
+		{"invalid_response", 200, "secret-body", nil},
+	} {
+		ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			assert.True(t, ok)
+			assert.InDelta(t, 15, time.Until(deadline).Seconds(), 1)
+			if tc.err != nil {
+				return nil, tc.err
+			}
+			return probeTestReply(tc.status, tc.body), nil
+		}))
+		rec := supplierSessionCall(ctx, identity, common.RoleChannelAdminUser, SupplierTestChannel, "GET", ch.Id, "", "")
+		data := rec.Body.String()
+		assert.Contains(t, data, `"success":false`)
+		assert.Contains(t, data, `"error_code":"`+tc.code+`"`)
+		assert.NotContains(t, data, "secret-")
+	}
+	ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		assert.True(t, ok)
+		assert.InDelta(t, 10, time.Until(deadline).Seconds(), 1)
+		if r.Header.Get("Accept") == "text/event-stream" {
+			return probeTestReply(429, ""), nil
+		}
+		return probeTestSuccess(r)
+	}))
+	require.NoError(t, verifyOwnedChannel(ctx, ch, nil))
+	require.ErrorIs(t, probeSupplierStream(ctx, ch), errSupplierProbeLimited)
+}
+
+func TestAutomationLocalProbeDeferral(t *testing.T) {
+	previous, redis := common.RedisEnabled, common.RDB
+	common.RedisEnabled, common.RDB = false, nil
+	t.Cleanup(func() { common.RedisEnabled, common.RDB = previous, redis })
+	ch := model.Channel{OwnerUserID: 69227, Type: constant.ChannelTypeOpenAI, Models: skuRecoveryModel, Key: "fixture-key", BaseURL: new("https://1.1.1.1")}
+	ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("local deferrals must never reach the upstream")
+		return nil, fmt.Errorf("unexpected")
+	}))
+	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", "1")
+	require.NoError(t, middleware.ReserveOwnedProbeRequests(ctx, ch.OwnerUserID, 1))
+	budget := probeSupplierStream(ctx, &ch)
+	common.RedisEnabled = true
+	unavailable := probeSupplierStream(ctx, &ch)
+	for range cap(ownedProbeBatches) {
+		ownedProbeBatches <- struct{}{}
+	}
+	busy := probeSupplierStream(ctx, &ch)
+	for range cap(ownedProbeBatches) {
+		<-ownedProbeBatches
+	}
+	row := automationRow{Status: common.ChannelStatusManuallyDisabled, Phase: "isolated", Baseline: 100, NextProbeAt: 1000, Probes: 1, CooldownStep: 2}
+	info := map[string]any{"automation_transient": "1"}
+	for i, err := range []error{busy, budget, unavailable} {
+		require.Error(t, err)
+		now := int64(1000 + 60*i)
+		row.probe(now, info, err)
+		require.Equal(t, "isolated", row.Phase)
+		assert.Equal(t, now+60, row.NextProbeAt)
+		assert.Equal(t, 1, row.Probes)
+		assert.Equal(t, 2, row.CooldownStep)
+		assert.Equal(t, "1", info["automation_transient"])
+	}
+	row.expireProbes(1840)
+	assert.Zero(t, row.Probes, "local delays cannot extend the life of a prior success")
+	row.probe(1840, info, fmt.Errorf("real network failure"))
+	assert.Equal(t, "manual", row.Phase)
+}
+
+func TestOwnedProbeManualBatchDeadline(t *testing.T) {
+	// Repeated runs share the same virtual minute in synctest.
+	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_OWNER_MINUTE", "10000")
+	t.Setenv("OWNED_CHANNEL_PROBE_REQUESTS_PER_MINUTE", "10000")
+	previous := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	synctest.Test(t, func(t *testing.T) {
+		ch := model.Channel{OwnerUserID: 82692, Type: constant.ChannelTypeOpenAI, Key: "key", Models: "first,b,c,d,e,f,g,h,i,j,k,l,m,last", BaseURL: new("https://1.1.1.1")}
+		ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(func(r *http.Request) (*http.Response, error) {
+			data, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			if strings.Contains(string(data), `"model":"first"`) {
+				return probeTestSuccess(r)
+			}
+			assert.NotContains(t, string(data), `"model":"last"`, "queued check must not start after the deadline")
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}))
+		began := time.Now()
+		results, err := runOwnedChannelProbes(ctx, &ch, nil, ch.GetModels())
+		require.NoError(t, err)
+		require.Len(t, results, 14)
+		assert.Equal(t, 45*time.Second, time.Since(began))
+		assert.Equal(t, 1, results[0].Succeeded)
+		assert.Empty(t, results[0].Error)
+		assert.Equal(t, "timeout", results[1].ErrorCode)
+		assert.Equal(t, 1, results[1].Failed)
+		assert.Equal(t, "batch_timeout", results[13].SkippedReason)
+		assert.NotEmpty(t, results[13].Error)
+		assert.Equal(t, 1, results[13].Skipped)
+		assert.Zero(t, results[13].Failed)
+	})
 }

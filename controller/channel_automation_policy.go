@@ -11,9 +11,13 @@ import (
 )
 
 func (r *automationRow) expireProbes(now int64) {
-	last := r.NextProbeAt
-	if r.Probes == 1 {
-		last -= 60
+	last := r.lastProbeAt
+	if last == 0 {
+		// Legacy snapshots encoded a success in the due time.
+		last = r.NextProbeAt
+		if r.Probes == 1 {
+			last -= 60
+		}
 	}
 	if r.Phase == "isolated" && r.Probes > 0 && now-last >= 900 {
 		r.Probes = 0
@@ -45,10 +49,22 @@ func (r *automationRow) probe(now int64, info map[string]any, err error) {
 	switch {
 	case err == nil:
 		r.Probes++
+		if r.Reason == "probe_deferred" {
+			r.Reason = ""
+		}
+		r.lastProbeAt = now
 		r.NextProbeAt = now
 		if r.Probes < 2 {
 			r.NextProbeAt += 60
 		}
+	case localProbeDeferral(err) != "":
+		// Deferring a probe must neither spend a transient attempt nor
+		// refresh the 15-minute validity of an earlier successful probe.
+		if r.Probes == 1 && r.lastProbeAt == 0 {
+			r.lastProbeAt = r.NextProbeAt - 60
+		}
+		r.NextProbeAt = now + 60
+		r.Reason = "probe_deferred"
 	case errors.Is(err, errSupplierProbeLimited):
 		r.isolate(now, true)
 		delete(info, "automation_transient")
@@ -379,6 +395,11 @@ func (q automationRequest) transition(tx *gorm.DB, ch *model.Channel, r automati
 			info["automation_"+key] = strconv.Itoa(value)
 		}
 		info["cooldown_until"] = strconv.FormatInt(r.NextProbeAt, 10)
+		if r.Probes > 0 && r.lastProbeAt > 0 {
+			info["automation_probe_success_at"] = strconv.FormatInt(r.lastProbeAt, 10)
+		} else {
+			delete(info, "automation_probe_success_at")
+		}
 		if r.Retry {
 			info["automation_retry"] = "1"
 		}
