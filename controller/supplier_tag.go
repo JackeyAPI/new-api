@@ -34,19 +34,65 @@ func supplierTagMembers(q *gorm.DB, owner int, tag string) ([]model.Channel, err
 	return rows, nil
 }
 
-func SupplierTagModels(c *gin.Context) {
+func supplierTagQuery(c *gin.Context) (string, bool) {
 	params, err := url.ParseQuery(c.Request.URL.RawQuery)
 	tag := params.Get("tag")
 	if err != nil || len(params["tag"]) > 1 || params.Has("tag[]") || !utf8.ValidString(tag) || strings.ContainsAny(tag, "\r\n") {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-		return
+		return "", false
 	}
 	if strings.TrimSpace(tag) == "" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Tag cannot be empty"))
-		return
+		return "", false
 	}
 	if _, _, err := validateOwnedConfig(c, ownedChannelConfig{Tag: &tag}, false); err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return "", false
+	}
+	return tag, true
+}
+
+// Browser confirmation is for an explicit set of IDs, even if the table
+// only shows the first page of a tag or includes another filter.
+func OwnedTagMembers(c *gin.Context) {
+	tag, ok := supplierTagQuery(c)
+	if !ok {
+		return
+	}
+	rows, err := supplierTagMembers(model.DB.WithContext(c.Request.Context()).Select("id", "tag").Order("id"), c.GetInt("id"), tag)
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	ids := make([]int, len(rows))
+	for i := range rows {
+		ids[i] = rows[i].Id
+	}
+	common.ApiSuccess(c, ids)
+}
+
+func OwnedEnableTagChannels(c *gin.Context) { setOwnedTagStatus(c, common.ChannelStatusEnabled) }
+func OwnedDisableTagChannels(c *gin.Context) {
+	setOwnedTagStatus(c, common.ChannelStatusManuallyDisabled)
+}
+
+func setOwnedTagStatus(c *gin.Context, status int) {
+	var tag string
+	req := ChannelStatusBatchRequest{Status: status}
+	if !decodeOwnedBatch(c, &req.Ids, map[string]any{"tag": &tag}) || strings.TrimSpace(tag) == "" || strings.ContainsAny(tag, "\r\n") {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if _, _, err := validateOwnedConfig(c, ownedChannelConfig{Tag: &tag}, false); err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	applySupplierChannels(c, req, false, tag)
+}
+
+func SupplierTagModels(c *gin.Context) {
+	tag, ok := supplierTagQuery(c)
+	if !ok {
 		return
 	}
 	// Preserve the standard editor's tie break and original comma-separated

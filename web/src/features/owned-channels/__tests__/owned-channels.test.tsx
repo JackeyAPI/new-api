@@ -1166,3 +1166,433 @@ test('a partially checked quick test warns with the remaining count and budget r
   )
   expect(success).not.toHaveBeenCalled()
 })
+
+test('explicit selection survives page changes and sends only the confirmed IDs through session routes', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (_url, config) =>
+    page(
+      [
+        (config?.params as { p?: number } | undefined)?.p === 2
+          ? { ...channel, id: 98, name: 'Second' }
+          : channel,
+      ],
+      21
+    )
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, data: 2 } })
+  renderChannels()
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select channel #27' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Go to next page' }))
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select channel #98' })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Disable selected channels' })
+  )
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(dialog.getByText(/#27/)).toBeVisible()
+  expect(dialog.getByText(/#98/)).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  await user.click(dialog.getByRole('button', { name: 'Continue' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/status/batch', {
+      ids: [27, 98],
+      status: 2,
+    })
+  )
+  expect(
+    screen.queryByRole('button', { name: 'Clear selection' })
+  ).not.toBeInTheDocument()
+})
+
+test('blocked cross-page enable keeps the selection and explains each rejected ID in the original dialog', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (_url, config) =>
+    page(
+      (config?.params as { p?: number } | undefined)?.p === 2
+        ? [{ ...channel, id: 98, name: 'Second' }]
+        : [{ ...channel, platform_blocked: true }],
+      21
+    )
+  )
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      code: 'batch_enable_blocked',
+      message: 'Failed to enable channels',
+      data: {
+        total: 2,
+        blocked: [
+          { id: 27, reason: 'platform_blocked' },
+          { id: 98, reason: 'route_incomplete' },
+        ],
+      },
+    },
+  })
+  const error = vi.spyOn(toast, 'error')
+  const success = vi.spyOn(toast, 'success')
+  renderChannels()
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select channel #27' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Go to next page' }))
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select channel #98' })
+  )
+  const enable = { name: 'Enable selected channels' }
+  await user.click(screen.getByRole('button', enable))
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(dialog.getByText('#27, #98')).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  const confirm = dialog.getByRole('button', { name: 'Continue' })
+  await user.click(confirm)
+  const report = await dialog.findByRole('alert')
+  expect(report).toHaveTextContent(/#27.*Disabled by platform/)
+  expect(report).toHaveTextContent(/#98.*Incomplete routing configuration/)
+  expect(report).not.toHaveTextContent(/Showing the first/)
+  expect(confirm).toBeDisabled()
+  expect(error).not.toHaveBeenCalled()
+  expect(success).not.toHaveBeenCalled()
+  await user.click(dialog.getByRole('button', { name: 'Cancel' }))
+  await user.click(screen.getByRole('button', enable))
+  const next = within(await screen.findByRole('alertdialog'))
+  expect(next.getByText('#27, #98')).toBeVisible()
+  expect(next.queryByRole('alert')).toBeNull()
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    '/api/owned-channel/status/batch',
+    {
+      ids: [27, 98],
+      status: 1,
+    }
+  )
+})
+
+test('blocked tag enable shows the first 20 reasons and the full blocked count without submitting a subset', async () => {
+  const user = userEvent.setup()
+  const ids = Array.from({ length: 22 }, (_, i) => i + 27)
+  vi.spyOn(api, 'get').mockImplementation(async (url) =>
+    url.endsWith('/tag/members')
+      ? { data: { success: true, data: ids } }
+      : page([channel])
+  )
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      code: 'batch_enable_blocked',
+      message: 'Failed to enable channels',
+      data: {
+        total: 21,
+        blocked: ids
+          .slice(0, 20)
+          .map((id) => ({ id, reason: 'model_or_key_missing' })),
+      },
+    },
+  })
+  renderChannels()
+  await user.type(
+    await screen.findByRole('textbox', { name: 'Filter by exact tag...' }),
+    'group'
+  )
+  await user.click(await screen.findByRole('button', { name: 'Enable by tag' }))
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(await dialog.findByText(/#48/)).toBeVisible()
+  await user.click(dialog.getByRole('button', { name: 'Continue' }))
+  const report = await dialog.findByRole('alert')
+  expect(report).toHaveTextContent(
+    'Showing the first 20 of 21 blocked channels.'
+  )
+  const rows = within(report).getAllByRole('listitem')
+  expect(rows).toHaveLength(20)
+  expect(rows[0]).toHaveTextContent(/#27.*Missing model or enabled key/)
+  expect(rows[19]).toHaveTextContent(/#46.*Missing model or enabled key/)
+  expect(dialog.getByRole('button', { name: 'Continue' })).toBeDisabled()
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    '/api/owned-channel/tag/enabled',
+    {
+      ids,
+      tag: 'group',
+    }
+  )
+})
+
+test.each(['missing channel', 'unexpected ID'])(
+  'a batch enable error with a %s reports no channel details and preserves the selection',
+  async (failure) => {
+    const user = userEvent.setup()
+    vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
+    const error = vi.spyOn(toast, 'error')
+    const post = vi.spyOn(api, 'post')
+    const message = 'Failed to enable channels'
+    if (failure === 'missing channel') {
+      post.mockRejectedValue({
+        isAxiosError: true,
+        response: { status: 404, data: { success: false, message } },
+      })
+    } else {
+      post.mockResolvedValue({
+        data: {
+          success: false,
+          code: 'batch_enable_blocked',
+          message,
+          data: {
+            total: 1,
+            blocked: [{ id: 999, reason: 'platform_blocked' }],
+          },
+        },
+      })
+    }
+    renderChannels()
+    const checkbox = { name: 'Select channel #27' }
+    await user.click(await screen.findByRole('checkbox', checkbox))
+    await user.click(
+      screen.getByRole('button', { name: 'Enable selected channels' })
+    )
+    const dialog = within(await screen.findByRole('alertdialog'))
+    await user.click(dialog.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(error).toHaveBeenCalledExactlyOnceWith(message))
+    expect(dialog.queryByRole('alert')).toBeNull()
+    expect(dialog.queryByText(/#999/)).toBeNull()
+    await user.click(dialog.getByRole('button', { name: 'Cancel' }))
+    expect(screen.getByRole('checkbox', checkbox)).toBeChecked()
+    expect(post).toHaveBeenCalledOnce()
+  }
+)
+
+test('bulk deletion requires a count and a filter change clears hidden selections', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, data: 1 } })
+  renderChannels()
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select channel #27' })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Delete selected channels' })
+  )
+  const dlg = within(await screen.findByRole('alertdialog'))
+  expect(dlg.getByText(/past usage/)).toBeVisible()
+  expect(dlg.getByRole('button', { name: 'Continue' })).toBeDisabled()
+  await user.type(dlg.getByRole('textbox'), '1')
+  expect(dlg.getByRole('button', { name: 'Continue' })).toBeEnabled()
+  await user.click(dlg.getByRole('button', { name: 'Cancel' }))
+  await user.type(
+    screen.getByRole('textbox', { name: 'Filter by exact tag...' }),
+    'batch'
+  )
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('button', { name: 'Clear selection' })
+    ).not.toBeInTheDocument()
+  )
+  expect(post).not.toHaveBeenCalled()
+})
+
+test('a tag action confirms the full snapshot and uses it instead of current page IDs', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (url) =>
+    url.endsWith('/tag/members')
+      ? { data: { success: true, data: [27, 98] } }
+      : page([channel])
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  renderChannels()
+  await user.type(
+    await screen.findByRole('textbox', { name: 'Filter by exact tag...' }),
+    'upstream'
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Disable by tag' })
+  )
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(await dialog.findByText(/#98/)).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  await user.click(dialog.getByRole('button', { name: 'Continue' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/tag/disabled', {
+      tag: 'upstream',
+      ids: [27, 98],
+    })
+  )
+})
+
+test('a supplier copies a draft without testing or linking to a privileged admin action', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, data: { id: 230 } } })
+  renderChannels()
+  await user.click(await screen.findByRole('button', { name: 'Open menu' }))
+  await user.click(
+    await screen.findByRole('menuitem', { name: 'Copy Channel' })
+  )
+  expect(post).not.toHaveBeenCalled()
+  await user.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Continue',
+    })
+  )
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/copy/27')
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+test('bulk label writes omit all other fields and clearing a label requires an explicit choice', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, data: 1 } })
+  renderChannels()
+  for (const tag of ['dedicated', null]) {
+    await user.click(
+      await screen.findByRole('checkbox', { name: 'Select channel #27' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Set tag for selected channels' })
+    )
+    const dlg = within(await screen.findByRole('alertdialog'))
+    expect(dlg.getByRole('button', { name: 'Continue' })).toBeDisabled()
+    if (tag) await user.type(dlg.getByRole('textbox'), '  dedicated ')
+    else await user.click(dlg.getByRole('checkbox', { name: 'Clear tag' }))
+    await user.click(dlg.getByRole('button', { name: 'Continue' }))
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/api/owned-channel/batch/tag', {
+        ids: [27],
+        tag,
+      })
+    )
+    await waitFor(() =>
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    )
+  }
+})
+
+test('page selection does not include unseen channels and platform holds cannot be enabled or copied', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page(
+      [
+        { ...channel, platform_blocked: true },
+        { ...channel, id: 28, name: 'Second' },
+      ],
+      44
+    )
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  renderChannels()
+  await user.click(
+    await screen.findByRole('checkbox', { name: 'Select this page' })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Enable selected channels' })
+  )
+  const held = within(await screen.findByRole('alertdialog'))
+  const report = held.getByRole('alert')
+  expect(report).toHaveTextContent(/#27.*Disabled by platform/)
+  expect(report).not.toHaveTextContent('#28')
+  expect(held.getByRole('button', { name: 'Continue' })).toBeDisabled()
+  await user.click(held.getByRole('button', { name: 'Cancel' }))
+  expect(post).not.toHaveBeenCalled()
+  await user.click(screen.getAllByRole('button', { name: 'Open menu' })[0])
+  expect(
+    await screen.findByRole('menuitem', { name: 'Copy Channel' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  await user.keyboard('{Escape}')
+  await user.click(
+    screen.getByRole('button', { name: 'Delete selected channels' })
+  )
+  const dialog = within(await screen.findByRole('alertdialog'))
+  await user.type(dialog.getByRole('textbox'), '2')
+  await user.click(dialog.getByRole('button', { name: 'Continue' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/batch', {
+      ids: [27, 28],
+    })
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+})
+
+test('tag membership conflict closes the stale confirmation and re-reads the members on next click', async () => {
+  const user = userEvent.setup()
+  let read = 0
+  vi.spyOn(api, 'get').mockImplementation(async (url) =>
+    url.endsWith('/tag/members')
+      ? { data: { success: true, data: ++read === 1 ? [27] : [27, 98] } }
+      : page([channel])
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockRejectedValueOnce({ isAxiosError: true, response: { status: 409 } })
+    .mockResolvedValue({ data: { success: true } })
+  renderChannels()
+  await user.type(
+    await screen.findByRole('textbox', { name: 'Filter by exact tag...' }),
+    'test'
+  )
+  for (const rows of [[27], [27, 98]]) {
+    await user.click(
+      await screen.findByRole('button', { name: 'Enable by tag' })
+    )
+    const dialog = within(await screen.findByRole('alertdialog'))
+    expect(
+      await dialog.findByText(rows.map((id) => `#${id}`).join(', '))
+    ).toBeVisible()
+    await user.click(dialog.getByRole('button', { name: 'Continue' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    )
+    expect(post).toHaveBeenLastCalledWith('/api/owned-channel/tag/enabled', {
+      tag: 'test',
+      ids: rows,
+    })
+  }
+  expect(read).toBe(2)
+  expect(post).toHaveBeenCalledTimes(2)
+})
+
+test('balance refresh is explicit, uses the owned endpoint and never targets multi-key or unsupported channels', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue(
+    page([
+      channel,
+      { ...channel, id: 28, type: 3 },
+      { ...channel, id: 29, multi_key: true },
+    ])
+  )
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true, balance: 12.3 } })
+  renderChannels()
+  const menus = await screen.findAllByRole('button', { name: 'Open menu' })
+  for (const idx of [1, 2]) {
+    await user.click(menus[idx])
+    expect(
+      await screen.findByRole('menuitem', { name: 'Copy Channel' })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('menuitem', { name: 'Update Balance' })
+    ).not.toBeInTheDocument()
+    await user.keyboard('{Escape}')
+  }
+  await user.click(menus[0])
+  expect(post).not.toHaveBeenCalled()
+  await user.click(
+    await screen.findByRole('menuitem', { name: 'Update Balance' })
+  )
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith('/api/owned-channel/update_balance/27')
+  )
+  expect(post).toHaveBeenCalledTimes(1)
+})

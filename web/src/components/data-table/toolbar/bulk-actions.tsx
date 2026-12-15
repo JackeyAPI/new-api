@@ -35,6 +35,8 @@ type DataTableBulkActionsProps<TData> = {
   table: Table<TData>
   placement?: 'floating' | 'inline'
   entityName: string
+  /** Use the explicit count when selected IDs can span server pages. */
+  selectedCount?: number
   children: React.ReactNode
 }
 
@@ -51,12 +53,13 @@ type DataTableBulkActionsProps<TData> = {
 export function DataTableBulkActions<TData>({
   table,
   entityName,
+  selectedCount: selectionTotal,
   placement = 'floating',
   children,
 }: DataTableBulkActionsProps<TData>): React.ReactNode | null {
   const { t } = useTranslation()
-  const selectedRows = table.getFilteredSelectedRowModel().rows
-  const selectedCount = selectedRows.length
+  const selectedCount =
+    selectionTotal ?? table.getFilteredSelectedRowModel().rows.length
   const toolbarRef = useRef<HTMLDivElement>(null)
   const buttonsRef = useRef<HTMLButtonElement[]>([])
   const [announcement, setAnnouncement] = useState('')

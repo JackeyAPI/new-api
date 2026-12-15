@@ -267,3 +267,92 @@ export async function getOwnedChannelDefaultBaseURLs() {
   )
   return requireServerSuccess(response.data).data
 }
+
+export async function copyOwnedChannel(id: number) {
+  const response = await api.post<ApiResponse<{ id: number }>>(
+    `${channelPath}/copy/${id}`
+  )
+  return body(response.data)
+}
+
+export async function refreshOwnedBalance(id: number) {
+  const { data } = await api.post<ApiResponse & { balance: number }>(
+    `${channelPath}/update_balance/${id}`
+  )
+  requireServerSuccess(data)
+  return z.number().finite().parse(data.balance)
+}
+
+export async function getOwnedTagMembers(tag: string, signal: AbortSignal) {
+  const response = await api.get<ApiResponse<number[]>>(
+    `${channelPath}/tag/members`,
+    { params: { tag }, signal }
+  )
+  return z.array(z.number().int().positive()).parse(body(response.data))
+}
+
+export type OwnedBatch =
+  | { action: 'enable' | 'pause' | 'delete'; ids: number[] }
+  | { action: 'tag'; ids: number[]; tag: string | null }
+  | { action: 'tagEnable' | 'tagPause'; ids: number[]; tag: string }
+
+const blockedEnable = z.object({
+  success: z.literal(false),
+  code: z.literal('batch_enable_blocked'),
+  data: z.object({
+    total: z.number().int().positive(),
+    blocked: z
+      .array(
+        z.object({
+          id: z.number().int().positive(),
+          reason: z.enum([
+            'platform_blocked',
+            'route_incomplete',
+            'model_or_key_missing',
+          ]),
+        })
+      )
+      .min(1)
+      .max(20),
+  }),
+})
+export type BlockedEnable = z.infer<typeof blockedEnable>['data']
+
+export function getBlockedEnable(error: Error, request: OwnedBatch) {
+  if (request.action !== 'enable' && request.action !== 'tagEnable') return
+  // Only trust the business response preserved by requireServerSuccess.
+  const parsed = blockedEnable.safeParse(error.cause)
+  if (!parsed.success) return
+  const { blocked, total } = parsed.data.data
+  if (total < blocked.length || total > request.ids.length) return
+  if (blocked.some((item) => !request.ids.includes(item.id))) return
+  return parsed.data.data
+}
+
+export async function applyOwnedBatch(request: OwnedBatch) {
+  const { ids, action } = request
+  let path: string
+  let payload: { ids: number[]; status?: number; tag?: string | null }
+  switch (action) {
+    case 'enable':
+    case 'pause':
+      path = '/status/batch'
+      payload = { ids, status: action === 'enable' ? 1 : 2 }
+      break
+    case 'delete':
+      path = '/batch'
+      payload = { ids }
+      break
+    case 'tag':
+      path = '/batch/tag'
+      payload = { ids, tag: request.tag }
+      break
+    case 'tagEnable':
+    case 'tagPause':
+      path = action === 'tagEnable' ? '/tag/enabled' : '/tag/disabled'
+      payload = { ids, tag: request.tag }
+      break
+  }
+  const response = await api.post<ApiResponse>(channelPath + path, payload)
+  requireServerSuccess(response.data)
+}

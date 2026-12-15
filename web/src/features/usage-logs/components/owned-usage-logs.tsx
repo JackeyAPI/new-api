@@ -29,6 +29,7 @@ import {
   getOwnedChannels,
 } from '@/features/owned-channels/api'
 import { StatementDialog } from '@/features/owned-channels/components/statement-dialog'
+import { SupplierLogs } from '@/features/owned-channels/components/supplier-logs'
 import type { ChannelConsumption } from '@/features/owned-channels/types'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 
@@ -153,6 +154,7 @@ export function OwnedUsageLogs(props: { userId: number }) {
     <SectionPageLayout fixedContent>
       <SectionPageLayout.Title>{t('Common Logs')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
+        <SupplierLogs />
         <Button
           type='button'
           variant='outline'

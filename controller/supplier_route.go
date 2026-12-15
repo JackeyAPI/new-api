@@ -414,8 +414,15 @@ func SetSupplierRoute(c *gin.Context) {
 	executeSupplierRoute(c, *ch, *ch, grant, in, false)
 }
 
-// Legacy platform-assigned routes keep their existing key-management
-// contract. Supplier-assigned routes always recheck their current grant.
+func supplierDirectLaunch(info map[string]any) bool {
+	return info["supplier_launch_at"] != nil || info["supplier_awaiting_start"] != nil
+}
+
+// Only platform assignments predating any grant keep legacy status/key access.
+func supplierGrantRequired(g model.SupplierGrant, info map[string]any) bool {
+	return g.Revision != 0 || g.Enabled || supplierDirectLaunch(info)
+}
+
 func guardSupplierMutation(c *gin.Context, tx *gorm.DB, before, after *model.Channel, launchSync *string) error {
 	if before.PlatformBlocked && (after.Status == common.ChannelStatusEnabled || !after.PlatformBlocked) {
 		return errSupplierPlatformBlocked
@@ -434,15 +441,13 @@ func guardSupplierMutation(c *gin.Context, tx *gorm.DB, before, after *model.Cha
 	}
 	info := after.GetOtherInfo()
 	paused := after.Status == common.ChannelStatusManuallyDisabled && before.Key == after.Key && after.ChannelInfo.IsMultiKey == before.ChannelInfo.IsMultiKey
-	direct := info["supplier_launch_at"] != nil || info["supplier_awaiting_start"] != nil
-	if !paused && (direct || before.OwnedApprovedAt > 0 || before.HasOwnedRouteAssignment()) {
+	if !paused && (before.OwnedApprovedAt > 0 || before.HasOwnedRouteAssignment() || supplierDirectLaunch(info)) {
 		g, err := model.ReadSupplierGrant(tx, before.OwnerUserID)
 		if err != nil {
 			return err
 		}
 		// A pause can remove a lock but can never erase a grant restriction.
-		// Only platform assignments predating any grant keep legacy status/key access.
-		if direct || g.Revision != 0 || g.Enabled {
+		if supplierGrantRequired(g, info) {
 			identity, ok := middleware.GetStepUpIdentity(c)
 			if !ok || model.ValidateSupplierWriter(tx, before.OwnerUserID, identity) != nil ||
 				validateSupplierRoute(c.Request.Context(), g, after) != nil {
@@ -450,6 +455,12 @@ func guardSupplierMutation(c *gin.Context, tx *gorm.DB, before, after *model.Cha
 			}
 		}
 	}
+	return recordSupplierMutation(tx, before, after, info, launchSync)
+}
+
+// Called only after validating the actor, platform hold and routing grant
+// in the same transaction, either for one edit or the entire status batch.
+func recordSupplierMutation(tx *gorm.DB, before, after *model.Channel, info map[string]any, launchSync *string) error {
 	if after.Status == common.ChannelStatusEnabled && before.Status != after.Status && after.OwnedApprovedAt > 0 {
 		alert, err := supplierShareAlert(tx, before, after)
 		if err != nil {

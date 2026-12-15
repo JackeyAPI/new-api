@@ -2,12 +2,15 @@ package controller
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode"
@@ -154,12 +157,17 @@ func supplierBalanceClient(ctx context.Context, client *http.Client) *http.Clien
 	return client
 }
 
+var (
+	errSupplierMultiKeyBalance    = common.NewMessage("Multi-key channels do not support balance queries")
+	errSupplierUnsupportedBalance = common.NewMessage("Not implemented yet")
+)
+
 func querySupplierBalance(ctx context.Context, ch *model.Channel) (float64, error) {
 	if ch.OwnerUserID <= 0 {
 		return 0, gorm.ErrRecordNotFound
 	}
 	if ch.ChannelInfo.IsMultiKey {
-		return 0, common.NewMessage("Multi-key channels do not support balance queries")
+		return 0, errSupplierMultiKeyBalance
 	}
 	cost := 1
 	var fetch func(context.Context, *model.Channel) (float64, error)
@@ -176,7 +184,7 @@ func querySupplierBalance(ctx context.Context, ch *model.Channel) (float64, erro
 	case constant.ChannelTypeSub2API:
 		fetch = queryChannelSub2APIBalance
 	default:
-		return 0, common.NewMessage("Not implemented yet")
+		return 0, errSupplierUnsupportedBalance
 	}
 	// GetSetting repairs malformed legacy settings as a side effect. Reject
 	// them before any upstream request rather than modifying the live row.
@@ -243,14 +251,40 @@ func supplierRefreshBalance(ctx context.Context, identity model.AuthSessionIdent
 	return amount, storeSupplierObservation(ctx, identity, ch, 0, &amount)
 }
 
+// Recheck the requesting user and credential before every outbound operation.
+// The completion path checks them again before storing any measurement.
+func supplierOperationChannel(ctx context.Context, identity model.AuthSessionIdentity, id int) (*model.Channel, error) {
+	if identity.UserID <= 0 || id <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var ch *model.Channel
+	err := model.OwnedChannelTransaction(ctx, identity.UserID, id, func(tx *gorm.DB, current *model.Channel) error {
+		if err := model.ValidateSupplierWriter(tx, identity.UserID, identity); err != nil {
+			return err
+		}
+		ch = current
+		return nil
+	})
+	return ch, err
+}
+
 func SupplierUpdateChannelBalance(c *gin.Context) {
-	ch, ok := supplierByID(c, true)
-	if !ok || !middleware.AllowOwnedChannelProbe(c) {
+	identity, ok := middleware.GetStepUpIdentity(c)
+	if !ok || identity.UserID != c.GetInt("id") {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
-	identity, ok := middleware.GetStepUpIdentity(c)
-	if !ok {
-		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		writeOwnedChannelMutationError(c, gorm.ErrRecordNotFound)
+		return
+	}
+	ch, err := supplierOperationChannel(c.Request.Context(), identity, id)
+	if err != nil {
+		writeOwnedChannelMutationError(c, err)
+		return
+	}
+	if !middleware.AllowOwnedChannelProbe(c) {
 		return
 	}
 	amount, err := supplierRefreshBalance(c.Request.Context(), identity, ch)
@@ -278,9 +312,49 @@ func init() {
 func (op supplierOperation) Type() string { return string(op) }
 
 type supplierOpsPayload struct {
-	OwnerID     int   `json:"owner_id"`
-	TokenID     int   `json:"token_id"`
-	AuthVersion int64 `json:"auth_version"`
+	OwnerID        int    `json:"owner_id"`
+	TokenID        int    `json:"token_id,omitempty"`
+	AuthVersion    int64  `json:"auth_version"`
+	SessionVersion int64  `json:"session_version,omitempty"`
+	SessionRef     string `json:"session_ref,omitempty"`
+}
+
+// Task payloads are visible to platform operators. Bind to one login without
+// putting a session identifier, JWT or refresh secret in the task or logs.
+func (p supplierOpsPayload) sessionRef(op supplierOperation, taskID, sid string) string {
+	return common.GenerateHMAC(fmt.Sprintf("supplier-task/v1/%s/%s/%d/%d/%d/%s", op, taskID, p.OwnerID, p.AuthVersion, p.SessionVersion, sid))
+}
+
+func (p supplierOpsPayload) origin(ctx context.Context, op supplierOperation, taskID string) (model.AuthSessionIdentity, error) {
+	identity := model.AuthSessionIdentity{UserID: p.OwnerID, UserAuthVersion: p.AuthVersion}
+	if p.OwnerID <= 0 || p.AuthVersion <= 0 || taskID == "" {
+		return identity, model.ErrUserSessionInactive
+	}
+	// Existing queued API jobs contain only the token's database ID.
+	if p.TokenID > 0 && p.SessionRef == "" && p.SessionVersion == 0 {
+		identity.SessionID = model.AccessTokenSessionID(p.TokenID)
+		identity.SessionVersion = model.AccessTokenSessionVersion
+		return identity, nil
+	}
+	if p.TokenID != 0 || p.SessionRef == "" || p.SessionVersion <= 0 || common.CryptoSecret == "" {
+		return identity, model.ErrUserSessionInactive
+	}
+	var candidates []string
+	err := model.DB.WithContext(ctx).Model(&model.UserSession{}).
+		Where("user_id = ? AND status = ? AND revoked_at = 0 AND expires_at > ?", p.OwnerID, model.UserSessionStatusActive, common.GetTimestamp()).
+		Where("user_auth_version = ? AND version = ?", p.AuthVersion, p.SessionVersion).
+		Pluck("sid", &candidates).Error
+	if err != nil {
+		return identity, err
+	}
+	for _, sid := range candidates {
+		if hmac.Equal([]byte(p.sessionRef(op, taskID, sid)), []byte(p.SessionRef)) {
+			identity.SessionID = sid
+			identity.SessionVersion = p.SessionVersion
+			return identity, nil
+		}
+	}
+	return identity, model.ErrUserSessionInactive
 }
 
 func SupplierTestAllChannels(c *gin.Context)          { supplierTests.enqueue(c) }
@@ -292,7 +366,7 @@ func (op supplierOperation) enqueue(c *gin.Context) {
 	identity, ok := middleware.GetStepUpIdentity(c)
 	tokenID, pat := model.ParseAccessTokenSessionID(identity.SessionID)
 	owner := c.GetInt("id")
-	if !ok || !pat || owner <= 0 || identity.UserID != owner {
+	if !ok || owner <= 0 || identity.UserID != owner || !pat && (c.Request.Method != http.MethodPost || common.CryptoSecret == "") {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -313,7 +387,12 @@ func (op supplierOperation) enqueue(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		payload, err := common.Marshal(supplierOpsPayload{OwnerID: owner, TokenID: tokenID, AuthVersion: identity.UserAuthVersion})
+		actor := supplierOpsPayload{OwnerID: owner, TokenID: tokenID, AuthVersion: identity.UserAuthVersion}
+		if !pat {
+			actor.SessionVersion = identity.SessionVersion
+			actor.SessionRef = actor.sessionRef(op, id, identity.SessionID)
+		}
+		payload, err := common.Marshal(actor)
 		if err != nil {
 			return err
 		}
@@ -357,19 +436,19 @@ func (op supplierOperation) progress(c *gin.Context) {
 // Channel counts are distinct from the key/endpoint checks inside a channel.
 // A partially checked channel must never be persisted as healthy. Omit keys,
 // upstream errors, and per-check payloads from the durable task state.
-type supplierTestSummary struct {
-	Queried    int              `json:"queried"`
-	Succeeded  int              `json:"succeeded"`
-	Failed     int              `json:"failed"`
-	Skipped    int              `json:"skipped"`
-	FailedIDs  []int            `json:"failed_ids"`
-	SkippedIDs []int            `json:"skipped_ids"`
-	Truncated  bool             `json:"truncated"`
-	Reasons    map[string]int   `json:"reasons"`
-	Checks     ownedProbeCounts `json:"checks"`
+type supplierOperationSummary struct {
+	Queried    int               `json:"queried"`
+	Succeeded  int               `json:"succeeded"`
+	Failed     int               `json:"failed"`
+	Skipped    int               `json:"skipped"`
+	FailedIDs  []int             `json:"failed_ids"`
+	SkippedIDs []int             `json:"skipped_ids"`
+	Truncated  bool              `json:"truncated"`
+	Reasons    map[string]int    `json:"reasons"`
+	Checks     *ownedProbeCounts `json:"checks,omitempty"`
 }
 
-func (s *supplierTestSummary) record(id int, result ownedConnectivityResult) {
+func (s *supplierOperationSummary) recordProbe(id int, result ownedConnectivityResult) {
 	s.Checks.Total += result.Total
 	s.Checks.Succeeded += result.Succeeded
 	s.Checks.Failed += result.Failed
@@ -377,27 +456,132 @@ func (s *supplierTestSummary) record(id int, result ownedConnectivityResult) {
 	if result.Succeeded+result.Failed > 0 {
 		s.Queried++
 	}
-	if result.ErrorCode != "" {
-		s.Reasons[result.ErrorCode]++
-	}
 	switch {
 	case result.Failed > 0:
-		s.Failed++
-		if len(s.FailedIDs) < 256 {
-			s.FailedIDs = append(s.FailedIDs, id)
-		} else {
-			s.Truncated = true
-		}
+		s.failure(id, result.ErrorCode)
 	case result.Skipped > 0 || result.ErrorCode != "" || result.Succeeded == 0:
-		s.Skipped++
-		if len(s.SkippedIDs) < 256 {
-			s.SkippedIDs = append(s.SkippedIDs, id)
-		} else {
-			s.Truncated = true
-		}
+		s.skip(id, result.ErrorCode)
 	default:
 		s.Succeeded++
 	}
+}
+
+func (s *supplierOperationSummary) recordBalance(id int, err error, browser bool) {
+	// Legacy API jobs count every balance attempt. The browser distinguishes
+	// channels for which the adapter or the local budget prevented a query.
+	if browser {
+		if errors.Is(err, errSupplierMultiKeyBalance) || errors.Is(err, errSupplierUnsupportedBalance) {
+			s.skip(id, "unsupported")
+			return
+		}
+		if reason := localProbeDeferral(err); reason != "" {
+			s.skip(id, reason)
+			return
+		}
+	}
+	s.Queried++
+	if err != nil {
+		s.failure(id, "")
+		return
+	}
+	s.Succeeded++
+}
+
+func (s *supplierOperationSummary) failure(id int, reason string) {
+	s.Failed++
+	if reason != "" {
+		s.Reasons[reason]++
+	}
+	if len(s.FailedIDs) < 256 {
+		s.FailedIDs = append(s.FailedIDs, id)
+	} else {
+		s.Truncated = true
+	}
+}
+
+func (s *supplierOperationSummary) skip(id int, reason string) {
+	s.Skipped++
+	if reason != "" {
+		s.Reasons[reason]++
+	}
+	if len(s.SkippedIDs) < 256 {
+		s.SkippedIDs = append(s.SkippedIDs, id)
+	} else {
+		s.Truncated = true
+	}
+}
+
+// A fast first wave can advance the first read. If a periodic read already
+// started, the first follow-up waits for a fresh read at the next slot.
+// All workers share the same one-read-per-second budget for the entire job.
+type supplierJobCheckpoint struct{}
+
+func watchSupplierJob(parent context.Context, active func(context.Context) bool) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	check := func() {
+		readCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if !active(readCtx) {
+			cancel()
+		}
+	}
+	requested, checked := make(chan struct{}), make(chan struct{})
+	request := sync.OnceFunc(func() { close(requested) })
+	first := func() error {
+		request()
+		select {
+		case <-ctx.Done():
+		case <-checked:
+		}
+		// Cancellation reaches the job before all its descendants. Return
+		// the job's decision directly, even if a worker context still looks live.
+		return ctx.Err()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+			return
+		case <-requested:
+		case <-time.After(time.Second):
+		}
+		pending := requested
+		for ctx.Err() == nil {
+			// Inspect the checkpoint BEFORE starting the read. A credential
+			// check from before the first wave finished cannot release it.
+			select {
+			case <-pending:
+				check()
+				close(checked)
+				pending = nil
+			default:
+				check()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	return context.WithValue(ctx, supplierJobCheckpoint{}, first), func() {
+		cancel()
+		<-done
+	}
+}
+
+// A missing owner, a revoked credential and a missing channel can all yield
+// ErrRecordNotFound. Only skip an ID which vanished from a still-valid owner.
+func supplierSnapshotMemberGone(ctx context.Context, identity model.AuthSessionIdentity, id int) bool {
+	var count int64
+	err := model.OwnedChannelTransaction(ctx, identity.UserID, 0, func(tx *gorm.DB, _ *model.Channel) error {
+		if err := model.ValidateSupplierWriter(tx, identity.UserID, identity); err != nil {
+			return err
+		}
+		return tx.Model(&model.Channel{}).Where("owner_user_id = ? AND id = ?", identity.UserID, id).Count(&count).Error
+	})
+	return err == nil && count == 0
 }
 
 func (op supplierOperation) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
@@ -407,25 +591,38 @@ func (op supplierOperation) Run(ctx context.Context, task *model.SystemTask, run
 	failed := func() {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, common.NewMessage("Failed to update channel"))
 	}
-	if task.Type != op.Type() || task.DecodePayload(&p) != nil || p.OwnerID <= 0 || p.TokenID <= 0 {
+	if task.Type != op.Type() || task.DecodePayload(&p) != nil {
 		failed()
 		return
 	}
-	identity := model.AuthSessionIdentity{UserID: p.OwnerID, SessionID: model.AccessTokenSessionID(p.TokenID), UserAuthVersion: p.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}
-	rows := model.DB.WithContext(ctx).Model(&model.Channel{}).Where("owner_user_id = ? AND platform_blocked = ?", p.OwnerID, false)
-	if op == supplierBalances {
-		rows = rows.Where("status = ?", common.ChannelStatusEnabled)
-	} else {
-		rows = rows.Where("status <> ?", common.ChannelStatusManuallyDisabled)
+	identity, err := p.origin(ctx, op, task.TaskID)
+	if err != nil {
+		failed()
+		return
 	}
-	if err := rows.Order("id").Pluck("id", &ids).Error; err != nil {
+	err = model.OwnedChannelTransaction(ctx, p.OwnerID, 0, func(tx *gorm.DB, _ *model.Channel) error {
+		if err := model.ValidateSupplierWriter(tx, p.OwnerID, identity); err != nil {
+			return err
+		}
+		rows := tx.Model(&model.Channel{}).Where("owner_user_id = ? AND platform_blocked = ?", p.OwnerID, false)
+		if op == supplierBalances {
+			rows = rows.Where("status = ?", common.ChannelStatusEnabled)
+		} else {
+			rows = rows.Where("status <> ?", common.ChannelStatusManuallyDisabled)
+		}
+		return rows.Order("id").Pluck("id", &ids).Error
+	})
+	if err != nil {
 		failed()
 		return
 	}
 	report := service.NewSystemTaskProgressReporter(task, runnerID)
-	var summary supplierTestSummary
+	summary := supplierOperationSummary{FailedIDs: []int{}, SkippedIDs: []int{}, Reasons: make(map[string]int)}
+	browser := p.SessionRef != ""
 	if op == supplierTests {
-		summary = supplierTestSummary{FailedIDs: []int{}, SkippedIDs: []int{}, Reasons: make(map[string]int)}
+		summary.Checks = &ownedProbeCounts{}
+	}
+	if op == supplierTests || browser {
 		result = &summary
 		var lastWrite time.Time
 		report = func(processed, total int) {
@@ -441,51 +638,60 @@ func (op supplierOperation) Run(ctx context.Context, task *model.SystemTask, run
 			// partial outcome that is returned once the job finishes.
 			state := struct {
 				service.SystemTaskProgress
-				supplierTestSummary
+				supplierOperationSummary
 			}{service.SystemTaskProgress{Processed: processed, Total: total, Progress: progress}, summary}
 			_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
 		}
 	}
+	ctx, stop := watchSupplierJob(ctx, func(readCtx context.Context) bool {
+		return model.SupplierTaskActorActive(readCtx, identity)
+	})
+	defer stop()
 	report(0, len(ids))
-	queried, failures := 0, 0
-	failedIDs := make([]int, 0)
 	for i, id := range ids {
-		var ch model.Channel
-		err := model.OwnedChannelTransaction(ctx, p.OwnerID, id, func(tx *gorm.DB, current *model.Channel) error {
-			if err := model.ValidateSupplierWriter(tx, p.OwnerID, identity); err != nil {
-				return err
+		ch, err := supplierOperationChannel(ctx, identity, id)
+		var probe ownedConnectivityResult
+		disabled := ch != nil && (ch.PlatformBlocked || ch.Status == common.ChannelStatusManuallyDisabled ||
+			op == supplierBalances && ch.Status != common.ChannelStatusEnabled)
+		if err == nil && !disabled {
+			if op == supplierTests {
+				probe, err = supplierSmoke(ctx, identity, ch)
+			} else {
+				_, err = supplierRefreshBalance(ctx, identity, ch)
 			}
-			ch = *current
-			return nil
-		})
-		if err != nil {
+		}
+		switch {
+		case ctx.Err() != nil || errors.Is(err, model.ErrUserSessionInactive):
 			failed()
 			return
-		}
-		if op == supplierTests {
-			probe := ownedConnectivityResult{ErrorCode: "disabled"}
-			if !ch.PlatformBlocked && ch.Status != common.ChannelStatusManuallyDisabled {
-				probe, err = supplierSmoke(ctx, identity, &ch)
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			if !supplierSnapshotMemberGone(ctx, identity, id) {
+				failed()
+				return
 			}
-			summary.record(id, probe)
-		} else if !ch.PlatformBlocked && ch.Status == common.ChannelStatusEnabled {
-			queried++
-			_, err = supplierRefreshBalance(ctx, identity, &ch)
-			if err != nil {
-				failures++
-				if len(failedIDs) < 256 {
-					failedIDs = append(failedIDs, id)
+			if op == supplierTests {
+				probe.ErrorCode = "deleted"
+				summary.recordProbe(id, probe)
+			} else {
+				if ch != nil {
+					summary.Queried++
 				}
+				summary.skip(id, "deleted")
 			}
-		}
-		if ctx.Err() != nil || errors.Is(err, model.ErrUserSessionInactive) {
+		case ch == nil:
 			failed()
 			return
+		case disabled:
+			summary.skip(id, "disabled")
+		case op == supplierTests:
+			summary.recordProbe(id, probe)
+		default:
+			summary.recordBalance(id, err, browser)
 		}
 		report(i+1, len(ids))
 	}
-	if op == supplierBalances {
-		result = gin.H{"queried": queried, "failed": failures, "failed_ids": failedIDs, "truncated": len(failedIDs) < failures}
+	if op == supplierBalances && !browser {
+		result = gin.H{"queried": summary.Queried, "failed": summary.Failed, "failed_ids": summary.FailedIDs, "truncated": summary.Truncated}
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
 }

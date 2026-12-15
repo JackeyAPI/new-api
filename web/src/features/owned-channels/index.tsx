@@ -23,8 +23,12 @@ import type {
   ColumnFiltersState,
   OnChangeFn,
   PaginationState,
+  RowSelectionState,
+  Table,
 } from '@tanstack/react-table'
 import {
+  Copy,
+  Wallet,
   Download,
   FileText,
   Gauge,
@@ -54,6 +58,7 @@ import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { ProviderBadge } from '@/components/provider-badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -62,6 +67,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   Tooltip,
@@ -80,6 +86,8 @@ import { OwnedFetchModelsDialog } from '@/features/channels/components/dialogs/f
 import { ChannelMutateDrawer } from '@/features/channels/components/drawers/channel-mutate-drawer'
 import {
   CHANNEL_STATUS,
+  CHANNEL_TYPE_NEW_API,
+  CHANNEL_TYPE_SUB2API,
   CHANNEL_STATUS_OPTIONS,
   OWNED_CHANNEL_TYPE_OPTIONS,
 } from '@/features/channels/constants'
@@ -91,6 +99,8 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  copyOwnedChannel,
+  refreshOwnedBalance,
   deleteOwnedChannel,
   getOwnedChannels,
   getMyGrant,
@@ -99,8 +109,14 @@ import {
   testOwnedChannel,
 } from './api'
 import { AutomationDetails } from './components/automation-status'
+import {
+  OwnedBulkActions,
+  OwnedTagActions,
+} from './components/owned-bulk-actions'
 import { SupplierRouteDialog } from './components/route-dialog'
 import { ServiceStatus } from './components/status'
+import { SupplierJobs } from './components/supplier-jobs'
+import { SupplierLogs } from './components/supplier-logs'
 import { ownedProbeFeedback, ownedProbeStatus } from './lib/probe-result'
 import {
   isPlatformDisabled,
@@ -113,13 +129,26 @@ const GrantContext = createContext<SupplierGrant | undefined>(undefined)
 type ActiveDialog =
   | { type: 'create' }
   | {
-      type: 'delete' | 'route' | 'pause' | 'enable' | 'edit' | 'test' | 'models'
+      type:
+        | 'copy'
+        | 'delete'
+        | 'route'
+        | 'pause'
+        | 'enable'
+        | 'edit'
+        | 'test'
+        | 'models'
       channel: OwnedChannel
     }
 
 export function OwnedChannels() {
-  const { t } = useTranslation()
   const userId = useAuthStore((state) => state.auth.user?.id)
+  return <OwnedChannelWorkspace userId={userId} key={userId} />
+}
+
+function OwnedChannelWorkspace({ userId }: { userId: number | undefined }) {
+  const { t } = useTranslation()
+  const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const [pagination, setPagination] = useState<PaginationState>({
     pageIndex: 0,
     pageSize: 20,
@@ -137,6 +166,7 @@ export function OwnedChannels() {
     defaultMode: 'card',
   })
   const resetPage = () => {
+    setRowSelection({})
     setPagination((previous) => ({ ...previous, pageIndex: 0 }))
   }
   const onColumnFiltersChange: OnChangeFn<ColumnFiltersState> = (change) => {
@@ -220,6 +250,19 @@ export function OwnedChannels() {
       ? permissions.data
       : undefined
   const groups = grant?.groups ?? []
+  const copy = useMutation({
+    mutationFn: copyOwnedChannel,
+    retry: false,
+    meta: { errorToast: false },
+    onError: (error) => handleServerError(error),
+    onSuccess: ({ id }) => {
+      setDialog(null)
+      toast.success(t('Draft channel #{{id}} created', { id }))
+      void queryClient.invalidateQueries({
+        queryKey: ['owned-channels', userId],
+      })
+    },
+  })
   const remove = useMutation({
     mutationFn: deleteOwnedChannel,
     retry: false,
@@ -227,6 +270,7 @@ export function OwnedChannels() {
     onError: (error) => handleServerError(error),
     onSuccess: () => {
       setDialog(null)
+      setRowSelection({})
       toast.success(t('Channel deleted successfully'))
       void queryClient.invalidateQueries({
         queryKey: ['owned-channels', userId],
@@ -247,6 +291,20 @@ export function OwnedChannels() {
   })
   const columns = useMemo<ColumnDef<OwnedChannel>[]>(
     () => [
+      {
+        id: 'select',
+        header: ({ table }) => <PageSelection table={table} />,
+        cell: ({ row }) => (
+          <Checkbox
+            checked={row.getIsSelected()}
+            onCheckedChange={(value) => row.toggleSelected(value)}
+            aria-label={t('Select channel #{{id}}', { id: row.original.id })}
+          />
+        ),
+        enableSorting: false,
+        enableHiding: false,
+        size: 40,
+      },
       {
         accessorKey: 'id',
         header: t('ID'),
@@ -350,7 +408,9 @@ export function OwnedChannels() {
     columnFilters,
     onColumnFiltersChange,
     getRowId: (channel) => String(channel.id),
-    enableRowSelection: false,
+    enableRowSelection: true,
+    rowSelection,
+    onRowSelectionChange: setRowSelection,
     manualFiltering: true,
     manualPagination: true,
     manualSorting: true,
@@ -361,6 +421,8 @@ export function OwnedChannels() {
       <SectionPageLayout fixedContent stackActionsOnMobile>
         <SectionPageLayout.Title>{t('Channels')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          <SupplierLogs />
+          <SupplierJobs />
           <ChannelSortControl
             includeWeight
             field={sort.field}
@@ -403,6 +465,8 @@ export function OwnedChannels() {
                   'No channels available. Create your first channel to get started.'
                 )}
                 skeletonKeyPrefix='owned-channel-skeleton'
+                afterTable={<OwnedBulkActions table={table} />}
+                mobileProps={{ enableRowSelection: true }}
                 enableCardView
                 viewMode={viewMode}
                 onViewModeChange={setViewMode}
@@ -417,6 +481,7 @@ export function OwnedChannels() {
                   searchDebounceMs: 500,
                   hasAdditionalFilters: !!group,
                   onReset: () => {
+                    setRowSelection({})
                     modelFilter.resetInput()
                     tagFilter.resetInput()
                     setGroup('')
@@ -427,7 +492,10 @@ export function OwnedChannels() {
                         aria-label={t('Filter by model...')}
                         placeholder={t('Filter by model...')}
                         value={modelFilter.inputValue}
-                        onChange={modelFilter.onChange}
+                        onChange={(e) => {
+                          setRowSelection({})
+                          modelFilter.onChange(e)
+                        }}
                         onCompositionStart={modelFilter.onCompositionStart}
                         onCompositionEnd={modelFilter.onCompositionEnd}
                         className='w-full sm:w-[150px] lg:w-[180px]'
@@ -436,12 +504,23 @@ export function OwnedChannels() {
                         aria-label={t('Filter by exact tag...')}
                         placeholder={t('Filter by exact tag...')}
                         value={tagFilter.inputValue}
-                        onChange={tagFilter.onChange}
+                        onChange={(e) => {
+                          setRowSelection({})
+                          tagFilter.onChange(e)
+                        }}
                         onCompositionStart={tagFilter.onCompositionStart}
                         onCompositionEnd={tagFilter.onCompositionEnd}
                         maxLength={255}
                         className='w-full sm:w-[150px] lg:w-[180px]'
                       />
+                      {filters.tag &&
+                        filters.tag === tagFilter.inputValue.trim() && (
+                          <OwnedTagActions
+                            key={filters.tag}
+                            table={table}
+                            tag={filters.tag}
+                          />
+                        )}
                       <NativeSelect
                         aria-label={t('Filter by exact group...')}
                         value={group}
@@ -490,19 +569,27 @@ export function OwnedChannels() {
                     },
                   ],
                   preActions: (
-                    <Button
-                      variant='ghost'
-                      size='icon'
-                      onClick={() => {
-                        void query.refetch()
-                        void permissions.refetch()
-                      }}
-                      aria-label={t('Refresh')}
-                      aria-busy={query.isFetching}
-                      className='text-muted-foreground hover:text-foreground size-8'
-                    >
-                      <RefreshCw aria-hidden />
-                    </Button>
+                    <>
+                      {viewMode === 'card' && (
+                        <Label className='gap-1.5 text-xs font-normal'>
+                          <PageSelection table={table} labelled />
+                          {t('Select this page')}
+                        </Label>
+                      )}
+                      <Button
+                        variant='ghost'
+                        size='icon'
+                        onClick={() => {
+                          void query.refetch()
+                          void permissions.refetch()
+                        }}
+                        aria-label={t('Refresh')}
+                        aria-busy={query.isFetching}
+                        className='text-muted-foreground hover:text-foreground size-8'
+                      >
+                        <RefreshCw aria-hidden />
+                      </Button>
+                    </>
                   ),
                 }}
               />
@@ -546,6 +633,29 @@ export function OwnedChannels() {
           onOpenChange={(open) => {
             if (!open) setDialog(null)
           }}
+        />
+      )}
+      {dialog?.type === 'copy' && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !copy.isPending) setDialog(null)
+          }}
+          title={t('Copy Channel')}
+          disabled={isPlatformDisabled(dialog.channel)}
+          desc={
+            <>
+              #{dialog.channel.id} · {dialog.channel.name}
+              <br />
+              {isPlatformDisabled(dialog.channel)
+                ? t(PLATFORM_DISABLED_MESSAGE)
+                : t(
+                    'Create a disabled draft with no traffic or routing assignment?'
+                  )}
+            </>
+          }
+          isLoading={copy.isPending}
+          handleConfirm={() => copy.mutate(dialog.channel.id)}
         />
       )}
       {dialog?.type === 'delete' && (
@@ -599,6 +709,26 @@ export function OwnedChannels() {
         />
       )}
     </>
+  )
+}
+
+function PageSelection({
+  table,
+  labelled = false,
+}: {
+  table: Table<OwnedChannel>
+  labelled?: boolean
+}) {
+  const { t } = useTranslation()
+  return (
+    <Checkbox
+      checked={table.getIsAllPageRowsSelected()}
+      indeterminate={table.getIsSomePageRowsSelected()}
+      disabled={!table.getRowModel().rows.length}
+      onCheckedChange={(value) => table.toggleAllPageRowsSelected(value)}
+      aria-label={labelled ? undefined : t('Select this page')}
+      title={labelled ? undefined : t('Select this page')}
+    />
   )
 }
 
@@ -659,6 +789,24 @@ function OwnedChannelActions({
   const statusLabel = enabled ? 'Pause Channel' : 'Enable'
   const edit = () => open({ type: 'edit', channel })
   const test = () => open({ type: 'test', channel })
+  const client = useQueryClient()
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  const balance = useMutation({
+    mutationFn: refreshOwnedBalance,
+    retry: false,
+    meta: { errorToast: false },
+    onError: (error) => handleServerError(error),
+    onSuccess: (amount) => {
+      toast.success(
+        `${t('Balance')} · ${formatCurrencyFromUSD(amount, {
+          digitsLarge: 2,
+          digitsSmall: 4,
+          abbreviate: false,
+        })}`
+      )
+      void client.invalidateQueries({ queryKey: ['owned-channels', userId] })
+    },
+  })
   const probe = useMutation({
     mutationFn: (model: string) => testOwnedChannel(channel.id, [model]),
     meta: { errorToast: false },
@@ -752,6 +900,29 @@ function OwnedChannelActions({
               </DropdownMenuShortcut>
             </DropdownMenuItem>
           )}
+          <DropdownMenuItem
+            disabled={held}
+            onClick={() => open({ type: 'copy', channel })}
+          >
+            {t('Copy Channel')}
+            <DropdownMenuShortcut>
+              <Copy size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+          {!channel.multi_key &&
+            [1, 43, CHANNEL_TYPE_SUB2API, CHANNEL_TYPE_NEW_API].includes(
+              channel.type
+            ) && (
+              <DropdownMenuItem
+                disabled={balance.isPending}
+                onClick={() => balance.mutate(channel.id)}
+              >
+                {t('Update Balance')}
+                <DropdownMenuShortcut>
+                  <Wallet size={16} />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
           <DropdownMenuItem onClick={test}>
             {t('Test Connection')}
             <DropdownMenuShortcut>

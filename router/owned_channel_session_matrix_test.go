@@ -301,6 +301,7 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	require.NotContains(t, selfAudit, "supplier-b")
 	require.NotContains(t, selfAudit, "root_info")
 	require.NotContains(t, selfAudit, "rotated-A-only-R444")
+	m.verifySupplierDashboard(a, b, admin, ca, cb)
 	m.call(a, "GET", "/api/audit", "", "", 403, false)
 	m.call(a, "GET", "/api/audit/self?channel_id="+strconv.Itoa(cb), "", "", 200, false)
 	for _, s := range []*matrixSession{admin, root} {

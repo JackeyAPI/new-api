@@ -40,7 +40,7 @@ export function ownedProbeStatus(result?: OwnedProbeResult): ProbeStatus {
   return result.error || result.error_code ? 'error' : 'success'
 }
 
-function probeReason(code: string | undefined, t: TFunction) {
+export function probeReason(code: string | undefined, t: TFunction) {
   switch (code) {
     case 'busy':
       return t('Connectivity tests are busy; try again shortly')

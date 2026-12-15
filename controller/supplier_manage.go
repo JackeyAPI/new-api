@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -16,10 +20,57 @@ import (
 func SupplierChannelStatus(c *gin.Context) { manageSupplierChannels(c, false) }
 func SupplierDeleteChannel(c *gin.Context) { manageSupplierChannels(c, true) }
 
+func isOwnedDashboardBatch(c *gin.Context) bool {
+	// Use Gin's registered route, not a client-provided Host, path or header.
+	return strings.HasPrefix(c.FullPath(), "/api/owned-channel/") && c.Param("id") == ""
+}
+
+// Browser batch requests must name exactly the fields shown in the confirmation
+// dialog. For instance, a status update sent to /batch must never delete IDs.
+// Keep the supplier API's legacy handling of extra fields separate.
+func decodeOwnedBatch(c *gin.Context, ids *[]int, fields map[string]any) bool {
+	var raw common.RawMessage
+	if common.DecodeJsonBody(c.Request.Body, &raw) != nil || !utf8.Valid(raw) {
+		return false
+	}
+	obj := ojson.ParseBytes(raw)
+	if !obj.IsObject() {
+		return false
+	}
+	fields["ids"] = ids
+	valid := true
+	obj.ForEach(func(key, value ojson.Result) bool {
+		dest, ok := fields[key.Str]
+		delete(fields, key.Str)
+		valid = ok && common.UnmarshalJsonStr(value.Raw, dest) == nil
+		return valid
+	})
+	if !valid || len(fields) != 0 || len(*ids) == 0 {
+		return false
+	}
+	seen := make(map[int]bool, len(*ids))
+	for _, id := range *ids {
+		if id <= 0 || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
 func manageSupplierChannels(c *gin.Context, remove bool) {
 	var req ChannelStatusBatchRequest
 	single := c.Param("id") != ""
-	if (!single || !remove) && common.DecodeJsonBody(c.Request.Body, &req) != nil {
+	if isOwnedDashboardBatch(c) {
+		fields := make(map[string]any, 2)
+		if !remove {
+			fields["status"] = &req.Status
+		}
+		if !decodeOwnedBatch(c, &req.Ids, fields) || !remove && !isManageableChannelStatus(req.Status) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+	} else if (!single || !remove) && common.DecodeJsonBody(c.Request.Body, &req) != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -73,6 +124,7 @@ func setSupplierTagStatus(c *gin.Context, status int) {
 func supplierEnableDestinations(c *gin.Context, ids []int) (map[int]string, error) {
 	validated := make(map[int]string)
 	checked := make(map[string]bool)
+	dashboard := isOwnedDashboardBatch(c)
 	for batch := range slices.Chunk(ids, model.OwnedChannelIDChunk) {
 		var targets []model.Channel
 		if err := supplierRows(c).Select("id", "base_url", "platform_blocked").Where("id IN ?", batch).Find(&targets).Error; err != nil {
@@ -83,22 +135,50 @@ func supplierEnableDestinations(c *gin.Context, ids []int) (map[int]string, erro
 		}
 		for _, target := range targets {
 			if target.PlatformBlocked {
+				if dashboard {
+					// Only report reasons after the entire selection and tag
+					// snapshot have been checked under the owner lock.
+					continue
+				}
 				return nil, errSupplierPlatformBlocked
 			}
-			if target.BaseURL == nil || (!checked[*target.BaseURL] && service.ValidateOwnedChannelBaseURL(c.Request.Context(), *target.BaseURL) != nil) {
+			if target.BaseURL != nil {
+				url := *target.BaseURL
+				if _, seen := checked[url]; !seen {
+					checked[url] = service.ValidateOwnedChannelBaseURL(c.Request.Context(), url) == nil
+				}
+				if checked[url] {
+					validated[target.Id] = url
+					continue
+				}
+			}
+			if !dashboard {
 				return nil, common.NewMessage("Invalid base URL")
 			}
-			checked[*target.BaseURL] = true
-			validated[target.Id] = *target.BaseURL
 		}
 	}
 	return validated, nil
 }
 
+func supplierEnableBlockReason(ch *model.Channel, validated map[int]string) string {
+	if ch.PlatformBlocked {
+		return supplierPlatformBlocked
+	}
+	url, ok := validated[ch.Id]
+	if ch.OwnedApprovedAt <= 0 || !ch.HasOwnedRouteAssignment() || !ok || ch.BaseURL == nil || url != *ch.BaseURL {
+		return "route_incomplete"
+	}
+	if ch.Models == "" || !supportsOwnedChannelAPIKeys(ch) || len(ch.GetKeys()) == 0 || !hasEnabledMultiKey(ch) {
+		return "model_or_key_missing"
+	}
+	return ""
+}
+
 func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove bool, tag string) {
 	ctx, owner := c.Request.Context(), c.GetInt("id")
 	var validated map[int]string
-	if !remove && req.Status == common.ChannelStatusEnabled {
+	enabling := !remove && req.Status == common.ChannelStatusEnabled
+	if enabling {
 		var err error
 		validated, err = supplierEnableDestinations(c, req.Ids)
 		if err != nil {
@@ -107,18 +187,64 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 		}
 	}
 
+	isDashboardBatch := isOwnedDashboardBatch(c)
 	var changed []*model.Channel
+	var blocked []gin.H
+	var blockedTotal int
 	err := model.OwnedChannelBatchTransaction(ctx, owner, req.Ids, func(tx *gorm.DB, rows []model.Channel) error {
-		if tag != "" {
+		if tag != "" || isDashboardBatch {
 			identity, ok := middleware.GetStepUpIdentity(c)
 			if !ok || model.ValidateSupplierWriter(tx, owner, identity) != nil {
 				return common.NewMessage("Unauthorized, insufficient privileges")
+			}
+		}
+		if tag != "" {
+			// Under the same owner lock, also reject channels newly added
+			// to this tag while the browser confirmation was open.
+			if isDashboardBatch {
+				members, err := supplierTagMembers(tx.Select("id", "tag").Order("id"), owner, tag)
+				if err != nil {
+					return err
+				}
+				if len(rows) != len(members) {
+					return model.ErrChannelWeightConflict
+				}
+				for i := range rows {
+					if rows[i].Id != members[i].Id {
+						return model.ErrChannelWeightConflict
+					}
+				}
 			}
 			// A stale tag selection must never affect a subsequently retagged row.
 			for i := range rows {
 				if rows[i].GetTag() != tag {
 					return gorm.ErrRecordNotFound
 				}
+			}
+		}
+		if enabling && isDashboardBatch {
+			// The owner, session, and every selected channel are already
+			// locked. Their shared grant cannot change before commit.
+			grant, err := model.ReadSupplierGrant(tx, owner)
+			if err != nil {
+				return err
+			}
+			for i := range rows {
+				ch := &rows[i]
+				reason := supplierEnableBlockReason(ch, validated)
+				if reason == "" && supplierGrantRequired(grant, ch.GetOtherInfo()) && validateSupplierRoute(ctx, grant, ch) != nil {
+					reason = "route_incomplete"
+				}
+				if reason == "" {
+					continue
+				}
+				blockedTotal++
+				if len(blocked) < 20 {
+					blocked = append(blocked, gin.H{"id": rows[i].Id, "reason": reason})
+				}
+			}
+			if blockedTotal != 0 {
+				return common.NewMessage("Failed to enable channels")
 			}
 		}
 		var launchSync string
@@ -130,13 +256,13 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 					return err
 				}
 			} else {
-				if req.Status == common.ChannelStatusEnabled && ch.PlatformBlocked {
-					return errSupplierPlatformBlocked
-				}
-				if req.Status == common.ChannelStatusEnabled && (ch.OwnedApprovedAt <= 0 || !ch.HasOwnedRouteAssignment() ||
-					ch.BaseURL == nil || validated[ch.Id] != *ch.BaseURL ||
-					ch.Models == "" || !supportsOwnedChannelAPIKeys(ch) || len(ch.GetKeys()) == 0 || !hasEnabledMultiKey(ch)) {
-					return common.NewMessage("Production channel configuration requires platform approval")
+				if enabling && !isDashboardBatch {
+					if reason := supplierEnableBlockReason(ch, validated); reason != "" {
+						if reason == supplierPlatformBlocked {
+							return errSupplierPlatformBlocked
+						}
+						return common.NewMessage("Production channel configuration requires platform approval")
+					}
 				}
 				info := ch.GetOtherInfo()
 				original := *ch
@@ -144,8 +270,14 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 				if !ch.PlatformBlocked {
 					info["status_reason"], info["status_time"] = "manual operation", common.GetTimestamp()
 				}
-				ch.SetOtherInfo(info)
-				if err := guardSupplierMutation(c, tx, &original, ch, &launchSync); err != nil {
+				var err error
+				if enabling && isDashboardBatch {
+					err = recordSupplierMutation(tx, &original, ch, info, &launchSync)
+				} else {
+					ch.SetOtherInfo(info)
+					err = guardSupplierMutation(c, tx, &original, ch, &launchSync)
+				}
+				if err != nil {
 					return err
 				}
 				result := tx.Model(ch).Where("owner_user_id = ?", owner).Select("status", "other_info").Updates(ch)
@@ -187,6 +319,17 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 		}
 		return nil
 	})
+	if blockedTotal != 0 {
+		common.ApiErrorStatus(c, http.StatusOK, err, gin.H{
+			"code": "batch_enable_blocked",
+			"data": gin.H{"blocked": blocked, "total": blockedTotal},
+		})
+		return
+	}
+	if errors.Is(err, model.ErrChannelWeightConflict) {
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Channel changed during verification. Reload and retry"))
+		return
+	}
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
@@ -228,7 +371,12 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 
 func SupplierBatchSetChannelTag(c *gin.Context) {
 	var req ChannelBatch
-	if common.DecodeJsonBody(c.Request.Body, &req) != nil || len(req.Ids) == 0 {
+	if isOwnedDashboardBatch(c) {
+		if !decodeOwnedBatch(c, &req.Ids, map[string]any{"tag": &req.Tag}) || req.Tag != nil && strings.TrimSpace(*req.Tag) == "" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+	} else if common.DecodeJsonBody(c.Request.Body, &req) != nil || len(req.Ids) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}

@@ -192,6 +192,18 @@ func getBalanceBody(ctx context.Context, method, url string, channel *model.Chan
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	// A supplier balance job may need another request for the same key.
+	// Share its first checkpoint with the task timer before continuing.
+	if channel.OwnerUserID > 0 {
+		if checkpoint, ok := ctx.Value(supplierJobCheckpoint{}).(func() error); ok {
+			if err := checkpoint(); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return body, nil
 }
 

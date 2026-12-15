@@ -266,6 +266,7 @@ export function StatementDialog(props: {
       {validMonth && (
         <ResultsTable
           columns={columns}
+          enableSorting={props.platform}
           data={
             statement?.slice(
               pagination.pageIndex * pagination.pageSize,

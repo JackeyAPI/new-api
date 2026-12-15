@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"slices"
 
@@ -93,6 +94,29 @@ func ValidateSupplierWriter(tx *gorm.DB, owner int, identity AuthSessionIdentity
 		}
 	}
 	return nil
+}
+
+// SupplierTaskActorActive is a cancellation signal only. It doesn't grant
+// permission to write. Use one non-locking read of the original credential
+// and its owner, without trusting cached identities or loading secrets.
+func SupplierTaskActorActive(ctx context.Context, identity AuthSessionIdentity) bool {
+	if identity.UserID <= 0 || identity.UserAuthVersion <= 0 || identity.SessionID == "" || identity.SessionVersion <= 0 {
+		return false
+	}
+	db := DB.WithContext(ctx)
+	owner := db.Model(&User{}).Select("id").Where("id = ? AND role = ? AND status = ? AND auth_version = ?",
+		identity.UserID, common.RoleChannelAdminUser, common.UserStatusEnabled, identity.UserAuthVersion)
+	if id, ok := ParseAccessTokenSessionID(identity.SessionID); ok {
+		var token UserAccessToken
+		row := db.Select("scopes", "expires_at").Where("id = ? AND user_id IN (?)", id, owner).Limit(1).Find(&token)
+		return identity.SessionVersion == AccessTokenSessionVersion && row.Error == nil && row.RowsAffected == 1 &&
+			token.ValidSupplierGrant(common.GetTimestamp()) && slices.Contains(token.GetScopes(), SupplierWriteScope)
+	}
+	var n int64
+	err := db.Model(&UserSession{}).Where("user_id IN (?) AND sid = ? AND version = ? AND user_auth_version = ?",
+		owner, identity.SessionID, identity.SessionVersion, identity.UserAuthVersion).
+		Where("status = ? AND revoked_at = 0 AND expires_at > ?", UserSessionStatusActive, common.GetTimestamp()).Count(&n).Error
+	return err == nil && n == 1
 }
 
 // Capture the exact task ID rather than looking up the newest task after

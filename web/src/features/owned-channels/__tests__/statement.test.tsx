@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, test, vi } from 'vitest'
 
@@ -73,6 +79,11 @@ test.each([false, true])(
       target: { value: '2024-02' },
     })
     await screen.findByText('model-0')
+    if (!platform) {
+      for (const header of screen.getAllByRole('columnheader')) {
+        expect(within(header).queryByRole('button')).toBeNull()
+      }
+    }
     expect(screen.queryByText('=formula')).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Download CSV' }))
     await waitFor(() =>

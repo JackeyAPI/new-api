@@ -29,6 +29,7 @@ import { ErrorState } from '@/components/error-state'
 
 type ResultsTableProps<T> = {
   columns: ColumnDef<T>[]
+  enableSorting?: boolean
   data: T[]
   total: number
   pagination: PaginationState
@@ -45,6 +46,7 @@ export function ResultsTable<T>(props: ResultsTableProps<T>) {
     data: props.data,
     state: { pagination: props.pagination },
     getCoreRowModel: getCoreRowModel(),
+    enableSorting: props.enableSorting ?? false,
     manualPagination: true,
     rowCount: props.total,
     onPaginationChange: props.onPaginationChange,

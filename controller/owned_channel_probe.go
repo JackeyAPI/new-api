@@ -39,6 +39,7 @@ type OwnedProbeTransportKey struct{}
 
 const (
 	maxOwnedProbeChecks    = 256
+	ownedProbeConcurrency  = 4
 	ownedProbeBatchTimeout = 45 * time.Second
 )
 
@@ -384,13 +385,19 @@ func (p *ownedProbePlan) runBatch(ctx context.Context, start, count int, results
 	}
 	attempts := make([]attempt, count)
 	checks, checkCtx := errgroup.WithContext(ctx)
-	checks.SetLimit(4)
+	checks.SetLimit(ownedProbeConcurrency)
+	checkpoint, _ := ctx.Value(supplierJobCheckpoint{}).(func() error)
 	deadline, _ := ctx.Deadline()
 	for index := range count {
 		if checkCtx.Err() != nil || !time.Now().Before(deadline) {
 			break
 		}
 		checks.Go(func() error {
+			// Wait for a slot before the task's shared checkpoint. No
+			// database reads are added to manual or recovery probes.
+			if checkpoint != nil && start+index >= ownedProbeConcurrency && checkCtx.Err() == nil && checkpoint() != nil {
+				return nil
+			}
 			// SetLimit can block submission across a deadline. The deadline
 			// may pass before the timer goroutine propagates cancellation.
 			if checkCtx.Err() != nil || !time.Now().Before(deadline) {
