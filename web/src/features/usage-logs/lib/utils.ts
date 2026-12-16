@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 /**
  * Utility functions for usage logs feature
  */
+import { t } from 'i18next'
+
 import {
+  ChannelOwnerFilterError,
   getAllLogs,
   getUserLogs,
   getAllMidjourneyLogs,
@@ -160,8 +163,32 @@ export function buildApiParams(config: {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   isAdmin: boolean
+  isRoot?: boolean
 }): GetLogsParams {
   const { page, pageSize, searchParams, columnFilters = [], isAdmin } = config
+  const ownerId =
+    isAdmin && config.isRoot ? searchParams.owner_user_id : undefined
+  if (
+    ownerId !== undefined &&
+    (typeof ownerId !== 'number' ||
+      !Number.isSafeInteger(ownerId) ||
+      ownerId < 0)
+  ) {
+    throw new ChannelOwnerFilterError(t('Invalid parameters'))
+  }
+
+  // Legacy filters treat invalid channel IDs as all channels. Never widen a
+  // supplier-specific export or query when a malformed ID was entered.
+  const parseChannel = (raw: unknown) => {
+    const id = Number(raw)
+    if (
+      ownerId !== undefined &&
+      (!Number.isSafeInteger(id) || id < 0 || String(id) !== String(raw))
+    ) {
+      throw new ChannelOwnerFilterError(t('Invalid parameters'))
+    }
+    return id || 0
+  }
 
   // Helper to process type parameter (single value from array)
   const processType = (value: unknown): number | undefined => {
@@ -187,8 +214,9 @@ export function buildApiParams(config: {
     ...(searchParams.model ? { model_name: String(searchParams.model) } : {}),
     ...(searchParams.token ? { token_name: String(searchParams.token) } : {}),
     ...(searchParams.group ? { group: String(searchParams.group) } : {}),
+    ...(ownerId !== undefined ? { owner_user_id: ownerId } : {}),
     ...(isAdmin && searchParams.channel
-      ? { channel: Number(searchParams.channel) || 0 }
+      ? { channel: parseChannel(searchParams.channel) }
       : {}),
     ...(isAdmin && searchParams.username
       ? { username: String(searchParams.username) }
@@ -221,7 +249,7 @@ export function buildApiParams(config: {
           params.group = String(value)
           break
         case 'channel':
-          if (isAdmin) params.channel = Number(value) || 0
+          if (isAdmin) params.channel = parseChannel(value)
           break
         case 'username':
           if (isAdmin) params.username = String(value)
@@ -253,6 +281,7 @@ export async function fetchLogsByCategory(
       searchParams,
       columnFilters,
       isAdmin,
+      isRoot: config.isRoot,
     })
     return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
   }

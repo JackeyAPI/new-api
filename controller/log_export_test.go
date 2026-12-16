@@ -33,6 +33,11 @@ func callLogHandler(t *testing.T, handler gin.HandlerFunc, userId int, role int,
 	ctx.Set("id", userId)
 	ctx.Set("role", role)
 	handler(ctx)
+	var confirmedOwner string
+	if role == common.RoleRootUser {
+		confirmedOwner = ctx.Query("owner_user_id")
+	}
+	require.Equal(t, confirmedOwner, recorder.Result().Header.Get("X-Channel-Owner-Id"))
 	var lines []map[string]any
 	for line := range strings.SplitSeq(strings.TrimSpace(recorder.Body.String()), "\n") {
 		var value map[string]any
@@ -102,7 +107,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			}
 			db, isolatedDSN := newAuditTestDatabase(t, tc.kind, dsn)
 			mainDB, mainType := db, tc.typ
-			if tc.kind == "clickhouse" {
+			if tc.kind == "clickhouse" || tc.kind == "sqlite" {
 				mainDB, _ = newAuditTestDatabase(t, "sqlite", "")
 				mainType = common.DatabaseTypeSQLite
 			}
@@ -177,7 +182,106 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
+
+			t.Run("root_channel_owner", verifyRootLogOwnerScope)
 		})
+	}
+}
+
+func verifyRootLogOwnerScope(t *testing.T) {
+	now := common.GetTimestamp()
+	channels := []model.Channel{
+		{Id: 10, Name: "a", OwnerUserID: 41},
+		{Id: 11, Name: "a-paused", OwnerUserID: 41, PlatformBlocked: true, Status: common.ChannelStatusManuallyDisabled},
+		{Id: 12, Name: "b", OwnerUserID: 42},
+		{Id: 13, Name: "deleted", OwnerUserID: 41},
+	}
+	require.NoError(t, model.DB.Create(&channels).Error)
+	rows := []model.Log{
+		{ChannelId: 10, Type: model.LogTypeConsume, CreatedAt: now - 1, RequestId: "active", Group: "alpha", Username: "alice", PromptTokens: 8, CompletionTokens: 2, Quota: 5},
+		{ChannelId: 11, Type: model.LogTypeConsume, CreatedAt: now - 2, RequestId: "paused", Group: "beta", TokenName: "Model test", PromptTokens: 15, CompletionTokens: 5, Quota: 7},
+		{ChannelId: 12, Type: model.LogTypeConsume, CreatedAt: now - 3, RequestId: "foreign", Group: "alpha", Username: "alice", PromptTokens: 50, Quota: 100},
+		{ChannelId: 13, Type: model.LogTypeConsume, CreatedAt: now - 4, RequestId: "deleted", PromptTokens: 100, Quota: 200},
+		{ChannelId: 10, Type: model.LogTypeError, CreatedAt: now - 5, RequestId: "error", PromptTokens: 100, Quota: 400},
+		{ChannelId: 10, Type: model.LogTypeConsume, CreatedAt: now - 180, RequestId: "older", PromptTokens: 100, Quota: 11},
+	}
+	for i := range rows {
+		require.NoError(t, model.LOG_DB.Create(&rows[i]).Error)
+	}
+	require.NoError(t, model.DB.Delete(&model.Channel{}, 13).Error)
+	for _, tc := range []struct {
+		query           string
+		ids             []any
+		quota, rpm, tpm int
+	}{
+		{"owner_user_id=41", []any{"active", "paused", "error", "older"}, 23, 2, 30},
+		{"owner_user_id=41&channel=11", []any{"paused"}, 7, 1, 20},
+		{"owner_user_id=41&group=alpha&username=alice", []any{"active"}, 5, 1, 10},
+		{"owner_user_id=41&request_id=older", []any{"older"}, 11, 0, 0},
+		{"owner_user_id=41&type=5", []any{"error"}, 0, 0, 0},
+		{fmt.Sprintf("owner_user_id=41&end_timestamp=%d", now-120), []any{"older"}, 11, 2, 30},
+		{"owner_user_id=41&channel=12", []any{}, 0, 0, 0},
+		{"owner_user_id=41&channel=13", []any{}, 0, 0, 0},
+		{"owner_user_id=43", []any{}, 0, 0, 0},
+		{"owner_user_id=42", []any{"foreign"}, 100, 1, 50},
+		{"owner_user_id=0", []any{"b-1", "a-1"}, 30, 0, 0},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			query := fmt.Sprintf("start_timestamp=%d&%s", now-7200, tc.query)
+			listed := callLogHandler(t, GetAllLogs, 3, common.RoleRootUser, query+"&page_size=1")[0]
+			require.Equal(t, true, listed["success"])
+			data := listed["data"].(map[string]any)
+			assert.EqualValues(t, len(tc.ids), data["total"])
+			if len(tc.ids) > 0 {
+				require.Len(t, data["items"], 1)
+				assert.Equal(t, tc.ids[0], data["items"].([]any)[0].(map[string]any)["request_id"])
+			}
+			exports := callLogHandler(t, ExportAllLogs, 3, common.RoleRootUser, query)
+			require.Len(t, exports, len(tc.ids)+1)
+			assert.Equal(t, tc.ids, exportedRequestIds(exports))
+			require.Equal(t, true, exports[len(tc.ids)]["success"])
+			assert.EqualValues(t, len(tc.ids), exports[len(tc.ids)]["data"].(map[string]any)["count"])
+			stats := callLogHandler(t, GetLogsStat, 3, common.RoleRootUser, query)[0]
+			require.Equal(t, true, stats["success"])
+			assert.Equal(t, map[string]any{"quota": float64(tc.quota), "rpm": float64(tc.rpm), "tpm": float64(tc.tpm)}, stats["data"])
+		})
+	}
+	// Deletion removes the owner association, never the underlying usage.
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		export := callLogHandler(t, ExportAllLogs, 3, role, "channel=13")
+		assert.Equal(t, []any{"deleted"}, exportedRequestIds(export))
+		stats := callLogHandler(t, GetLogsStat, 3, role, "channel=13&type=5&request_id=other")[0]
+		assert.Equal(t, map[string]any{"quota": float64(200), "rpm": float64(1), "tpm": float64(100)}, stats["data"])
+	}
+}
+
+func TestLogOwnerFilterRejected(t *testing.T) {
+	reject := func(handler gin.HandlerFunc, role int, query string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/log?"+query, nil)
+		c.Set("role", role)
+		handler(c)
+		assert.Equal(t, status, w.Code, query)
+		assert.NotContains(t, w.Header().Get("Content-Type"), "ndjson")
+		assert.NotContains(t, w.Body.String(), `"data"`)
+	}
+	for _, h := range []gin.HandlerFunc{GetAllLogs, GetLogsStat, ExportAllLogs} {
+		for _, q := range []string{
+			"owner_user_id=", "owner_user_id=-1", "owner_user_id=x", "owner_user_id=1&owner_user_id=2", "owner_user_id[]=1",
+			"owner_user_id=1&channel=bad", "owner_user_id=1&channel=1&channel=2", "owner_user_id=1&channel[]=1", "owner_user_id=1&channel_id=1",
+		} {
+			reject(h, common.RoleRootUser, q, http.StatusBadRequest)
+		}
+		for _, role := range []int{common.RoleAdminUser, common.RoleCommonUser, common.RoleChannelAdminUser} {
+			reject(h, role, "owner_user_id=0", http.StatusForbidden)
+		}
+	}
+	for _, h := range []gin.HandlerFunc{GetUserLogs, GetLogsSelfStat, ExportUserLogs, GetLogByKey} {
+		for _, role := range []int{common.RoleRootUser, common.RoleAdminUser, common.RoleCommonUser} {
+			reject(h, role, "owner_user_id=1", http.StatusForbidden)
+		}
 	}
 }
 

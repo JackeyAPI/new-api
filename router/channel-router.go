@@ -41,6 +41,7 @@ func joinPaths(absolutePath, relativePath string) string {
 func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	// Register separately so the admin and root guards do not run (and audit)
 	// the same request twice. No delegated channel permission grants this API.
+	apiRouter.GET("/channel/owners", middleware.RootAuth(), middleware.DisableCache(), controller.GetRootChannelOwners)
 	grants := apiRouter.Group("/channel/supplier-grants", middleware.RootAuth(), middleware.DisableCache())
 	grants.GET("/:id", controller.GetSupplierGrant)
 	grants.PUT("/:id", middleware.CriticalRateLimit(), controller.PutSupplierGrant)

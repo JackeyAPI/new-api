@@ -187,7 +187,7 @@ function WeightDialog(props: Selection & { close: () => void }) {
       showCloseButton={!busy}
       footer={
         <>
-          {preview ? (
+          {preview && (
             <Button
               variant='outline'
               disabled={busy}
@@ -195,7 +195,8 @@ function WeightDialog(props: Selection & { close: () => void }) {
             >
               {t('Back')}
             </Button>
-          ) : (
+          )}
+          {!preview && !props.initial.owner && (
             <Button
               variant='outline'
               disabled={busy}

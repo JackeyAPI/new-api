@@ -24,6 +24,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 const channelsSearchSchema = z.object({
+  owner_user_id: z.number().int().nonnegative().optional(),
   page: z.number().optional().catch(1),
   pageSize: z.number().optional().catch(undefined),
   filter: z.string().optional().catch(''),
@@ -34,11 +35,13 @@ const channelsSearchSchema = z.object({
 })
 
 export const Route = createFileRoute('/_authenticated/channels/')({
-  beforeLoad: () => {
+  beforeLoad: ({ search }) => {
     const { auth } = useAuthStore.getState()
 
     if (
       !auth.user ||
+      (search.owner_user_id !== undefined &&
+        auth.user.role !== ROLE.SUPER_ADMIN) ||
       (auth.user.role < ROLE.ADMIN && auth.user.role !== ROLE.CHANNEL_ADMIN)
     ) {
       throw redirect({

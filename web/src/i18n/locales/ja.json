@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "チャネル提供者の絞り込みは現在利用できません。ページを更新して再試行してください。",
+    "Channel supplier": "チャネル提供者",
+    "All channel suppliers": "すべてのチャネル提供者",
+    "Platform / unassigned": "プラットフォーム / 未割り当て",
+    "Multiple channel suppliers": "複数のチャネル提供者",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "{{owner}} の「{{tag}}」タグが付いたすべてのチャネルが対象です。他のフィルターで非表示のチャネルも含まれます。",
+    "Set {{field}} to {{value}}?": "{{field}} を {{value}} に設定しますか？",
+    "Enable all channels tagged “{{tag}}” across all owners?": "すべての所有者の「{{tag}}」タグが付いたチャネルを有効にしますか？",
+    "Disable all channels tagged “{{tag}}” across all owners?": "すべての所有者の「{{tag}}」タグが付いたチャネルを無効にしますか？",
     "Unable to enable this batch. No changes were made.": "一括で有効化できません。チャネルの状態は変更されていません。",
     "Incomplete routing configuration": "ルーティング設定が不完全です",
     "Missing model or enabled key": "モデルまたは有効なキーがありません",

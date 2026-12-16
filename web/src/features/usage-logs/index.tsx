@@ -62,6 +62,7 @@ function UsageLogsContent() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const params = route.useParams()
+  const ownerId = route.useSearch({ select: (search) => search.owner_user_id })
   const activeCategory: UsageLogsSectionId =
     params.section && isUsageLogsSectionId(params.section)
       ? params.section
@@ -114,10 +115,23 @@ function UsageLogsContent() {
   const handleViewScopeChange = useCallback(
     (scope: string) => {
       if (scope === 'all' || scope === 'self') {
+        if (scope === 'self' && ownerId !== undefined) {
+          void navigate({
+            from: '/usage-logs/$section',
+            to: '/usage-logs/$section',
+            params: { section: activeCategory },
+            search: (previous) => ({
+              ...previous,
+              owner_user_id: undefined,
+              page: 1,
+            }),
+            replace: true,
+          })
+        }
         setViewScope(scope as LogsViewScope)
       }
     },
-    [setViewScope]
+    [setViewScope, ownerId, navigate, activeCategory]
   )
 
   const pageMeta =

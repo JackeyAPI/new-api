@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "Bộ lọc nhà cung cấp kênh chưa khả dụng. Hãy tải lại trang rồi thử lại.",
+    "Channel supplier": "Nhà cung cấp kênh",
+    "All channel suppliers": "Tất cả nhà cung cấp kênh",
+    "Platform / unassigned": "Nền tảng / chưa gán",
+    "Multiple channel suppliers": "Nhiều nhà cung cấp kênh",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "Thao tác áp dụng cho mọi kênh của {{owner}} có nhãn “{{tag}}”, kể cả các kênh bị bộ lọc khác ẩn.",
+    "Set {{field}} to {{value}}?": "Đặt {{field}} thành {{value}}?",
+    "Enable all channels tagged “{{tag}}” across all owners?": "Bật tất cả kênh có nhãn “{{tag}}” của mọi chủ sở hữu?",
+    "Disable all channels tagged “{{tag}}” across all owners?": "Tắt tất cả kênh có nhãn “{{tag}}” của mọi chủ sở hữu?",
     "Unable to enable this batch. No changes were made.": "Không thể bật hàng loạt. Trạng thái các kênh vẫn giữ nguyên.",
     "Incomplete routing configuration": "Cấu hình định tuyến chưa đầy đủ",
     "Missing model or enabled key": "Thiếu mô hình hoặc khóa đang bật",

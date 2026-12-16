@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import { Settings2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -39,6 +39,8 @@ import { ChannelsPrimaryButtons } from './components/channels-primary-buttons'
 import { ChannelsProvider } from './components/channels-provider'
 import { ChannelsTable } from './components/channels-table'
 
+const route = getRouteApi('/_authenticated/channels/')
+
 export function Channels() {
   const isChannelAdmin = useAuthStore(
     (state) => state.auth.user?.role === ROLE.CHANNEL_ADMIN
@@ -51,6 +53,7 @@ function PlatformChannels() {
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
+  const { owner_user_id } = route.useSearch()
   const channelOpsQuery = useQuery({
     queryKey: ['channel-ops'],
     queryFn: async () => requireServerSuccess(await getChannelOps()),
@@ -94,7 +97,7 @@ function PlatformChannels() {
   }
 
   return (
-    <ChannelsProvider>
+    <ChannelsProvider ownerUserId={isRoot ? owner_user_id : undefined}>
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>
           <span className='flex min-w-0 items-center gap-2'>

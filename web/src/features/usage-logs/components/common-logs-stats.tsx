@@ -25,7 +25,7 @@ import { formatLogQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
-import { getLogStats, getUserLogStats } from '../api'
+import { ChannelOwnerFilterError, getLogStats, getUserLogStats } from '../api'
 import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams } from '../lib/utils'
 import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
@@ -50,12 +50,17 @@ function StatBadge(props: {
 
 export function CommonLogsStats() {
   const { t } = useTranslation()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const { isAdminView: isAdmin, isRootView, viewAccess } = useLogsViewScope()
   const searchParams = route.useSearch()
+  const ownerId = isRootView ? searchParams.owner_user_id : undefined
   const { sensitiveVisible } = useUsageLogsContext()
 
-  const { data: stats, isLoading } = useQuery({
-    queryKey: ['usage-logs-stats', isAdmin, searchParams],
+  const {
+    data: stats,
+    isLoading,
+    error,
+  } = useQuery({
+    queryKey: ['usage-logs-stats', viewAccess, ownerId, searchParams],
     queryFn: async () => {
       const params = buildApiParams({
         page: 1,
@@ -63,6 +68,7 @@ export function CommonLogsStats() {
         searchParams,
         columnFilters: [],
         isAdmin,
+        isRoot: isRootView,
       })
 
       const result = isAdmin
@@ -73,8 +79,20 @@ export function CommonLogsStats() {
         ? result.data || DEFAULT_LOG_STATS
         : DEFAULT_LOG_STATS
     },
-    placeholderData: (previousData) => previousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === viewAccess &&
+      previousQuery.queryKey[2] === ownerId
+        ? previousData
+        : undefined,
   })
+
+  if (error instanceof ChannelOwnerFilterError) {
+    return (
+      <p role='alert' className='text-destructive text-sm'>
+        {error.message}
+      </p>
+    )
+  }
 
   if (isLoading) {
     return (

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api, getFreshAuthHeaders, type ApiRequestConfig } from '@/lib/api'
+import { requireOwnerFilter } from '@/lib/channel-owner'
 import { createServerError } from '@/lib/server-error-message'
 
 import type { UsageLog } from './data/schema'
@@ -41,6 +42,8 @@ function buildApiPath(endpoint: string, isAdmin: boolean): string {
   return isAdmin ? endpoint : `${endpoint}/self`
 }
 
+export { ChannelOwnerFilterError } from '@/lib/channel-owner'
+
 async function fetchLogs<T>(
   endpoint: string,
   params: T,
@@ -54,6 +57,7 @@ async function fetchLogs<T>(
   })
   const path = buildApiPath(endpoint, isAdmin)
   const res = await api.get(`${path}?${queryParams}`)
+  requireOwnerFilter(queryParams.get('owner_user_id'), res.headers)
   return res.data
 }
 
@@ -67,6 +71,7 @@ async function fetchLogStats<T>(
   )
   const path = buildApiPath(endpoint, isAdmin)
   const res = await api.get(`${path}/stat?${queryParams}`)
+  requireOwnerFilter(queryParams.get('owner_user_id'), res.headers)
   return res.data
 }
 
@@ -78,14 +83,14 @@ export const getAllLogs = (params: GetLogsParams = {}) =>
   fetchLogs('/api/log', params, true)
 
 export const getUserLogs = (
-  params: Omit<GetLogsParams, 'username' | 'channel'> = {}
+  params: Omit<GetLogsParams, 'username' | 'channel' | 'owner_user_id'> = {}
 ) => fetchLogs('/api/log', params, false)
 
 export const getLogStats = (params: GetLogStatsParams = {}) =>
   fetchLogStats('/api/log', params, true)
 
 export const getUserLogStats = (
-  params: Omit<GetLogStatsParams, 'username' | 'channel'> = {}
+  params: Omit<GetLogStatsParams, 'username' | 'channel' | 'owner_user_id'> = {}
 ) => fetchLogStats('/api/log', params, false)
 
 /**
@@ -114,6 +119,11 @@ export async function exportLogs(
     throw createServerError(body ?? { status: response.status })
   }
 
+  requireOwnerFilter(
+    queryParams.get('owner_user_id'),
+    response.headers,
+    response.body
+  )
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''

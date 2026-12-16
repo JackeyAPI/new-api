@@ -55,7 +55,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function setup(role: number = ROLE.SUPER_ADMIN, checked: number[] = []) {
+function setup(
+  role: number = ROLE.SUPER_ADMIN,
+  checked: number[] = [],
+  owner?: string
+) {
   useAuthStore.setState({
     auth: { ...original.auth, user: { id: 1, username: 'tester', role } },
   })
@@ -70,7 +74,7 @@ function setup(role: number = ROLE.SUPER_ADMIN, checked: number[] = []) {
       priority: 1,
       group: 'A',
       models: 'M',
-      owner_user_id: id === 6 ? 9 : 0,
+      owner_user_id: [2, 6].includes(id) ? 9 : 0,
       weight: id >= 5 ? 0 : 1,
       protected: id === 4,
       status: id === 3 ? 2 : 1,
@@ -99,7 +103,11 @@ function setup(role: number = ROLE.SUPER_ADMIN, checked: number[] = []) {
   render(
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={client}>
-        <WeightButton page={[1, 3, 4, 5, 6]} checked={checked} initial={{}} />
+        <WeightButton
+          page={[1, 3, 4, 5, 6]}
+          checked={checked}
+          initial={owner ? { owner } : {}}
+        />
       </QueryClientProvider>
     </I18nextProvider>
   )
@@ -295,3 +303,27 @@ it('disables confirmation for an empty preview', async () => {
   expect(screen.getByDisplayValue('5')).toBeDefined()
   expect(post).toHaveBeenCalledTimes(1)
 })
+
+it.each([
+  ['0', 1],
+  ['9', 2],
+] as const)(
+  'keeps owner %s fixed across all pages and filter resets',
+  async (owner, id) => {
+    const { user, post } = setup(ROLE.SUPER_ADMIN, [], owner)
+    await user.click(screen.getByText('Batch weights'))
+    await user.selectOptions(await screen.findByLabelText('Scope'), 'all')
+    await user.click(screen.getByText('Reset filters'))
+    const input = screen.getByLabelText('Owner ID')
+    expect(input).toHaveValue(owner)
+    expect(input).toBeDisabled()
+    expect(screen.queryByText('History')).toBeNull()
+    await user.click(screen.getByText('×10'))
+    await user.click(screen.getByRole('button', { name: /^Preview/ }))
+    await screen.findByText('Apply changes')
+    expect(post).toHaveBeenCalledWith(
+      `${base}/preview`,
+      expect.objectContaining({ ids: [id] })
+    )
+  }
+)

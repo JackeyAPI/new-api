@@ -48,10 +48,10 @@ const DEFAULT_MAX_RANGE_DAYS = 365
  * downloads the logs of the current view with the page's other filters as a
  * CSV file. Administrators in the all-users view export every user's logs.
  */
-export function ExportLogsDialog() {
+export function ExportLogsDialog(props: { ownerPending?: boolean }) {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
-  const { canManageScope, isAdminView } = useLogsViewScope()
+  const { canManageScope, isAdminView, isRootView } = useLogsViewScope()
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
@@ -64,8 +64,11 @@ export function ExportLogsDialog() {
   const startMs = range.start?.getTime()
   const endMs = range.end?.getTime()
   let rangeError: string | null = null
-  if (!isAdminView && searchParams.upstreamRequestId) {
-    // A bookmarked admin filter must never expand to an unfiltered download.
+  if (
+    (!isAdminView && searchParams.upstreamRequestId) ||
+    (!isRootView && searchParams.owner_user_id !== undefined)
+  ) {
+    // A bookmarked privileged filter must never expand to an unfiltered download.
     rangeError = t('You do not have permission to perform this action.')
   } else if (startMs !== undefined && endMs !== undefined) {
     if (endMs < startMs) {
@@ -111,6 +114,7 @@ export function ExportLogsDialog() {
             pageSize: 1,
             searchParams,
             isAdmin: isAdminView,
+            isRoot: isRootView,
           }),
           p: undefined,
           page_size: undefined,
@@ -145,7 +149,16 @@ export function ExportLogsDialog() {
       open={open}
       onOpenChange={handleOpenChange}
       trigger={
-        <Button type='button' variant='outline'>
+        <Button
+          type='button'
+          variant='outline'
+          disabled={props.ownerPending}
+          title={
+            props.ownerPending
+              ? t('Adjust filters, then search to refresh the logs.')
+              : undefined
+          }
+        >
           {t('Export')}
         </Button>
       }

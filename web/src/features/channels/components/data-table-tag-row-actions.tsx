@@ -19,8 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
 import { Power, PowerOff, Pencil, Edit } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
 import { Button } from '@/components/ui/button'
 import {
@@ -33,7 +35,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
+import { useTagScope } from '../hooks/use-tag-scope'
 import { handleEnableTagChannels, handleDisableTagChannels } from '../lib'
 import type { Channel } from '../types'
 import { useChannels } from './channels-provider'
@@ -48,15 +53,21 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const { setOpen, setCurrentTag } = useChannels()
   const queryClient = useQueryClient()
 
+  const { ownerUserId, hint } = useTagScope(tag)
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
+  const [pending, setPending] = useState<'enable' | 'disable'>()
   if (!tag) return null
 
-  const handleEnableAll = () => {
-    handleEnableTagChannels(tag, queryClient)
+  const apply = (action: 'enable' | 'disable') => {
+    const update =
+      action === 'enable' ? handleEnableTagChannels : handleDisableTagChannels
+    void update(tag, queryClient, ownerUserId)
+    setPending(undefined)
   }
-
-  const handleDisableAll = () => {
-    handleDisableTagChannels(tag, queryClient)
-  }
+  const request = (action: 'enable' | 'disable') =>
+    isRoot ? setPending(action) : apply(action)
 
   const handleBatchEdit = () => {
     setCurrentTag(tag)
@@ -98,7 +109,7 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         <DropdownMenuSeparator />
 
         {/* Enable All */}
-        <DropdownMenuItem onClick={handleEnableAll}>
+        <DropdownMenuItem onClick={() => request('enable')}>
           {t('Enable All')}
           <DropdownMenuShortcut>
             <Power size={16} />
@@ -106,13 +117,37 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         </DropdownMenuItem>
 
         {/* Disable All */}
-        <DropdownMenuItem onClick={handleDisableAll}>
+        <DropdownMenuItem onClick={() => request('disable')}>
           {t('Disable All')}
           <DropdownMenuShortcut>
             <PowerOff size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
       </DataTableRowActionMenu>
+      {pending && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setPending(undefined)
+          }}
+          title={t('Confirm Batch Update')}
+          desc={
+            hint ??
+            (pending === 'enable'
+              ? t('Enable all channels tagged “{{tag}}” across all owners?', {
+                  tag,
+                })
+              : t('Disable all channels tagged “{{tag}}” across all owners?', {
+                  tag,
+                }))
+          }
+          confirmText={
+            pending === 'enable' ? t('Enable All') : t('Disable All')
+          }
+          handleConfirm={() => apply(pending)}
+          destructive={pending === 'disable'}
+        />
+      )}
     </div>
   )
 }

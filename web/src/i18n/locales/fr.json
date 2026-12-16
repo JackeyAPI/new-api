@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "Le filtre par fournisseur de canaux est indisponible. Actualisez la page et réessayez.",
+    "Channel supplier": "Fournisseur de canal",
+    "All channel suppliers": "Tous les fournisseurs de canaux",
+    "Platform / unassigned": "Plateforme / non attribué",
+    "Multiple channel suppliers": "Plusieurs fournisseurs de canaux",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "Tous les canaux de {{owner}} portant le tag « {{tag}} » seront modifiés, y compris ceux masqués par les autres filtres.",
+    "Set {{field}} to {{value}}?": "Définir {{field}} sur {{value}} ?",
+    "Enable all channels tagged “{{tag}}” across all owners?": "Activer tous les canaux portant le tag « {{tag}} », tous propriétaires confondus ?",
+    "Disable all channels tagged “{{tag}}” across all owners?": "Désactiver tous les canaux portant le tag « {{tag}} », tous propriétaires confondus ?",
     "Unable to enable this batch. No changes were made.": "Impossible d’activer ce lot. Aucune modification n’a été apportée.",
     "Incomplete routing configuration": "Configuration de routage incomplète",
     "Missing model or enabled key": "Modèle ou clé active manquants",

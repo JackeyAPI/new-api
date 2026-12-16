@@ -136,6 +136,7 @@ function ChannelCardComponent<
                     </div>
                   )}
                   {nameCell}
+                  {renderCell('owner_user_id')}
                 </div>
                 <div
                   data-column-id='priority'

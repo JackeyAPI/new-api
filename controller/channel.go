@@ -180,8 +180,8 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
-	query := model.DB.Model(&model.Channel{})
+func buildChannelListQuery(scope model.ChannelOwnerScope, group string, statusFilter int, typeFilter int) *gorm.DB {
+	query := scope.Apply(model.DB.Model(&model.Channel{}))
 	query = model.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)
 	if typeFilter >= 0 {
@@ -224,6 +224,11 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 }
 
 func GetAllChannels(c *gin.Context) {
+	owner, ok := rootChannelOwnerFilter(c)
+	if !ok {
+		return
+	}
+	scope := model.ChannelOwnerScope{OwnerID: owner}
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*model.Channel, 0)
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
@@ -245,13 +250,13 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(scope, groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = model.CountChannelTags(buildChannelListQuery(scope, groupFilter, statusFilter, typeFilter))
 		if err != nil {
 			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count tags. Please try again later")
@@ -262,7 +267,7 @@ func GetAllChannels(c *gin.Context) {
 				continue
 			}
 			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
+			err := sortOptions.Apply(buildChannelListQuery(scope, groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
 				Omit("key").
 				Find(&tagChannels).Error
 			if err != nil {
@@ -273,13 +278,13 @@ func GetAllChannels(c *gin.Context) {
 			channelData = append(channelData, tagChannels...)
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		if err := buildChannelListQuery(scope, groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
 			common.SysError(common.LogText("failed to count channels: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count channels. Please try again later")
 			return
 		}
 
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+		err := sortOptions.Apply(buildChannelListQuery(scope, groupFilter, statusFilter, typeFilter)).
 			Limit(pageInfo.GetPageSize()).
 			Offset(pageInfo.GetStartIdx()).
 			Omit("key").
@@ -291,11 +296,13 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
-	for _, datum := range channelData {
-		clearChannelInfo(datum)
+	items, err := channelListItems(c, channelData)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
+	countQuery := buildChannelListQuery(scope, groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
 		Count int64
@@ -310,7 +317,7 @@ func GetAllChannels(c *gin.Context) {
 		typeCounts[r.Type] = r.Count
 	}
 	common.ApiSuccess(c, gin.H{
-		"items":       channelData,
+		"items":       items,
 		"total":       total,
 		"page":        pageInfo.GetPage(),
 		"page_size":   pageInfo.GetPageSize(),
@@ -396,6 +403,11 @@ func FixChannelsAbilities(c *gin.Context) {
 }
 
 func SearchChannels(c *gin.Context) {
+	owner, ok := rootChannelOwnerFilter(c)
+	if !ok {
+		return
+	}
+	scope := model.ChannelOwnerScope{OwnerID: owner}
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
@@ -406,7 +418,7 @@ func SearchChannels(c *gin.Context) {
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
+		tags, err := scope.SearchTags(keyword, group, modelKeyword, idSort)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -414,7 +426,7 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
+				err := sortOptions.Apply(buildChannelListQuery(scope, group, -1, -1).Where("tag = ?", *tag)).
 					Omit("key").
 					Find(&tagChannels).Error
 				if err != nil {
@@ -425,7 +437,7 @@ func SearchChannels(c *gin.Context) {
 			}
 		}
 	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+		channels, err := scope.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -486,15 +498,17 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
-	for _, datum := range pagedData {
-		clearChannelInfo(datum)
+	items, err := channelListItems(c, pagedData)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"items":       pagedData,
+			"items":       items,
 			"total":       total,
 			"type_counts": typeCounts,
 		},
@@ -1124,15 +1138,13 @@ func platformStatusHook(c *gin.Context, selection *gorm.DB, status int, action, 
 }
 
 func DisableTagChannels(c *gin.Context) {
-	channelTag := ChannelTag{}
-	err := c.ShouldBindJSON(&channelTag)
-	if err != nil || channelTag.Tag == "" {
-		common.ApiErrorT(c, "Invalid parameters")
+	channelTag, scope, ok := readPlatformChannelTag(c)
+	if !ok {
 		return
 	}
 	var ids []int
 	audit := recordOwnedPlatformChange(c, "channel.tag_disable", "platform_tag_disable")
-	err = model.DisableChannelByTag(channelTag.Tag, func(tx *gorm.DB, before, after *model.Channel) error {
+	err := scope.DisableChannelByTag(channelTag.Tag, func(tx *gorm.DB, before, after *model.Channel) error {
 		ids = append(ids, after.Id)
 		return audit(tx, before, after)
 	})
@@ -1141,7 +1153,7 @@ func DisableTagChannels(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	recordManageAudit(c, "channel.tag_disable", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.tag_disable", map[string]any{
 		"tag": channelTag.Tag,
 	})
 	closeActiveChannelWebSockets(ids)
@@ -1153,22 +1165,20 @@ func DisableTagChannels(c *gin.Context) {
 }
 
 func EnableTagChannels(c *gin.Context) {
-	channelTag := ChannelTag{}
-	err := c.ShouldBindJSON(&channelTag)
-	if err != nil || channelTag.Tag == "" {
-		common.ApiErrorT(c, "Invalid parameters")
+	channelTag, scope, ok := readPlatformChannelTag(c)
+	if !ok {
 		return
 	}
-	hook, err := platformStatusHook(c, model.DB.Where("tag = ?", channelTag.Tag), common.ChannelStatusEnabled, "channel.tag_enable", "platform_tag_enable")
+	hook, err := platformStatusHook(c, scope.Apply(model.DB.Where("tag = ?", channelTag.Tag)), common.ChannelStatusEnabled, "channel.tag_enable", "platform_tag_enable")
 	if err == nil {
-		err = model.EnableChannelByTag(channelTag.Tag, hook)
+		err = scope.EnableChannelByTag(channelTag.Tag, hook)
 	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
-	recordManageAudit(c, "channel.tag_enable", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.tag_enable", map[string]any{
 		"tag": channelTag.Tag,
 	})
 	c.JSON(http.StatusOK, gin.H{
@@ -1179,14 +1189,8 @@ func EnableTagChannels(c *gin.Context) {
 }
 
 func EditTagChannels(c *gin.Context) {
-	channelTag := ChannelTag{}
-	err := c.ShouldBindJSON(&channelTag)
-	if err != nil {
-		common.ApiErrorT(c, "Invalid parameters")
-		return
-	}
-	if channelTag.Tag == "" {
-		common.ApiErrorT(c, "Tag cannot be empty")
+	channelTag, scope, ok := readPlatformChannelTag(c)
+	if !ok {
 		return
 	}
 	// The original tag editor keeps its ChannelWrite route permission.
@@ -1213,7 +1217,7 @@ func EditTagChannels(c *gin.Context) {
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
 	audit := recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit")
-	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
+	err := scope.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
 		if after.OwnerUserID != 0 && needsOwnedAdmission(before, after) {
 			return common.NewMessage("Verify and save production changes in the individual channel editor")
 		}
@@ -1224,7 +1228,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	recordManageAudit(c, "channel.tag_edit", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.tag_edit", map[string]any{
 		"tag": channelTag.Tag,
 	})
 	c.JSON(http.StatusOK, gin.H{
@@ -1892,19 +1896,27 @@ func FetchModels(c *gin.Context) {
 }
 
 func BatchSetChannelTag(c *gin.Context) {
-	channelBatch := ChannelBatch{}
+	owner, ok := rootChannelOwnerFilter(c)
+	if !ok {
+		return
+	}
+	scope := model.ChannelOwnerScope{OwnerID: owner}
+	var channelBatch struct {
+		ChannelBatch
+		BodyOwner json.RawMessage `json:"owner_user_id"`
+	}
 	err := c.ShouldBindJSON(&channelBatch)
-	if err != nil || len(channelBatch.Ids) == 0 {
+	if err != nil || len(channelBatch.Ids) == 0 || channelBatch.BodyOwner != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag, recordOwnedPlatformChange(c, "channel.tag_batch_set", "platform_tag_set"))
+	err = scope.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag, recordOwnedPlatformChange(c, "channel.tag_batch_set", "platform_tag_set"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
-	recordManageAudit(c, "channel.tag_batch_set", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.tag_batch_set", map[string]any{
 		"count": len(channelBatch.Ids),
 	})
 	c.JSON(http.StatusOK, gin.H{
@@ -1916,13 +1928,18 @@ func BatchSetChannelTag(c *gin.Context) {
 }
 
 func GetTagModels(c *gin.Context) {
+	owner, ok := rootChannelOwnerFilter(c)
+	if !ok {
+		return
+	}
+	scope := model.ChannelOwnerScope{OwnerID: owner}
 	tag := c.Query("tag")
 	if tag == "" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Tag cannot be empty"))
 		return
 	}
 
-	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
+	channels, err := scope.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,

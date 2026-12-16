@@ -30,6 +30,7 @@ import { useState, useMemo, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
+import { ChannelOwnerFilter } from '@/components/channel-owner-filter'
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
@@ -48,7 +49,11 @@ import {
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { hasPermission } from '@/lib/admin-permissions'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import { ROLE } from '@/lib/roles'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -113,7 +118,11 @@ export function ChannelsTable() {
     sensitiveVisible,
     setSensitiveVisible,
     priorityActionContainer,
+    ownerUserId,
   } = useChannels()
+  const user = useAuthStore((state) => state.auth.user)
+  const isRoot = user?.role === ROLE.SUPER_ADMIN
+  const navigate = route.useNavigate()
   const isMobile = useMediaQuery('(max-width: 640px)')
 
   const idSort = sorting[0]?.id === 'id'
@@ -129,7 +138,7 @@ export function ChannelsTable() {
     ensurePageInRange,
   } = useTableUrlState({
     search: route.useSearch(),
-    navigate: route.useNavigate(),
+    navigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
@@ -232,78 +241,48 @@ export function ChannelsTable() {
     [groupsData]
   )
 
-  // Fetch channels data
-  // eslint-disable-next-line @tanstack/query/exhaustive-deps
+  const listParams = {
+    ...(ownerUserId === undefined ? {} : { owner_user_id: ownerUserId }),
+    ...(shouldSearch ? { keyword: globalFilter, model: modelFilter } : {}),
+    group:
+      groupFilter.length > 0 && !groupFilter.includes('all')
+        ? groupFilter[0]
+        : undefined,
+    status:
+      statusFilter.length > 0 && !statusFilter.includes('all')
+        ? statusFilter[0]
+        : undefined,
+    type:
+      typeFilter.length > 0 && !typeFilter.includes('all')
+        ? Number(typeFilter[0])
+        : undefined,
+    tag_mode: enableTagMode,
+    id_sort: idSort,
+    ...sortParams,
+    p: pagination.pageIndex + 1,
+    page_size: pagination.pageSize,
+  }
   const { data, isLoading, isFetching, refetch } = useQuery({
-    queryKey: channelsQueryKeys.list({
-      keyword: globalFilter,
-      model: modelFilter,
-      group:
-        groupFilter.length > 0 && !groupFilter.includes('all')
-          ? groupFilter[0]
-          : undefined,
-      status:
-        statusFilter.length > 0 && !statusFilter.includes('all')
-          ? statusFilter[0]
-          : undefined,
-      type:
-        typeFilter.length > 0 && !typeFilter.includes('all')
-          ? Number(typeFilter[0])
-          : undefined,
-      tag_mode: enableTagMode,
-      id_sort: idSort,
-      ...sortParams,
-      p: pagination.pageIndex + 1,
-      page_size: pagination.pageSize,
-    }),
+    queryKey: channelsQueryKeys.list({ ...listParams, isRoot }),
     queryFn: async () => {
-      if (shouldSearch) {
-        return requireServerSuccess(
-          await searchChannels({
-            keyword: globalFilter,
-            model: modelFilter,
-            group:
-              groupFilter.length > 0 && !groupFilter.includes('all')
-                ? groupFilter[0]
-                : undefined,
-            status:
-              statusFilter.length > 0 && !statusFilter.includes('all')
-                ? statusFilter[0]
-                : undefined,
-            type:
-              typeFilter.length > 0 && !typeFilter.includes('all')
-                ? Number(typeFilter[0])
-                : undefined,
-            tag_mode: enableTagMode,
-            id_sort: idSort,
-            ...sortParams,
-            p: pagination.pageIndex + 1,
-            page_size: pagination.pageSize,
-          })
+      const response = requireServerSuccess(
+        await (shouldSearch
+          ? searchChannels(listParams)
+          : getChannels(listParams))
+      )
+      // Never present selectable cross-owner rows if an older node ignores the filter.
+      if (
+        ownerUserId !== undefined &&
+        response.data?.items?.some(
+          (channel) => channel.owner_user_id !== ownerUserId
         )
-      } else {
-        return requireServerSuccess(
-          await getChannels({
-            group:
-              groupFilter.length > 0 && !groupFilter.includes('all')
-                ? groupFilter[0]
-                : undefined,
-            status:
-              statusFilter.length > 0 && !statusFilter.includes('all')
-                ? statusFilter[0]
-                : undefined,
-            type:
-              typeFilter.length > 0 && !typeFilter.includes('all')
-                ? Number(typeFilter[0])
-                : undefined,
-            tag_mode: enableTagMode,
-            id_sort: idSort,
-            ...sortParams,
-            p: pagination.pageIndex + 1,
-            page_size: pagination.pageSize,
-          })
+      ) {
+        throw createServerError(
+          undefined,
+          t('Failed to fetch channels. Please try again later')
         )
       }
+      return response
     },
     placeholderData: (previousData) => previousData,
   })
@@ -326,7 +305,6 @@ export function ChannelsTable() {
     storageKey: CHANNELS_VIEW_MODE_STORAGE_KEY,
     defaultMode: 'card',
   })
-  const user = useAuthStore((state) => state.auth.user)
   const sortField = (sorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
   const sortDesc = sorting[0]?.desc ?? true
@@ -379,7 +357,10 @@ export function ChannelsTable() {
   )
 
   // Reuse the same handle cell in the table and channel cards.
-  const baseColumns = useChannelsColumns({ enableSelection: batchMode })
+  const baseColumns = useChannelsColumns({
+    enableSelection: batchMode,
+    showOwner: isRoot,
+  })
   const columns = useMemo<ColumnDef<Channel>[]>(
     () =>
       reorderActive
@@ -514,6 +495,7 @@ export function ChannelsTable() {
                 .map(([key]) => Number(key.slice(8)))}
               page={(data?.data?.items ?? []).map((c) => c.id)}
               initial={{
+                owner: ownerUserId?.toString() ?? '',
                 name: globalFilter?.trim() || '',
                 model: modelFilter.trim(),
                 type:
@@ -561,6 +543,7 @@ export function ChannelsTable() {
           onViewModeChange={setViewMode}
           renderCard={(row, { isSelected }) => (
             <ChannelCard
+              key={batchMode ? 'selection' : 'browse'}
               row={row}
               isSelected={isSelected}
               sensitiveVisible={sensitiveVisible}
@@ -574,18 +557,41 @@ export function ChannelsTable() {
             collapsibleOnMobile: true,
             searchPlaceholder: t('Filter by name, ID, or key...'),
             searchDebounceMs: 500,
+            hasAdditionalFilters: ownerUserId !== undefined,
             onReset: () => {
               resetModelFilterInput()
+              if (ownerUserId !== undefined) {
+                void navigate({
+                  search: (prev) => ({ pageSize: prev.pageSize }),
+                })
+              }
             },
             additionalSearch: (
-              <Input
-                placeholder={t('Filter by model...')}
-                value={modelFilterInput}
-                onChange={onModelFilterInputChange}
-                onCompositionStart={onModelFilterCompositionStart}
-                onCompositionEnd={onModelFilterCompositionEnd}
-                className='w-full sm:w-[150px] lg:w-[180px]'
-              />
+              <>
+                <Input
+                  placeholder={t('Filter by model...')}
+                  value={modelFilterInput}
+                  onChange={onModelFilterInputChange}
+                  onCompositionStart={onModelFilterCompositionStart}
+                  onCompositionEnd={onModelFilterCompositionEnd}
+                  className='w-full sm:w-[150px] lg:w-[180px]'
+                />
+                {isRoot && (
+                  <ChannelOwnerFilter
+                    value={ownerUserId}
+                    masked={!sensitiveVisible}
+                    onChange={(value) =>
+                      void navigate({
+                        search: (prev) => ({
+                          ...prev,
+                          page: undefined,
+                          owner_user_id: value,
+                        }),
+                      })
+                    }
+                  />
+                )}
+              </>
             ),
             filters: [
               {

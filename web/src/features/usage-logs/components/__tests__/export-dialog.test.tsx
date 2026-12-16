@@ -111,12 +111,13 @@ function renderExport(options: {
   return router
 }
 
-function mockExportResponse(lines: unknown[]) {
-  return vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValue(
-      new Response(lines.map((line) => JSON.stringify(line)).join('\n'))
-    )
+function mockExportResponse(lines: unknown[], owner?: number) {
+  return vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(lines.map((line) => JSON.stringify(line)).join('\n'), {
+      headers:
+        owner === undefined ? {} : { 'X-Channel-Owner-Id': String(owner) },
+    })
+  )
 }
 
 const recentRange = () => ({
@@ -160,6 +161,87 @@ it('blocks a stale upstream filter instead of exporting every personal row', asy
   ).toBeDisabled()
   expect(fetchSpy).not.toHaveBeenCalled()
 })
+
+it.each([42, 0])(
+  'exports only the selected owner %d together with the channel and group filters',
+  async (owner) => {
+    const fetchSpy = mockExportResponse(
+      [{ success: true, data: { count: 0 } }],
+      owner
+    )
+    renderExport({
+      role: ROLE.SUPER_ADMIN,
+      search: {
+        ...recentRange(),
+        owner_user_id: owner,
+        channel: 27,
+        group: 'vip',
+      },
+    })
+    await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+    await userEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+    )
+
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledOnce())
+    const url = new URL(String(fetchSpy.mock.calls[0][0]), 'http://localhost')
+    expect(url.pathname).toBe('/api/log/export')
+    expect(url.searchParams.get('owner_user_id')).toBe(String(owner))
+    expect(url.searchParams.get('channel')).toBe('27')
+    expect(url.searchParams.get('group')).toBe('vip')
+  }
+)
+
+it.each([null, '12', '00'])(
+  'cancels the export before reading any records when the owner acknowledgment is %s instead of 0',
+  async (header) => {
+    const response = new Response(
+      '{"id":1}\n{"success":true,"data":{"count":1}}',
+      {
+        headers: header === null ? {} : { 'X-Channel-Owner-Id': header },
+      }
+    )
+    const body = response.body
+    if (!body) throw new Error('Missing export stream')
+    const cancel = vi.spyOn(body, 'cancel')
+    const getReader = vi.spyOn(body, 'getReader')
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response)
+    const error = vi.spyOn(toast, 'error')
+    renderExport({
+      role: ROLE.SUPER_ADMIN,
+      search: { ...recentRange(), owner_user_id: 0 },
+    })
+    await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+    await userEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+    )
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        'Channel supplier filter is unavailable. Refresh and try again.'
+      )
+    )
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(getReader).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+  }
+)
+
+it.each([ROLE.ADMIN, ROLE.USER])(
+  'refuses a bookmarked owner export for role %d instead of broadening it',
+  async (role) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    renderExport({ role, search: { ...recentRange(), owner_user_id: 0 } })
+    await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'You do not have permission to perform this action.'
+    )
+    expect(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+    ).toBeDisabled()
+    expect(fetchSpy).not.toHaveBeenCalled()
+  }
+)
 
 it('blocks a range longer than the configured limit before any request', async () => {
   const fetchSpy = vi.spyOn(globalThis, 'fetch')

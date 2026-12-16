@@ -123,7 +123,15 @@ export function WeightEditor(
     >
       <fieldset disabled={props.busy} className='min-w-0 space-y-4'>
         <WeightScope
-          {...{ scope, setScope, filters, setFilters, includeZero, setZero }}
+          {...{ scope, setScope, filters, includeZero, setZero }}
+          ownerLocked={Boolean(props.initial.owner)}
+          setFilters={(next) =>
+            setFilters(
+              props.initial.owner
+                ? { ...next, owner: props.initial.owner }
+                : next
+            )
+          }
           canSelect={Boolean(props.checked.length)}
         />
         <div className='flex flex-wrap gap-2'>

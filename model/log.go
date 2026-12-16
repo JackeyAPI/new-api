@@ -478,8 +478,9 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-// LogFilter is the usage-log search shared by the log list and the log export.
-// Username, Channel and UpstreamRequestId are administrator filters.
+// LogFilter is shared by the usage log list, statistics and export.
+// Only Root can select a ChannelOwner. A selection refers to currently
+// existing channels, including disabled ones.
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -488,6 +489,7 @@ type LogFilter struct {
 	Username          string
 	TokenName         string
 	Channel           int
+	ChannelOwner      ChannelOwnerScope
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
@@ -495,7 +497,7 @@ type LogFilter struct {
 
 // Enforce the projection boundary for internal callers as well as the API.
 func (f LogFilter) applyUser(tx *gorm.DB, userId int) (*gorm.DB, error) {
-	if f.UpstreamRequestId != "" {
+	if f.UpstreamRequestId != "" || f.ChannelOwner.OwnerID != nil {
 		return nil, common.NewMessage("You do not have permission to perform this action.")
 	}
 	return f.apply(tx.Where("logs.user_id = ?", userId))
@@ -527,11 +529,26 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.EndTimestamp != 0 {
 		tx = tx.Where("logs.created_at <= ?", f.EndTimestamp)
 	}
-	if f.Channel != 0 {
+	if f.ChannelOwner.OwnerID != nil {
+		// The channel and log databases can live on separate servers. Resolve
+		// the intersection once, including disabled channels, before paging.
+		q := f.ChannelOwner.Apply(DB.WithContext(tx.Statement.Context).Model(&Channel{}))
+		if f.Channel != 0 {
+			q = q.Where("id = ?", f.Channel)
+		}
+		var ids []int
+		if err := q.Pluck("id", &ids).Error; err != nil {
+			return nil, common.NewMessage("Failed to query logs")
+		}
+		if len(ids) == 0 {
+			return tx.Where("1 = 0"), nil
+		}
+		tx = tx.Where("logs.channel_id IN ?", ids)
+	} else if f.Channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
 	}
 	if f.Group != "" {
-		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
+		tx = tx.Where("logs."+tx.Statement.Quote("group")+" = ?", f.Group)
 	}
 	return tx, nil
 }
@@ -630,6 +647,9 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // administrator with role sees it. Rows are read one at a time, so an export
 // never holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
+	if filter.ChannelOwner.OwnerID != nil && role != common.RoleRootUser {
+		return common.NewMessage("You do not have permission to perform this action.")
+	}
 	tx, err := filter.apply(LOG_DB.WithContext(ctx))
 	if err != nil {
 		return err
@@ -701,47 +721,40 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
+	return LogFilter{
+		Type: logType, StartTimestamp: startTimestamp, EndTimestamp: endTimestamp,
+		ModelName: modelName, Username: username, TokenName: tokenName, Channel: channel, Group: group,
+	}.UsageStats()
+}
 
-	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
-
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+// UsageStats keeps the panel's two time bases: total consumption for the
+// requested interval, and live RPM/TPM for the latest 60 seconds.
+func (f LogFilter) UsageStats() (stat Stat, err error) {
+	start, end := f.StartTimestamp, f.EndTimestamp
+	f.StartTimestamp, f.EndTimestamp = 0, 0
+	if f.ChannelOwner.OwnerID == nil {
+		// The legacy panel always summarizes consumption, independent of
+		// request identifiers and the list's log type selector.
+		f.RequestId, f.UpstreamRequestId = "", ""
+	} else if f.Type != LogTypeUnknown && f.Type != LogTypeConsume {
+		return stat, nil
+	}
+	f.Type = LogTypeConsume
+	base, err := f.apply(LOG_DB.Table("logs"))
+	if err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
+	// Fork after resolving ownership so both aggregates use the same IDs.
+	base = base.Session(&gorm.Session{})
+	tx := base.Select("COALESCE(sum(quota), 0) quota")
+	if start != 0 {
+		tx = tx.Where("created_at >= ?", start)
 	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
+	if end != 0 {
+		tx = tx.Where("created_at <= ?", end)
 	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
-	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
-	}
-
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-
-	// 只统计最近60秒的rpm和tpm
-	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+	rpmTpmQuery := base.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm").
+		Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
 
 	// 执行查询
 	if err := tx.Scan(&stat).Error; err != nil {

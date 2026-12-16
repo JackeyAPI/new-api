@@ -245,10 +245,14 @@ export async function handleUpdateTagField(
   fieldName: 'priority' | 'weight',
   value: number,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  ownerUserId?: number
 ): Promise<void> {
   try {
-    const params = { tag, [fieldName]: value }
+    const params = {
+      tag,
+      [fieldName]: value,
+      ...(ownerUserId === undefined ? {} : { owner_user_id: ownerUserId }),
+    }
     const response = await editTagChannels(params)
     if (response.success) {
       // Show success toast with field name
@@ -262,7 +266,6 @@ export async function handleUpdateTagField(
         })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-      onSuccess?.()
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
@@ -495,7 +498,8 @@ export async function handleBatchSetTag(
   ids: number[],
   tag: string | null,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  ownerUserId?: number
 ): Promise<void> {
   if (ids.length === 0) {
     toast.error(i18next.t('No channels selected'))
@@ -503,7 +507,7 @@ export async function handleBatchSetTag(
   }
 
   try {
-    const response = await batchSetChannelTag({ ids, tag })
+    const response = await batchSetChannelTag({ ids, tag }, ownerUserId)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.TAG_SET))
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
@@ -526,16 +530,15 @@ export async function handleBatchSetTag(
 export async function handleEnableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  ownerUserId?: number
 ): Promise<void> {
   try {
-    const response = await enableTagChannels(tag)
+    const response = await enableTagChannels(tag, ownerUserId)
     if (response.success) {
       toast.success(
         i18next.t('Enabled all channels with tag: {{tag}}', { tag })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-      onSuccess?.()
     } else {
       handleServerError(response, i18next.t('Failed to enable tag channels'))
     }
@@ -550,16 +553,15 @@ export async function handleEnableTagChannels(
 export async function handleDisableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  ownerUserId?: number
 ): Promise<void> {
   try {
-    const response = await disableTagChannels(tag)
+    const response = await disableTagChannels(tag, ownerUserId)
     if (response.success) {
       toast.success(
         i18next.t('Disabled all channels with tag: {{tag}}', { tag })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-      onSuccess?.()
     } else {
       handleServerError(response, i18next.t('Failed to disable tag channels'))
     }

@@ -37,6 +37,7 @@ import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { ChannelOwnerFilterError } from '../api'
 import {
   DEFAULT_LOGS_DATA,
   LOG_TYPE_ALL_VALUE,
@@ -97,6 +98,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   } = useLogsViewScope()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = route.useSearch()
+  const ownerId =
+    isRoot && logCategory === 'common' ? searchParams.owner_user_id : undefined
   const userId = useAuthStore((state) => state.auth.user?.id)
   const { data: showBillingSource = false } = useQuery({
     queryKey: ['usage-log-billing-source', isAdmin, userId],
@@ -162,11 +165,17 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const { data, isLoading, isFetching } = useQuery({
+  const {
+    data: resultData,
+    isLoading,
+    isFetching,
+    error,
+  } = useQuery({
     queryKey: [
       'logs',
       logCategory,
       viewAccess,
+      ownerId,
       pagination.pageIndex + 1,
       pagination.pageSize,
       columnFilters,
@@ -177,6 +186,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         isAdmin,
+        isRoot,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
@@ -192,7 +202,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     placeholderData: (previousData, previousQuery) => {
       if (
         previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === viewAccess
+        previousQuery.queryKey[2] === viewAccess &&
+        previousQuery.queryKey[3] === ownerId
       ) {
         return previousData
       }
@@ -200,6 +211,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     },
   })
 
+  const ownerError = error instanceof ChannelOwnerFilterError ? error : null
+  const data = ownerError ? undefined : resultData
   const logs = data?.items || []
   const columns = useColumnsByCategory(
     logCategory,
@@ -228,6 +241,10 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   })
 
   const isCommon = logCategory === 'common'
+  const emptyTitle = ownerError ? t('Failed to load logs') : t('No Logs Found')
+  const emptyDescription =
+    ownerError?.message ??
+    t('No usage logs available. Logs will appear here once API calls are made.')
 
   return (
     <DataTablePage
@@ -236,10 +253,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       columns={columns as ColumnDef<Record<string, unknown>>[]}
       isLoading={isLoadingData}
       isFetching={isFetching}
-      emptyTitle={t('No Logs Found')}
-      emptyDescription={t(
-        'No usage logs available. Logs will appear here once API calls are made.'
-      )}
+      emptyTitle={emptyTitle}
+      emptyDescription={emptyDescription}
       skeletonKeyPrefix='usage-log-skeleton'
       applyHeaderSize
       tableClassName={cn(
@@ -250,11 +265,16 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
           table={table}
           isLoading={isLoadingData}
           logCategory={logCategory}
+          emptyTitle={emptyTitle}
+          emptyDescription={emptyDescription}
         />
       }
       toolbar={
         isCommon ? (
-          <CommonLogsFilterBar table={table} />
+          <CommonLogsFilterBar
+            key={`${viewAccess}-${ownerId ?? 'all'}`}
+            table={table}
+          />
         ) : (
           <TaskLogsFilterBar table={table} logCategory={logCategory} />
         )

@@ -195,6 +195,14 @@ func TestOwnedChannelRealSessionMatrix(t *testing.T) {
 	const keyA = "private-fixture-for-owner-a-A111"
 	const keyB = "private-fixture-for-owner-b-B222"
 	ca, cb := create(a, "only-a", keyA), create(b, "only-b", keyB)
+	owners := string(m.call(root, "GET", "/api/channel/owners", "", "", 200, true))
+	require.Contains(t, owners, "supplier-a")
+	require.Contains(t, owners, "supplier-b")
+	require.NotContains(t, owners, "site-admin")
+	for _, actor := range []*matrixSession{a, admin} {
+		m.call(actor, "GET", "/api/channel/owners", "", "", 403, false)
+		m.call(actor, "GET", "/api/channel/?owner_user_id=0", "", "", 403, false)
+	}
 	prefix := func(id int) string { return "/api/owned-channel/" + strconv.Itoa(id) }
 	previewModel := func(id int) string {
 		return fmt.Sprintf(`{"channel_id":%d,"type":1,"base_url":"https://1.1.1.1"}`, id)

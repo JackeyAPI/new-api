@@ -69,6 +69,7 @@ import {
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
 } from '../constants'
+import { useTagScope } from '../hooks/use-tag-scope'
 import {
   useChannelBalanceQueryable,
   useChannelModelFetchable,
@@ -218,6 +219,7 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
+  const { ownerUserId, hint } = useTagScope(tag)
 
   return (
     <>
@@ -233,14 +235,32 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
-        desc={t(
-          'Set priority to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
-          { value: pendingValue, tag }
-        )}
+        desc={
+          hint ? (
+            <>
+              {t('Set {{field}} to {{value}}?', {
+                field: t('Priority'),
+                value: pendingValue,
+              })}{' '}
+              {hint}
+            </>
+          ) : (
+            t(
+              'Set priority to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
+              { value: pendingValue, tag }
+            )
+          )
+        }
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'priority', pendingValue, queryClient)
+            handleUpdateTagField(
+              tag,
+              'priority',
+              pendingValue,
+              queryClient,
+              ownerUserId
+            )
           }
           setConfirmOpen(false)
         }}
@@ -306,6 +326,7 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
+  const { ownerUserId, hint } = useTagScope(tag)
 
   return (
     <>
@@ -321,14 +342,32 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
-        desc={t(
-          'Set weight to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
-          { value: pendingValue, tag }
-        )}
+        desc={
+          hint ? (
+            <>
+              {t('Set {{field}} to {{value}}?', {
+                field: t('Weight'),
+                value: pendingValue,
+              })}{' '}
+              {hint}
+            </>
+          ) : (
+            t(
+              'Set weight to {{value}} for ALL channels tagged "{{tag}}", including channels outside the current filters?',
+              { value: pendingValue, tag }
+            )
+          )
+        }
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'weight', pendingValue, queryClient)
+            handleUpdateTagField(
+              tag,
+              'weight',
+              pendingValue,
+              queryClient,
+              ownerUserId
+            )
           }
           setConfirmOpen(false)
         }}
@@ -672,11 +711,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    showOwner?: boolean
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const showOwner = options.showOwner ?? false
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -852,7 +893,49 @@ export function useChannelsColumns(
         minSize: 200,
       },
 
-      // Type column
+      // Supplier column
+      ...(showOwner
+        ? [
+            {
+              accessorKey: 'owner_user_id',
+              header: t('Channel supplier'),
+              enableSorting: false,
+              size: 165,
+              cell: ({ row }) => {
+                const channel = row.original
+                const aggregate = isTagAggregateRow(channel)
+                const id = channel.owner_user_id
+                const mixed =
+                  aggregate &&
+                  channel.children.some((child) => child.owner_user_id !== id)
+                let name = '—'
+                if (mixed) name = t('Multiple channel suppliers')
+                else if (id === 0) name = t('Platform / unassigned')
+                else if (id !== undefined) {
+                  name = channel.owner_username
+                    ? `#${id} · ${channel.owner_username}`
+                    : `#${id}`
+                }
+                return (
+                  <div className='flex min-w-0 flex-wrap items-center gap-1 text-xs'>
+                    <TruncatedText
+                      text={sensitiveVisible ? name : SENSITIVE_MASK}
+                      maxWidth='max-w-full'
+                    />
+                    {!aggregate && channel.platform_blocked && (
+                      <StatusBadge
+                        label={t('Disabled by platform')}
+                        variant='danger'
+                        size='sm'
+                        copyable={false}
+                      />
+                    )}
+                  </div>
+                )
+              },
+            } satisfies ColumnDef<Channel>,
+          ]
+        : []),
       {
         accessorKey: 'type',
         header: t('Type'),
@@ -1325,6 +1408,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [enableSelection, showOwner, t, locale, sensitiveVisible]
   )
 }

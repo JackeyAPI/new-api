@@ -22,6 +22,7 @@ import type {
 } from '@/features/task-plugins/types'
 import { getGroups as getUserGroups } from '@/features/users/api'
 import { api, type ApiRequestConfig } from '@/lib/api'
+import { requireOwnerFilter } from '@/lib/channel-owner'
 import type { LocalizedTextValue } from '@/lib/localized-text'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -182,6 +183,7 @@ export async function getChannels(
   params: GetChannelsParams = {}
 ): Promise<GetChannelsResponse> {
   const res = await api.get('/api/channel', { params })
+  requireOwnerFilter(params.owner_user_id, res.headers)
   return res.data
 }
 
@@ -192,6 +194,7 @@ export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
   const res = await api.get('/api/channel/search', { params })
+  requireOwnerFilter(params.owner_user_id, res.headers)
   return res.data
 }
 
@@ -308,12 +311,13 @@ export async function batchDeleteChannels(
  * Batch set tag for channels
  */
 export async function batchSetChannelTag(
-  data: BatchSetTagParams
+  data: BatchSetTagParams,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string; data?: number }> {
   const res = await api.post(
     '/api/channel/batch/tag',
     data,
-    channelActionConfig()
+    tagConfig(ownerUserId)
   )
   return res.data
 }
@@ -654,16 +658,25 @@ export async function deleteDisabledMultiKeys(
 // Tag Operations
 // ============================================================================
 
+// A scoped request never includes a bare "tag" selector. A node running
+// the previous API must reject it instead of changing every owner's tag.
+function tagConfig(ownerUserId?: number) {
+  return channelActionConfig(
+    ownerUserId === undefined ? {} : { params: { owner_user_id: ownerUserId } }
+  )
+}
+
 /**
  * Enable all channels with a specific tag
  */
 export async function enableTagChannels(
-  tag: string
+  tag: string,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string }> {
   const res = await api.post(
     '/api/channel/tag/enabled',
-    { tag },
-    channelActionConfig()
+    ownerUserId === undefined ? { tag } : { scoped_tag: tag },
+    tagConfig(ownerUserId)
   )
   return res.data
 }
@@ -672,12 +685,13 @@ export async function enableTagChannels(
  * Disable all channels with a specific tag
  */
 export async function disableTagChannels(
-  tag: string
+  tag: string,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string }> {
   const res = await api.post(
     '/api/channel/tag/disabled',
-    { tag },
-    channelActionConfig()
+    ownerUserId === undefined ? { tag } : { scoped_tag: tag },
+    tagConfig(ownerUserId)
   )
   return res.data
 }
@@ -688,7 +702,12 @@ export async function disableTagChannels(
 export async function editTagChannels(
   params: TagOperationParams
 ): Promise<{ success: boolean; message?: string }> {
-  const res = await api.put('/api/channel/tag', params, channelActionConfig())
+  const { owner_user_id, tag, ...changes } = params
+  const res = await api.put(
+    '/api/channel/tag',
+    owner_user_id === undefined ? params : { scoped_tag: tag, ...changes },
+    tagConfig(owner_user_id)
+  )
   return res.data
 }
 
@@ -696,9 +715,14 @@ export async function editTagChannels(
  * Get models for a specific tag
  */
 export async function getTagModels(
-  tag: string
+  tag: string,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string; data?: string }> {
-  const res = await api.get('/api/channel/tag/models', { params: { tag } })
+  const res = await api.get('/api/channel/tag/models', {
+    params:
+      ownerUserId === undefined ? { tag } : { tag, owner_user_id: ownerUserId },
+  })
+  requireOwnerFilter(ownerUserId, res.headers)
   return res.data
 }
 

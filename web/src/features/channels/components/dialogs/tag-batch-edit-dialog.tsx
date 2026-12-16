@@ -34,6 +34,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getTagModels, editTagChannels, getGroups } from '../../api'
+import { useTagScope } from '../../hooks/use-tag-scope'
 import { channelsQueryKeys } from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -50,12 +51,13 @@ export function TagBatchEditDialog({
 }: TagBatchEditDialogProps) {
   const { t } = useTranslation()
   const { currentTag } = useChannels()
+  const { ownerUserId, hint } = useTagScope(currentTag)
   const queryClient = useQueryClient()
   const { data: tagData, isLoading } = useQuery({
-    queryKey: ['tag-models', currentTag],
+    queryKey: ['tag-models', currentTag, ownerUserId],
     queryFn: async () =>
       requireServerSuccess(
-        await (currentTag ? getTagModels(currentTag) : null)
+        await (currentTag ? getTagModels(currentTag, ownerUserId) : null)
       ),
     enabled: open && !!currentTag,
   })
@@ -108,7 +110,7 @@ export function TagBatchEditDialog({
 
     setIsSaving(true)
     try {
-      const params: Record<string, string | undefined> = {
+      const params: TagOperationParams = {
         tag: currentTag,
       }
 
@@ -138,9 +140,8 @@ export function TagBatchEditDialog({
         return
       }
 
-      const response = await editTagChannels(
-        params as unknown as TagOperationParams
-      )
+      if (ownerUserId !== undefined) params.owner_user_id = ownerUserId
+      const response = await editTagChannels(params)
       if (response.success) {
         toast.success(t('Tag updated successfully'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
@@ -171,10 +172,12 @@ export function TagBatchEditDialog({
       onOpenChange={handleClose}
       title={t('Batch Edit by Tag')}
       description={
-        <>
-          {t('Edit all channels with tag:')}
-          <strong>{currentTag}</strong>
-        </>
+        hint ?? (
+          <>
+            {t('Edit all channels with tag:')}
+            <strong>{currentTag}</strong>
+          </>
+        )
       }
       contentClassName='max-w-2xl'
       contentHeight='auto'

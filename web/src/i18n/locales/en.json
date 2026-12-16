@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "Channel supplier filter is unavailable. Refresh and try again.",
+    "Channel supplier": "Channel supplier",
+    "All channel suppliers": "All channel suppliers",
+    "Platform / unassigned": "Platform / unassigned",
+    "Multiple channel suppliers": "Multiple channel suppliers",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.",
+    "Set {{field}} to {{value}}?": "Set {{field}} to {{value}}?",
+    "Enable all channels tagged “{{tag}}” across all owners?": "Enable all channels tagged “{{tag}}” across all owners?",
+    "Disable all channels tagged “{{tag}}” across all owners?": "Disable all channels tagged “{{tag}}” across all owners?",
     "Unable to enable this batch. No changes were made.": "Unable to enable this batch. No changes were made.",
     "Incomplete routing configuration": "Incomplete routing configuration",
     "Missing model or enabled key": "Missing model or enabled key",

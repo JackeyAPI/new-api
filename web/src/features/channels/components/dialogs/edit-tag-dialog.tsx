@@ -41,6 +41,7 @@ import {
   getAllModels,
   getGroups,
 } from '../../api'
+import { useTagScope } from '../../hooks/use-tag-scope'
 import { channelsQueryKeys } from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -53,6 +54,7 @@ type EditTagDialogProps = {
 export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   const { t } = useTranslation()
   const { currentTag } = useChannels()
+  const { ownerUserId, hint } = useTagScope(currentTag)
   const queryClient = useQueryClient()
 
   // Form state
@@ -65,10 +67,10 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   // Fetch tag models
   const { data: tagModelsData, isLoading: isLoadingTagModels } = useQuery({
-    queryKey: ['tag-models', currentTag],
+    queryKey: ['tag-models', currentTag, ownerUserId],
     queryFn: async () =>
       requireServerSuccess(
-        await (currentTag ? getTagModels(currentTag) : null)
+        await (currentTag ? getTagModels(currentTag, ownerUserId) : null)
       ),
     enabled: open && !!currentTag,
   })
@@ -172,10 +174,10 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
     setIsSubmitting(true)
     try {
-      const params: Record<string, string | null> = { tag: currentTag }
+      const params: TagOperationParams = { tag: currentTag }
 
       if (newTag && newTag !== currentTag) {
-        params.new_tag = newTag || null
+        params.new_tag = newTag
       }
 
       if (modelMapping.trim()) {
@@ -190,9 +192,8 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         params.groups = selectedGroups.join(',')
       }
 
-      const response = await editTagChannels(
-        params as unknown as TagOperationParams
-      )
+      if (ownerUserId !== undefined) params.owner_user_id = ownerUserId
+      const response = await editTagChannels(params)
 
       if (response.success) {
         toast.success(t('Tag updated successfully'))
@@ -224,9 +225,12 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
           {currentTag}
         </>
       }
-      description={t(
-        'Batch edit all channels with this tag. Leave fields empty to keep current values.'
-      )}
+      description={
+        hint ??
+        t(
+          'Batch edit all channels with this tag. Leave fields empty to keep current values.'
+        )
+      }
       contentClassName='max-h-[min(90dvh,var(--dialog-available-height))] max-w-2xl'
       contentHeight='auto'
       bodyClassName='space-y-4'

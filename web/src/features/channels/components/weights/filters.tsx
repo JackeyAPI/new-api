@@ -31,6 +31,7 @@ interface ScopeProps {
   scope: Scope
   setScope: (value: Scope) => void
   canSelect: boolean
+  ownerLocked?: boolean
   filters: WeightFilters
   setFilters: (filters: WeightFilters) => void
   includeZero: boolean
@@ -102,7 +103,10 @@ export function WeightScope(props: ScopeProps) {
         />
       </div>
       <details
-        open={props.scope === 'all' || Boolean(f.group || f.model || f.type)}
+        open={
+          props.scope === 'all' ||
+          Boolean(f.group || f.model || f.type || f.owner)
+        }
         className='text-sm'
       >
         <summary className='cursor-pointer font-medium'>{t('Filters')}</summary>
@@ -112,6 +116,7 @@ export function WeightScope(props: ScopeProps) {
               {title}
               <Input
                 placeholder={key === 'ids' ? '87,89,397-438' : undefined}
+                disabled={key === 'owner' && props.ownerLocked}
                 value={f[key]}
                 onChange={(e) => set(key, e.target.value)}
               />

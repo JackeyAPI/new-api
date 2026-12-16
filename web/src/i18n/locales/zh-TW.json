@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "渠道商篩選暫時無法使用，請重新整理後再試。",
+    "Channel supplier": "渠道商",
+    "All channel suppliers": "全部渠道商",
+    "Platform / unassigned": "平台 / 未綁定",
+    "Multiple channel suppliers": "多個渠道商",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "將修改 {{owner}} 名下所有帶有「{{tag}}」標籤的渠道，包括被其他篩選條件隱藏的渠道。",
+    "Set {{field}} to {{value}}?": "將{{field}}設為 {{value}}？",
+    "Enable all channels tagged “{{tag}}” across all owners?": "啟用全站所有帶有「{{tag}}」標籤的渠道？",
+    "Disable all channels tagged “{{tag}}” across all owners?": "停用全站所有帶有「{{tag}}」標籤的渠道？",
     "Unable to enable this batch. No changes were made.": "無法批次啟用，所有渠道的狀態均未變更。",
     "Incomplete routing configuration": "路由設定不完整",
     "Missing model or enabled key": "缺少模型或已啟用的金鑰",

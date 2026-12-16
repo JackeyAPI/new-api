@@ -157,11 +157,11 @@ func NormalizeChannelGroupFilter(group string) string {
 	return group
 }
 
-func channelGroupFilterCondition() string {
+func channelGroupFilterCondition(groupCol string) string {
 	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		return `CONCAT(',', ` + commonGroupCol + `, ',') LIKE ? ESCAPE '!'`
+		return `CONCAT(',', ` + groupCol + `, ',') LIKE ? ESCAPE '!'`
 	}
-	return `(',' || ` + commonGroupCol + ` || ',') LIKE ? ESCAPE '!'`
+	return `(',' || ` + groupCol + ` || ',') LIKE ? ESCAPE '!'`
 }
 
 func channelGroupFilterPattern(group string) string {
@@ -178,7 +178,7 @@ func ApplyChannelGroupFilter(query *gorm.DB, group string) *gorm.DB {
 	if group == "" {
 		return query
 	}
-	return query.Where(channelGroupFilterCondition(), channelGroupFilterPattern(group))
+	return query.Where(channelGroupFilterCondition(query.Statement.Quote("group")), channelGroupFilterPattern(group))
 }
 
 // Value implements driver.Valuer interface
@@ -515,9 +515,13 @@ func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOpti
 }
 
 func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	return ChannelOwnerScope{}.GetChannelsByTag(tag, idSort, selectAll, sortOptions...)
+}
+
+func (scope ChannelOwnerScope) GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	order := resolveChannelSortOptions(idSort, sortOptions)
-	query := order.Apply(DB.Where("tag = ?", tag))
+	query := order.Apply(scope.Apply(DB.Where("tag = ?", tag)))
 	if !selectAll {
 		query = query.Omit("key")
 	}
@@ -526,31 +530,13 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 }
 
 func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	return ChannelOwnerScope{}.SearchChannels(keyword, group, model, idSort, sortOptions...)
+}
+
+func (scope ChannelOwnerScope) SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
 	order := resolveChannelSortOptions(idSort, sortOptions)
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 执行查询
+	baseQuery := scope.channelSearch(keyword, group, model)
 	err := order.Apply(baseQuery).Find(&channels).Error
 	if err != nil {
 		return nil, err
@@ -1198,10 +1184,10 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 	return ok && plugin.HasProviderHook(hook)
 }
 
-func changeTaggedChannels(tag string, hooks []ChannelChangeHook, change func(*gorm.DB, *Channel) error) error {
+func (scope ChannelOwnerScope) changeTaggedChannels(tag string, hooks []ChannelChangeHook, change func(*gorm.DB, *Channel) error) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var channels []Channel
-		if err := lockForUpdate(tx).Where("tag = ?", tag).Order("id").Find(&channels).Error; err != nil {
+		if err := scope.Apply(lockForUpdate(tx).Where("tag = ?", tag)).Order("id").Find(&channels).Error; err != nil {
 			return err
 		}
 		for i := range channels {
@@ -1221,21 +1207,33 @@ func changeTaggedChannels(tag string, hooks []ChannelChangeHook, change func(*go
 }
 
 func EnableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
-	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+	return ChannelOwnerScope{}.EnableChannelByTag(tag, hooks...)
+}
+
+func (scope ChannelOwnerScope) EnableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
+	return scope.changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
 		_, err := setPlatformChannelStatus(tx, channel, common.ChannelStatusEnabled, "manual tag operation")
 		return err
 	})
 }
 
 func DisableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
-	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+	return ChannelOwnerScope{}.DisableChannelByTag(tag, hooks...)
+}
+
+func (scope ChannelOwnerScope) DisableChannelByTag(tag string, hooks ...ChannelChangeHook) error {
+	return scope.changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
 		_, err := setPlatformChannelStatus(tx, channel, common.ChannelStatusManuallyDisabled, "manual tag operation")
 		return err
 	})
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string, hooks ...ChannelChangeHook) error {
-	return changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
+	return ChannelOwnerScope{}.EditChannelByTag(tag, newTag, modelMapping, models, group, priority, weight, paramOverride, headerOverride, hooks...)
+}
+
+func (scope ChannelOwnerScope) EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string, hooks ...ChannelChangeHook) error {
+	return scope.changeTaggedChannels(tag, hooks, func(tx *gorm.DB, channel *Channel) error {
 		if newTag != nil {
 			channel.Tag = newTag
 		}
@@ -1348,33 +1346,16 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 }
 
 func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
+	return ChannelOwnerScope{}.SearchTags(keyword, group, model, idSort)
+}
+
+func (scope ChannelOwnerScope) SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
 	var tags []*string
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
 	order := "priority desc"
 	if idSort {
 		order = "id desc"
 	}
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
+	baseQuery := scope.channelSearch(keyword, group, model)
 	subQuery := baseQuery.
 		Select("tag").
 		Where("tag != ''").
@@ -1519,15 +1500,22 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 }
 
 func BatchSetChannelTag(ids []int, tag *string, hooks ...ChannelChangeHook) error {
+	return ChannelOwnerScope{}.BatchSetChannelTag(ids, tag, hooks...)
+}
+
+func (scope ChannelOwnerScope) BatchSetChannelTag(ids []int, tag *string, hooks ...ChannelChangeHook) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var channels []Channel
-		if err := lockForUpdate(tx).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
+		if err := scope.Apply(lockForUpdate(tx)).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
 			return err
+		}
+		if scope.OwnerID != nil && len(channels) != len(ids) {
+			return gorm.ErrRecordNotFound
 		}
 		if len(channels) == 0 {
 			return nil
 		}
-		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("tag", tag).Error; err != nil {
+		if err := scope.Apply(tx.Model(&Channel{})).Where("id IN ?", ids).Update("tag", tag).Error; err != nil {
 			return err
 		}
 		if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("tag", tag).Error; err != nil {

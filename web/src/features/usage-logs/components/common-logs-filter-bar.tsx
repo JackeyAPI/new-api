@@ -23,6 +23,7 @@ import { Eye, EyeOff } from 'lucide-react'
 import { useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ChannelOwnerFilter } from '@/components/channel-owner-filter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
@@ -88,6 +89,7 @@ function buildSearchSourceKey(values: {
   startTime?: unknown
   endTime?: unknown
   channel?: unknown
+  owner_user_id?: unknown
   model?: unknown
   token?: unknown
   group?: unknown
@@ -100,6 +102,7 @@ function buildSearchSourceKey(values: {
     values.startTime,
     values.endTime,
     values.channel,
+    values.owner_user_id,
     values.model,
     values.token,
     values.group,
@@ -124,7 +127,8 @@ export function CommonLogsFilterBar<TData>(
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const searchParams = route.useSearch()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const { isAdminView: isAdmin, isRootView } = useLogsViewScope()
+  const ownerId = isRootView ? searchParams.owner_user_id : undefined
   const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
   const fetchingLogs = useIsFetching({ queryKey: ['logs'] })
   const { data: adminGroups } = useQuery({
@@ -152,6 +156,7 @@ export function CommonLogsFilterBar<TData>(
       startTime: searchParams.startTime,
       endTime: searchParams.endTime,
       channel: searchParams.channel,
+      owner_user_id: ownerId,
       model: searchParams.model,
       token: searchParams.token,
       group: searchParams.group,
@@ -165,6 +170,7 @@ export function CommonLogsFilterBar<TData>(
         ? new Date(searchParams.startTime)
         : start,
       endTime: searchParams.endTime ? new Date(searchParams.endTime) : end,
+      owner_user_id: ownerId,
       channel: searchParams.channel ? String(searchParams.channel) : undefined,
       model: searchParams.model || undefined,
       token: searchParams.token || undefined,
@@ -182,6 +188,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.startTime,
     searchParams.endTime,
     searchParams.channel,
+    ownerId,
     searchParams.model,
     searchParams.token,
     searchParams.group,
@@ -195,15 +202,24 @@ export function CommonLogsFilterBar<TData>(
     draft.sourceKey === searchState.sourceKey ? draft : searchState
   const filters = useMemo(
     () =>
-      isAdmin
+      isRootView
         ? activeDraft.filters
-        : { ...activeDraft.filters, upstreamRequestId: undefined },
-    [isAdmin, activeDraft.filters]
+        : {
+            ...activeDraft.filters,
+            owner_user_id: undefined,
+            upstreamRequestId: isAdmin
+              ? activeDraft.filters.upstreamRequestId
+              : undefined,
+          },
+    [isAdmin, isRootView, activeDraft.filters]
   )
   const logType = activeDraft.logType
 
   const handleChange = useCallback(
-    (field: keyof CommonLogFilters, value: Date | string | undefined) => {
+    (
+      field: keyof CommonLogFilters,
+      value: Date | string | number | undefined
+    ) => {
       setDraft((current) => {
         const base =
           current.sourceKey === searchState.sourceKey ? current : searchState
@@ -229,10 +245,15 @@ export function CommonLogsFilterBar<TData>(
           page: 1,
         },
       })
-      queryClient.invalidateQueries({ queryKey: ['logs'] })
-      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+      const refetchType =
+        nextFilters.owner_user_id === ownerId ? 'active' : 'none'
+      queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
+      queryClient.invalidateQueries({
+        queryKey: ['usage-logs-stats'],
+        refetchType,
+      })
     },
-    [filters, logType, navigate, queryClient]
+    [filters, logType, navigate, ownerId, queryClient]
   )
 
   const handleReset = useCallback(() => {
@@ -277,7 +298,12 @@ export function CommonLogsFilterBar<TData>(
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
   const hasAdditionalFilters =
-    !!filters.model || !!filters.group || hasTypeFilter || hasExpandedFilters
+    !!filters.model ||
+    !!filters.group ||
+    filters.owner_user_id !== undefined ||
+    searchParams.owner_user_id !== undefined ||
+    hasTypeFilter ||
+    hasExpandedFilters
 
   const expandedFilterCount = [
     filters.token,
@@ -363,6 +389,16 @@ export function CommonLogsFilterBar<TData>(
         value={filters.group || ''}
         onValueChange={(value) => handleChange('group', value ?? '')}
         onKeyDown={handleKeyDown}
+      />
+    </LogsFilterField>
+  )
+  const ownerFilter = isRootView && (
+    <LogsFilterField>
+      <ChannelOwnerFilter
+        className='leading-5 sm:w-full'
+        value={filters.owner_user_id}
+        masked={!sensitiveVisible}
+        onChange={(value) => handleChange('owner_user_id', value)}
       />
     </LogsFilterField>
   )
@@ -498,12 +534,15 @@ export function CommonLogsFilterBar<TData>(
       compactMobile
       stats={statsBar}
       actionStart={sensitiveToggle}
-      actionEnd={<ExportLogsDialog />}
+      actionEnd={
+        <ExportLogsDialog ownerPending={filters.owner_user_id !== ownerId} />
+      }
       primaryFilters={
         <>
           {dateRangeFilter}
           {modelFilter}
           {groupFilter}
+          {ownerFilter}
           {typeFilter}
         </>
       }
@@ -513,13 +552,18 @@ export function CommonLogsFilterBar<TData>(
         <>
           {modelFilter}
           {groupFilter}
+          {ownerFilter}
           {typeFilter}
           {advancedFilters}
         </>
       }
       mobileFilterCount={
-        [filters.model, filters.group, hasTypeFilter].filter(Boolean).length +
-        expandedFilterCount
+        [
+          filters.model,
+          filters.group,
+          filters.owner_user_id !== undefined,
+          hasTypeFilter,
+        ].filter(Boolean).length + expandedFilterCount
       }
       hasAdvancedActiveFilters={hasExpandedFilters}
       advancedFilterCount={expandedFilterCount}

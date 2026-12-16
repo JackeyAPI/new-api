@@ -45,6 +45,7 @@ const usageLogsSearchSchema = z.object({
   filter: z.string().optional().catch(''),
   model: z.string().optional().catch(''),
   token: z.string().optional().catch(''),
+  owner_user_id: z.number().int().nonnegative().optional(),
   channel: z.union([z.string(), z.number().int()]).optional().catch(''),
   group: z.string().optional().catch(''),
   username: z.string().optional().catch(''),
@@ -56,8 +57,12 @@ const usageLogsSearchSchema = z.object({
 
 export const Route = createFileRoute('/_authenticated/usage-logs/$section')({
   beforeLoad: ({ params, search }) => {
+    const role = useAuthStore.getState().auth.user?.role
+    if (search.owner_user_id !== undefined && role !== ROLE.SUPER_ADMIN) {
+      throw redirect({ to: '/403' })
+    }
     if (
-      useAuthStore.getState().auth.user?.role === ROLE.CHANNEL_ADMIN &&
+      role === ROLE.CHANNEL_ADMIN &&
       params.section !== USAGE_LOGS_DEFAULT_SECTION
     ) {
       throw redirect({
@@ -72,15 +77,18 @@ export const Route = createFileRoute('/_authenticated/usage-logs/$section')({
         params: { section: USAGE_LOGS_DEFAULT_SECTION },
       })
     }
-    // type 仅 common 使用，非 common 时清掉 URL 里的 type
+    // These filters belong to common logs only.
     const hasTypeSearch = Array.isArray(search?.type)
       ? search.type.length > 0
       : search?.type != null && search.type !== ''
-    if (params.section !== 'common' && hasTypeSearch) {
+    if (
+      params.section !== 'common' &&
+      (hasTypeSearch || search.owner_user_id !== undefined)
+    ) {
       throw redirect({
         to: '/usage-logs/$section',
         params: { section: params.section },
-        search: { ...search, type: undefined },
+        search: { ...search, type: undefined, owner_user_id: undefined },
         replace: true,
       })
     }

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { type Table } from '@tanstack/react-table'
+import type { Table } from '@tanstack/react-table'
 import { Power, PowerOff, Tag, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -47,6 +47,7 @@ import {
   handleBatchSetTag,
 } from '../lib'
 import type { Channel } from '../types'
+import { useChannels } from './channels-provider'
 
 interface DataTableBulkActionsProps<TData> {
   table: Table<TData>
@@ -57,6 +58,7 @@ export function DataTableBulkActions<TData>({
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { ownerUserId } = useChannels()
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
@@ -99,11 +101,17 @@ export function DataTableBulkActions<TData>({
   }
 
   const handleSetTag = () => {
-    handleBatchSetTag(selectedIds, tagValue || null, queryClient, () => {
-      setShowTagDialog(false)
-      setTagValue('')
-      handleClearSelection()
-    })
+    handleBatchSetTag(
+      selectedIds,
+      tagValue || null,
+      queryClient,
+      () => {
+        setShowTagDialog(false)
+        setTagValue('')
+        handleClearSelection()
+      },
+      ownerUserId
+    )
   }
 
   return (

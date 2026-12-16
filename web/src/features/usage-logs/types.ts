@@ -50,6 +50,7 @@ export interface CommonFilters {
  * Common logs specific filters
  */
 export interface CommonLogFilters extends CommonFilters {
+  owner_user_id?: number
   model?: string
   token?: string
   group?: string
@@ -525,6 +526,7 @@ export interface GetLogsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  owner_user_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string
@@ -549,6 +551,7 @@ export interface GetLogStatsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  owner_user_id?: number
   group?: string
   request_id?: string
   upstream_request_id?: string
@@ -596,6 +599,7 @@ export interface GetTaskLogsParams {
 export interface FetchLogsConfig {
   logCategory: LogCategory
   isAdmin: boolean
+  isRoot?: boolean
   page: number
   pageSize: number
   searchParams: Record<string, unknown>

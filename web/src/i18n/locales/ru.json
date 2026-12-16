@@ -1,5 +1,14 @@
 {
   "translation": {
+    "Channel supplier filter is unavailable. Refresh and try again.": "Фильтр по поставщику каналов недоступен. Обновите страницу и повторите попытку.",
+    "Channel supplier": "Поставщик канала",
+    "All channel suppliers": "Все поставщики каналов",
+    "Platform / unassigned": "Платформа / без привязки",
+    "Multiple channel suppliers": "Несколько поставщиков каналов",
+    "All channels tagged “{{tag}}” under {{owner}} are affected, including channels hidden by other filters.": "Будут затронуты все каналы владельца {{owner}} с меткой «{{tag}}», включая скрытые другими фильтрами.",
+    "Set {{field}} to {{value}}?": "Установить {{field}} на {{value}}?",
+    "Enable all channels tagged “{{tag}}” across all owners?": "Включить все каналы с меткой «{{tag}}» у всех владельцев?",
+    "Disable all channels tagged “{{tag}}” across all owners?": "Отключить все каналы с меткой «{{tag}}» у всех владельцев?",
     "Unable to enable this batch. No changes were made.": "Не удалось включить каналы. Изменений нет.",
     "Incomplete routing configuration": "Неполная конфигурация маршрутизации",
     "Missing model or enabled key": "Нет модели или активного ключа",

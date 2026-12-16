@@ -54,6 +54,7 @@ type DialogType =
 type UpstreamUpdateState = ReturnType<typeof useChannelUpstreamUpdates>
 
 type ChannelsContextType = {
+  ownerUserId?: number
   open: DialogType
   setOpen: (open: DialogType) => void
   currentRow: Channel | null
@@ -85,10 +86,9 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 // Provider
 // ============================================================================
 
-export function ChannelsProvider({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState<DialogType>(null)
-  const [currentRow, setCurrentRow] = useState<Channel | null>(null)
-  const [currentTag, setCurrentTag] = useState<string | null>(null)
+type ChannelsProviderProps = { children: React.ReactNode; ownerUserId?: number }
+
+export function ChannelsProvider(props: ChannelsProviderProps) {
   const [enableTagMode, setEnableTagMode] = useState(() => {
     return localStorage.getItem('enable-tag-mode') === 'true'
   })
@@ -106,6 +106,56 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   }, [idSort])
   const [batchMode, setBatchMode] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
+
+  // Never carry a selection, an open tag dialog or a previous query's
+  // placeholder rows into another owner. Keep display preferences intact.
+  return (
+    <ScopedChannelsProvider
+      key={props.ownerUserId ?? 'all'}
+      {...props}
+      {...{
+        enableTagMode,
+        setEnableTagMode,
+        sorting,
+        setSorting,
+        batchMode,
+        setBatchMode,
+        sensitiveVisible,
+        setSensitiveVisible,
+      }}
+    />
+  )
+}
+
+function ScopedChannelsProvider(
+  props: ChannelsProviderProps &
+    Pick<
+      ChannelsContextType,
+      | 'enableTagMode'
+      | 'setEnableTagMode'
+      | 'sorting'
+      | 'setSorting'
+      | 'batchMode'
+      | 'setBatchMode'
+      | 'sensitiveVisible'
+      | 'setSensitiveVisible'
+    >
+) {
+  const {
+    children,
+    ownerUserId,
+    enableTagMode,
+    setEnableTagMode,
+    sorting,
+    setSorting,
+    batchMode,
+    setBatchMode,
+    sensitiveVisible,
+    setSensitiveVisible,
+  } = props
+  const [open, setOpen] = useState<DialogType>(null)
+  const [currentRow, setCurrentRow] = useState<Channel | null>(null)
+  const [currentTag, setCurrentTag] = useState<string | null>(null)
   const [priorityActionContainer, setPriorityActionContainer] =
     useState<HTMLDivElement | null>(null)
 
@@ -120,6 +170,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   // (including all channel cards/cells) a brand-new object on each render.
   const value = useMemo<ChannelsContextType>(
     () => ({
+      ownerUserId,
       open,
       setOpen,
       currentRow,
@@ -139,6 +190,11 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       upstream,
     }),
     [
+      ownerUserId,
+      setEnableTagMode,
+      setSorting,
+      setBatchMode,
+      setSensitiveVisible,
       open,
       currentRow,
       currentTag,

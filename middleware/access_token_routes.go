@@ -211,6 +211,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// These channel scopes are additional requirements on RootAuth routes.
 	"POST /api/channel/sku-5648/automation-clear/:id":     accessTokenScopeRule("channel:sensitive_write"),
+	"GET /api/channel/owners":                             accessTokenScopeRule("channel:read"),
 	"GET /api/channel/supplier-grants/:id":                accessTokenScopeRule("channel:read"),
 	"PUT /api/channel/supplier-grants/:id":                accessTokenScopeRule("channel:sensitive_write"),
 	"POST /api/owned-channel/status/batch":                accessTokenSessionRule,

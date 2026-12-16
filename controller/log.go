@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -13,9 +14,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// logFilterFromQuery reads the log search shared by the log list and the log
-// export. Only the all-users view accepts privileged filters.
-func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
+// The list, statistics and export must validate owner filters before querying
+// or starting a download. Only the all-users view accepts privileged filters.
+func logFilterFromQuery(c *gin.Context, admin bool) (model.LogFilter, bool) {
+	if !admin && rejectPersonalLogFilters(c) {
+		return model.LogFilter{}, false
+	}
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -29,11 +33,27 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		RequestId:      c.Query("request_id"),
 	}
 	if admin {
+		owner, ok := rootChannelOwnerFilter(c)
+		if !ok {
+			return model.LogFilter{}, false
+		}
+		filter.ChannelOwner.OwnerID = owner
 		filter.UpstreamRequestId = c.Query("upstream_request_id")
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		if owner != nil {
+			// A malformed channel selector must not broaden an owner-scoped
+			// export from one channel to the supplier's entire inventory.
+			for key, values := range c.Request.URL.Query() {
+				if key == "channel_id" || strings.HasPrefix(key, "channel[") ||
+					key == "channel" && (len(values) != 1 || filter.Channel < 0 || strconv.Itoa(filter.Channel) != values[0]) {
+					common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+					return model.LogFilter{}, false
+				}
+			}
+		}
 	}
-	return filter
+	return filter, true
 }
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
@@ -58,8 +78,12 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 }
 
 func GetAllLogs(c *gin.Context) {
+	filter, ok := logFilterFromQuery(c, true)
+	if !ok {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	logs, total, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -75,9 +99,20 @@ func GetAllLogs(c *gin.Context) {
 	return
 }
 
-// Reject before opening an export stream or querying the database. Ignoring
-// this field would silently expand the export to unrelated personal rows.
-func rejectPersonalUpstreamFilter(c *gin.Context) bool {
+func rejectPersonalLogOwner(c *gin.Context) bool {
+	if hasChannelOwnerParam(c) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("You do not have permission to perform this action."))
+		return true
+	}
+	return false
+}
+
+// Never silently expand a personal log search or download by ignoring
+// privileged filters.
+func rejectPersonalLogFilters(c *gin.Context) bool {
+	if rejectPersonalLogOwner(c) {
+		return true
+	}
 	for _, id := range c.QueryArray("upstream_request_id") {
 		if id != "" {
 			common.ApiErrorT(c, "You do not have permission to perform this action.")
@@ -88,11 +123,11 @@ func rejectPersonalUpstreamFilter(c *gin.Context) bool {
 }
 
 func GetUserLogs(c *gin.Context) {
-	if rejectPersonalUpstreamFilter(c) {
+	filter, ok := logFilterFromQuery(c, false)
+	if !ok {
 		return
 	}
 	pageInfo := common.GetPageQuery(c)
-	filter := logFilterFromQuery(c, false)
 	if c.GetInt("role") < common.RoleAdminUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 		if err != nil {
@@ -119,13 +154,6 @@ func ExportAllLogs(c *gin.Context) {
 
 // ExportUserLogs streams the caller's own logs matching the search.
 func ExportUserLogs(c *gin.Context) {
-	if rejectPersonalUpstreamFilter(c) {
-		return
-	}
-	if c.GetInt("role") < common.RoleAdminUser && !operation_setting.GetLogSetting().UserExportEnabled {
-		common.ApiErrorT(c, "Log export is disabled")
-		return
-	}
 	exportLogs(c, false)
 }
 
@@ -134,7 +162,14 @@ func ExportUserLogs(c *gin.Context) {
 // one export at a time, and every export stays within the longest log time
 // range.
 func exportLogs(c *gin.Context, all bool) {
-	filter := logFilterFromQuery(c, all)
+	filter, ok := logFilterFromQuery(c, all)
+	if !ok {
+		return
+	}
+	if !all && c.GetInt("role") < common.RoleAdminUser && !operation_setting.GetLogSetting().UserExportEnabled {
+		common.ApiErrorT(c, "Log export is disabled")
+		return
+	}
 	startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
@@ -201,6 +236,9 @@ func SearchUserLogs(c *gin.Context) {
 }
 
 func GetLogByKey(c *gin.Context) {
+	if rejectPersonalLogOwner(c) {
+		return
+	}
 	tokenId := c.GetInt("token_id")
 	if tokenId == 0 {
 		common.ApiErrorI18n(c, i18n.MsgTokenInvalid)
@@ -222,20 +260,15 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func GetLogsStat(c *gin.Context) {
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	username := c.Query("username")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	filter, ok := logFilterFromQuery(c, true)
+	if !ok {
+		return
+	}
+	stat, err := filter.UsageStats()
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -249,7 +282,7 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	if rejectPersonalUpstreamFilter(c) {
+	if rejectPersonalLogFilters(c) {
 		return
 	}
 	username := c.GetString("username")
