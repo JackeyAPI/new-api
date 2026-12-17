@@ -20,12 +20,10 @@ var systemTaskSetting = SystemTaskSetting{
 	RetentionDays: 30,
 }
 
-func init() {
-	config.GlobalConfig.Register("system_task_setting", &systemTaskSetting)
-}
+var loadSystemTaskSetting = config.RegisterSnapshot("system_task_setting", &systemTaskSetting, nil)
 
 func GetSystemTaskSetting() *SystemTaskSetting {
-	return &systemTaskSetting
+	return loadSystemTaskSetting()
 }
 
 func ValidateSystemTaskRetentionDays(value string) error {

@@ -12,10 +12,8 @@ var defaultLegalSettings = LegalSettings{
 	PrivacyPolicy: "",
 }
 
-func init() {
-	config.GlobalConfig.Register("legal", &defaultLegalSettings)
-}
+var loadDefaultLegalSettings = config.RegisterSnapshot("legal", &defaultLegalSettings, nil)
 
 func GetLegalSettings() *LegalSettings {
-	return &defaultLegalSettings
+	return loadDefaultLegalSettings()
 }

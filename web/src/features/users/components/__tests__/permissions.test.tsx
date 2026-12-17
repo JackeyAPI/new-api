@@ -191,7 +191,9 @@ it('root saving an administrator without changing permissions or password does n
 })
 
 it('admin cannot edit the audit permission even when the catalog is available', async () => {
-  renderPermissions(10)
-  await screen.findByDisplayValue('Managed admin')
+  const get = renderPermissions(10)
+  await waitFor(() => expect(get).toHaveBeenCalledWith('/api/authz/catalog'))
+  expect(get).not.toHaveBeenCalledWith('/api/user/2')
+  expect(screen.queryByDisplayValue('Managed admin')).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument()
 })

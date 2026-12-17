@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 
 	"github.com/QuantumNous/new-api/model"
@@ -28,11 +28,12 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 const (
 	defaultTimeoutSeconds       = 10
+	maxRatioSources             = 256
+	maxRatioTimeout             = 30
 	defaultEndpoint             = "/api/pricing"
 	maxConcurrentFetches        = 8
 	maxRatioConfigBytes         = 10 << 20 // 10MB
@@ -211,7 +212,53 @@ func modelPricingSyncValues(data map[string]any, name string) map[string]any {
 	return values
 }
 
+// A persisted channel ID is the sole authority for its transport and
+// credentials. The two public catalog presets are fixed, credential-free URLs.
+func ratioSyncSource(ctx context.Context, u dto.UpstreamDTO) (string, *model.Channel, error) {
+	switch u.ID {
+	case officialRatioPresetID:
+		return officialRatioPresetBaseURL + "/llm-metadata/api/newapi/ratio_config-v1-base.json", nil, nil
+	case modelsDevPresetID:
+		return modelsDevPresetBaseURL + modelsDevPath, nil, nil
+	}
+	if u.ID <= 0 {
+		return "", nil, errors.New("invalid pricing source")
+	}
+	dbCh := &model.Channel{}
+	q := model.DB.WithContext(ctx)
+	if u.Endpoint == "openrouter" {
+		q = q.Where("type = ?", constant.ChannelTypeOpenRouter)
+	} else {
+		q = q.Omit("key")
+	}
+	if err := q.Where("id = ?", u.ID).First(dbCh).Error; err != nil {
+		return "", nil, errors.New("unavailable pricing channel")
+	}
+	base := strings.TrimRight(dbCh.GetBaseURL(), "/")
+	parsed, err := url.Parse(base)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", nil, errors.New("invalid pricing origin")
+	}
+	endpoint := u.Endpoint
+	switch endpoint {
+	case "openrouter":
+		endpoint = "/v1/models"
+	case "":
+		endpoint = defaultEndpoint
+	default:
+		path, err := url.Parse(endpoint)
+		if err != nil || path.IsAbs() || path.Host != "" || strings.HasPrefix(endpoint, "//") || strings.ContainsAny(endpoint, "\\#") {
+			return "", nil, errors.New("invalid pricing endpoint")
+		}
+	}
+	return base + "/" + strings.TrimPrefix(endpoint, "/"), dbCh, nil
+}
+
 func FetchUpstreamRatios(c *gin.Context) {
+	fetchUpstreamRatios(c, service.PublicHTTPSClient)
+}
+
+func fetchUpstreamRatios(c *gin.Context, publicClient func(context.Context, string, string) (*http.Client, error)) {
 	var req struct {
 		dto.UpstreamRequest
 		IncludeUnchanged bool `json:"include_unchanged"`
@@ -222,45 +269,19 @@ func FetchUpstreamRatios(c *gin.Context) {
 		return
 	}
 
+	if len(req.Upstreams) > maxRatioSources || len(req.ChannelIDs) > maxRatioSources || req.Timeout > maxRatioTimeout {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
 	if req.Timeout <= 0 {
 		req.Timeout = defaultTimeoutSeconds
 	}
-
-	var upstreams []dto.UpstreamDTO
-
-	if len(req.Upstreams) > 0 {
-		for _, u := range req.Upstreams {
-			if strings.HasPrefix(u.BaseURL, "http") {
-				if u.Endpoint == "" {
-					u.Endpoint = defaultEndpoint
-				}
-				u.BaseURL = strings.TrimRight(u.BaseURL, "/")
-				upstreams = append(upstreams, u)
-			}
-		}
-	} else if len(req.ChannelIDs) > 0 {
-		intIds := make([]int, 0, len(req.ChannelIDs))
-		for _, id64 := range req.ChannelIDs {
-			intIds = append(intIds, int(id64))
-		}
-		dbChannels, err := model.GetChannelsByIds(intIds)
-		if err != nil {
-			logger.LogError(c.Request.Context(), common.LogText("failed to query channels: %s", err.Error()))
-			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to query channels"))
-			return
-		}
-		for _, ch := range dbChannels {
-			if base := ch.GetBaseURL(); strings.HasPrefix(base, "http") {
-				upstreams = append(upstreams, dto.UpstreamDTO{
-					ID:       ch.Id,
-					Name:     ch.Name,
-					BaseURL:  strings.TrimRight(base, "/"),
-					Endpoint: "",
-				})
-			}
+	upstreams := req.Upstreams
+	if len(upstreams) == 0 {
+		for _, id := range req.ChannelIDs {
+			upstreams = append(upstreams, dto.UpstreamDTO{ID: int(id)})
 		}
 	}
-
 	if len(upstreams) == 0 {
 		common.ApiErrorT(c, "No valid upstream channel")
 		return
@@ -271,90 +292,51 @@ func FetchUpstreamRatios(c *gin.Context) {
 
 	sem := make(chan struct{}, maxConcurrentFetches)
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: 1 * time.Second, ResponseHeaderTimeout: 10 * time.Second}
-	if common.TLSInsecureSkipVerify {
-		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
-	}
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			host = addr
-		}
-		// 对 github.io 优先尝试 IPv4，失败则回退 IPv6
-		if strings.HasSuffix(host, "github.io") {
-			if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
-				return conn, nil
-			}
-			return dialer.DialContext(ctx, "tcp6", addr)
-		}
-		return dialer.DialContext(ctx, network, addr)
-	}
-	client := &http.Client{Transport: transport}
+	batchCtx, endBatch := context.WithTimeout(c.Request.Context(), maxRatioTimeout*time.Second)
+	defer endBatch()
 
 	for _, chn := range upstreams {
 		wg.Add(1)
 		go func(chItem dto.UpstreamDTO) {
 			defer wg.Done()
 
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			isOpenRouter := chItem.Endpoint == "openrouter"
-
-			endpoint := chItem.Endpoint
-			var fullURL string
-			if isOpenRouter {
-				fullURL = chItem.BaseURL + "/v1/models"
-			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
-				fullURL = endpoint
-			} else {
-				if endpoint == "" {
-					endpoint = defaultEndpoint
-				} else if !strings.HasPrefix(endpoint, "/") {
-					endpoint = "/" + endpoint
-				}
-				fullURL = chItem.BaseURL + endpoint
-			}
-			isModelsDev := isModelsDevAPIEndpoint(fullURL)
-
-			uniqueName := chItem.Name
-			if chItem.ID != 0 {
-				uniqueName = fmt.Sprintf("%s(%d)", chItem.Name, chItem.ID)
-			}
-
-			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(req.Timeout)*time.Second)
-			defer cancel()
-
-			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-			if err != nil {
-				logger.LogWarn(c.Request.Context(), common.LogText("build request failed: %s", err.Error()))
-				ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-batchCtx.Done():
+				ch <- upstreamResult{Name: chItem.Name, Err: "pricing request canceled"}
 				return
 			}
-
-			requestClient := client
-			var dbCh *model.Channel
-			if chItem.ID > 0 {
-				dbCh, err = model.GetChannelById(chItem.ID, isOpenRouter)
-				if err != nil && (isOpenRouter || !errors.Is(err, gorm.ErrRecordNotFound)) {
-					ch <- upstreamResult{Name: uniqueName, Err: "failed to get upstream channel"}
-					return
-				}
-				if dbCh != nil && dbCh.OwnerUserID != 0 {
-					settings := dbCh.GetSetting()
-					requestClient, err = service.GetHttpClientWithProxySettings(settings.Proxy, settings)
-					if err != nil {
-						ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-						return
-					}
-				}
+			ctx, cancel := context.WithTimeout(batchCtx, time.Duration(req.Timeout)*time.Second)
+			defer cancel()
+			fullURL, dbCh, err := ratioSyncSource(ctx, chItem)
+			if err != nil {
+				ch <- upstreamResult{Name: chItem.Name, Err: err.Error()}
+				return
 			}
-			// OpenRouter requires Bearer token auth.
-			if isOpenRouter && dbCh != nil {
+			isOpenRouter := dbCh != nil && dbCh.Type == constant.ChannelTypeOpenRouter && chItem.Endpoint == "openrouter"
+			isModelsDev := isModelsDevAPIEndpoint(fullURL)
+			proxy := ""
+			if dbCh != nil {
+				chItem.Name = dbCh.Name
+				proxy = dbCh.GetSetting().Proxy
+			}
+			uniqueName := fmt.Sprintf("%s(%d)", chItem.Name, chItem.ID)
+			requestClient, err := publicClient(ctx, fullURL, proxy)
+			if err != nil {
+				ch <- upstreamResult{Name: uniqueName, Err: "invalid public pricing upstream"}
+				return
+			}
+			defer requestClient.CloseIdleConnections()
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+			if err != nil {
+				ch <- upstreamResult{Name: uniqueName, Err: "invalid pricing URL"}
+				return
+			}
+			if isOpenRouter {
 				key, _, apiErr := dbCh.GetNextEnabledKey()
 				if apiErr != nil {
-					ch <- upstreamResult{Name: uniqueName, Err: "failed to get enabled channel key: " + apiErr.Error()}
+					ch <- upstreamResult{Name: uniqueName, Err: "failed to get enabled channel key"}
 					return
 				}
 				if strings.TrimSpace(key) == "" {
@@ -362,9 +344,6 @@ func FetchUpstreamRatios(c *gin.Context) {
 					return
 				}
 				httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
-			} else if isOpenRouter {
-				ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter requires a valid channel with API key"}
-				return
 			}
 
 			// 简单重试：最多 3 次，指数退避
@@ -372,14 +351,19 @@ func FetchUpstreamRatios(c *gin.Context) {
 			var lastErr error
 			for attempt := range 3 {
 				resp, lastErr = requestClient.Do(httpReq)
-				if lastErr == nil {
+				if lastErr == nil || attempt == 2 || ctx.Err() != nil {
 					break
 				}
-				time.Sleep(time.Duration(200*(1<<attempt)) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					ch <- upstreamResult{Name: uniqueName, Err: "pricing request canceled"}
+					return
+				case <-time.After(time.Duration(200*(1<<attempt)) * time.Millisecond):
+				}
 			}
 			if lastErr != nil {
-				logger.LogWarn(c.Request.Context(), common.LogText("http error on %s: %s", chItem.Name, lastErr.Error()))
-				ch <- upstreamResult{Name: uniqueName, Err: lastErr.Error()}
+				logger.LogWarn(c.Request.Context(), common.LogText("http error on %s: %s", chItem.Name, "pricing request failed"))
+				ch <- upstreamResult{Name: uniqueName, Err: "pricing request failed"}
 				return
 			}
 			defer resp.Body.Close()
@@ -393,8 +377,12 @@ func FetchUpstreamRatios(c *gin.Context) {
 			if ct := resp.Header.Get("Content-Type"); ct != "" && !strings.Contains(strings.ToLower(ct), "application/json") {
 				logger.LogWarn(c.Request.Context(), common.LogText("unexpected content-type from %s: %s", chItem.Name, ct))
 			}
-			limited := io.LimitReader(resp.Body, maxRatioConfigBytes)
+			limited := io.LimitReader(resp.Body, maxRatioConfigBytes+1)
 			bodyBytes, err := io.ReadAll(limited)
+			if len(bodyBytes) > maxRatioConfigBytes {
+				ch <- upstreamResult{Name: uniqueName, Err: "pricing response too large"}
+				return
+			}
 			if err != nil {
 				logger.LogWarn(c.Request.Context(), common.LogText("read response failed from %s: %s", chItem.Name, err.Error()))
 				ch <- upstreamResult{Name: uniqueName, Err: err.Error()}

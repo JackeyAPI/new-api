@@ -432,14 +432,17 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 }
 
 func increaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
+	return increaseTokenQuotaTx(DB, id, quota, common.GetTimestamp())
+}
+
+func increaseTokenQuotaTx(tx *gorm.DB, id, quota int, at int64) error {
+	return tx.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
 			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
 			"used_quota":    gorm.Expr("used_quota - ?", quota),
-			"accessed_time": common.GetTimestamp(),
+			"accessed_time": gorm.Expr("CASE WHEN accessed_time > ? THEN accessed_time ELSE ? END", at, at),
 		},
 	).Error
-	return err
 }
 
 func DecreaseTokenQuota(id int, key string, quota int) (err error) {

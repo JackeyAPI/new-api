@@ -18,13 +18,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Options publish new snapshots. Tests must update through the manager, not
+// retain and edit a pointer obtained before an option reload.
+func setBillingOverride(t *testing.T, name, mode, expr string) {
+	t.Helper()
+	setting := billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+	if mode != "" {
+		setting.BillingMode[name] = mode
+	}
+	if expr != "" {
+		setting.BillingExpr[name] = expr
+	}
+	values, err := config.ConfigToMap(&setting)
+	require.NoError(t, err)
+	require.True(t, config.GlobalConfig.Update("billing_setting", values))
+}
+
 func TestGPT6AstraBuiltinBilling(t *testing.T) {
-	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
-	saved := *settings
+	saved, err := config.ConfigToMap(config.GlobalConfig.Get("billing_setting"))
+	require.NoError(t, err)
 	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	savedOptions := common.OptionMap
 	t.Cleanup(func() {
-		*settings, common.OptionMap = saved, savedOptions
+		common.OptionMap = savedOptions
+		require.True(t, config.GlobalConfig.Update("billing_setting", saved))
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
@@ -97,13 +114,7 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 		{"existing per-call price", "", "", `{}`, `{"gpt-6-astra":0.1}`, "ratio"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
-			if tc.mode != "" {
-				settings.BillingMode["gpt-6-astra"] = tc.mode
-			}
-			if tc.expr != "" {
-				settings.BillingExpr["gpt-6-astra"] = tc.expr
-			}
+			setBillingOverride(t, "gpt-6-astra", tc.mode, tc.expr)
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(tc.ratios))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(tc.prices))
 			assert.Equal(t, tc.wantMode, billing_setting.GetBillingMode("gpt-6-astra"))
@@ -116,15 +127,15 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 
 func TestGPT62AstraBuiltinBilling(t *testing.T) {
 	const modelName = "gpt-6.2-astra"
-	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
-	saved := *settings
+	saved, err := config.ConfigToMap(config.GlobalConfig.Get("billing_setting"))
+	require.NoError(t, err)
 	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() {
-		*settings = saved
+		require.True(t, config.GlobalConfig.Update("billing_setting", saved))
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
-	*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+	setBillingOverride(t, "", "", "")
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
 	require.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode(modelName))
@@ -165,8 +176,7 @@ func TestGPT62AstraBuiltinBilling(t *testing.T) {
 		assert.False(t, ok)
 
 		const customExpr = `tier("custom", p * 7)`
-		settings.BillingMode[modelName] = billing_setting.BillingModeTieredExpr
-		settings.BillingExpr[modelName] = customExpr
+		setBillingOverride(t, modelName, billing_setting.BillingModeTieredExpr, customExpr)
 		actual, ok := billing_setting.GetBillingExpr(modelName)
 		require.True(t, ok)
 		assert.Equal(t, customExpr, actual)
@@ -174,17 +184,17 @@ func TestGPT62AstraBuiltinBilling(t *testing.T) {
 }
 
 func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
-	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
-	saved := *settings
+	saved, err := config.ConfigToMap(config.GlobalConfig.Get("billing_setting"))
+	require.NoError(t, err)
 	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() {
-		*settings = saved
+		require.True(t, config.GlobalConfig.Update("billing_setting", saved))
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
 	for _, name := range []string{"gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"} {
 		t.Run(name, func(t *testing.T) {
-			*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+			setBillingOverride(t, "", "", "")
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
 			expression, ok := billing_setting.GetBillingExpr(name)
@@ -203,11 +213,11 @@ func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(encoded)))
 			assert.Equal(t, "ratio", billing_setting.GetBillingMode(name))
-			settings.BillingMode[name] = "tiered_expr"
-			settings.BillingExpr[name] = `tier("custom", p * 7)`
+			const customExpr = `tier("custom", p * 7)`
+			setBillingOverride(t, name, billing_setting.BillingModeTieredExpr, customExpr)
 			actual, ok := billing_setting.GetBillingExpr(name)
 			require.True(t, ok)
-			assert.Equal(t, settings.BillingExpr[name], actual)
+			assert.Equal(t, customExpr, actual)
 		})
 	}
 }
@@ -217,15 +227,15 @@ func TestImageModelBuiltinPricesAndOverrides(t *testing.T) {
 // Responses or Anthropic response, and the Search/Fetch routing names cost
 // $0.75 per 1,000 requests with no token price. Which tier runs depends on the clock; both are pinned here.
 func TestDeepSeekBuiltinBilling(t *testing.T) {
-	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
-	saved := *settings
+	saved, err := config.ConfigToMap(config.GlobalConfig.Get("billing_setting"))
+	require.NoError(t, err)
 	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() {
-		*settings = saved
+		require.True(t, config.GlobalConfig.Update("billing_setting", saved))
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
 	})
-	*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+	setBillingOverride(t, "", "", "")
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
 

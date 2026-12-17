@@ -1,3 +1,8 @@
+import { isSupplierHostList } from '@/features/owned-channels/lib/supplier-route'
+import type { SupplierGrant } from '@/features/owned-channels/types'
+import type { PermissionCatalog } from '@/lib/admin-permissions'
+import { api } from '@/lib/api'
+import type { CustomOAuthBinding } from '@/lib/oauth'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -16,13 +21,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { AxiosRequestConfig } from 'axios'
-
-import { isSupplierHostList } from '@/features/owned-channels/lib/supplier-route'
-import type { SupplierGrant } from '@/features/owned-channels/types'
-import type { PermissionCatalog } from '@/lib/admin-permissions'
-import { api } from '@/lib/api'
-import type { CustomOAuthBinding } from '@/lib/oauth'
+import { securityProofConfig } from '@/lib/secure-verification'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
@@ -35,16 +34,6 @@ import type {
   ManageUserQuotaPayload,
   ApiResponse,
 } from './types'
-
-// A step-up proof is single-use, so the request carrying it must never be
-// replayed by the auth-refresh interceptor; it refreshes first instead.
-function securityProofConfig(proofToken?: string): AxiosRequestConfig {
-  if (!proofToken) return {}
-  return {
-    headers: { 'X-Security-Proof': proofToken },
-    singleUseAuthorization: true,
-  }
-}
 
 // ============================================================================
 // User Management APIs

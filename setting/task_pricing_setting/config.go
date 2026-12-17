@@ -24,12 +24,10 @@ var taskPricingSetting = TaskPricingSetting{
 	},
 }
 
-func init() {
-	config.GlobalConfig.Register("task_pricing_setting", &taskPricingSetting)
-}
+var loadTaskPricingSetting = config.RegisterSnapshot("task_pricing_setting", &taskPricingSetting, nil)
 
 func SoraSizeRatio(size string) float64 {
-	if ratio, ok := taskPricingSetting.SoraSizeRatio[size]; ok && ratio > 0 {
+	if ratio, ok := loadTaskPricingSetting().SoraSizeRatio[size]; ok && ratio > 0 {
 		return ratio
 	}
 	return 1
@@ -41,7 +39,7 @@ func VertexResolutionRatio(model, resolution string) float64 {
 	}
 	matchedPattern := ""
 	matchedRatio := 1.0
-	for pattern, ratio := range taskPricingSetting.VertexResolution4K {
+	for pattern, ratio := range loadTaskPricingSetting().VertexResolution4K {
 		if !strings.Contains(model, pattern) || ratio <= 0 {
 			continue
 		}
@@ -54,6 +52,7 @@ func VertexResolutionRatio(model, resolution string) float64 {
 }
 
 func GetCopy() TaskPricingSetting {
+	taskPricingSetting := loadTaskPricingSetting()
 	return TaskPricingSetting{
 		SoraSizeRatio:      lo.Assign(taskPricingSetting.SoraSizeRatio),
 		VertexResolution4K: lo.Assign(taskPricingSetting.VertexResolution4K),

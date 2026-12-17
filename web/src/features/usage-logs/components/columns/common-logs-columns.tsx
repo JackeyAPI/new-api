@@ -407,7 +407,7 @@ export function useCommonLogsColumns(
 
             if (!isDisplayableLogType(log.type)) return null
 
-            const other = parseLogOther(log.other)
+            const other = parseLogOther(log.other, log)
             const affinity = other?.admin_info?.channel_affinity
             const rawUseChannel = other?.admin_info?.use_channel ?? []
             const useChannel = Array.isArray(rawUseChannel)
@@ -626,7 +626,7 @@ export function useCommonLogsColumns(
         const tokenName = logTokenName(log, t)
         if (!tokenName) return null
 
-        const other = parseLogOther(log.other)
+        const other = parseLogOther(log.other, log)
         const displayName = sensitiveVisible ? tokenName : '••••'
         let group = log.group
         if (!group) group = other?.group || ''
@@ -686,7 +686,7 @@ export function useCommonLogsColumns(
           if (!isDisplayableLogType(log.type)) return null
 
           const modelInfo = formatModelName(log)
-          const requestPlugins = parseLogOther(log.other)?.request_plugins
+          const requestPlugins = parseLogOther(log.other, log)?.request_plugins
 
           return (
             <div className='flex w-fit flex-col gap-0.5'>
@@ -711,7 +711,7 @@ export function useCommonLogsColumns(
           if (!isTimingLogType(log.type)) return null
 
           const useTime = row.getValue('use_time') as number
-          const other = parseLogOther(log.other)
+          const other = parseLogOther(log.other, log)
           const tokensPerSecond =
             useTime > 0 && log.completion_tokens > 0
               ? log.completion_tokens / useTime
@@ -736,7 +736,7 @@ export function useCommonLogsColumns(
           const log = row.original
           if (!isDisplayableLogType(log.type)) return null
 
-          const other = parseLogOther(log.other)
+          const other = parseLogOther(log.other, log)
 
           const promptTokens = log.prompt_tokens || 0
           const completionTokens = log.completion_tokens || 0
@@ -784,7 +784,7 @@ export function useCommonLogsColumns(
           if (!isDisplayableLogType(log.type)) return null
 
           const quota = row.getValue('quota') as number
-          const other = parseLogOther(log.other)
+          const other = parseLogOther(log.other, log)
           return (
             <LogCostDisplay
               quota={quota}
@@ -803,7 +803,7 @@ export function useCommonLogsColumns(
           if (!isTimingLogType(log.type)) return null
 
           const useTime = row.getValue('use_time') as number
-          const other = parseLogOther(log.other)
+          const other = parseLogOther(log.other, log)
 
           return (
             <TimingMetricsCell
@@ -823,7 +823,7 @@ export function useCommonLogsColumns(
           const { t, i18n } = useTranslation()
           const [dialogOpen, setDialogOpen] = useState(false)
           const log = row.original
-          const other = parseLogOther(log.other)
+          const other = parseLogOther(log.other, log)
 
           const pricingData = usePricingData(
             log.type === 2 &&

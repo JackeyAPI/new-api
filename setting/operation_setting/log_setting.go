@@ -25,12 +25,10 @@ var logSetting = LogSetting{
 	MaxRangeDays:      365,
 }
 
-func init() {
-	config.GlobalConfig.Register("log_setting", &logSetting)
-}
+var loadLogSetting = config.RegisterSnapshot("log_setting", &logSetting, nil)
 
 func GetLogSetting() *LogSetting {
-	return &logSetting
+	return loadLogSetting()
 }
 
 func (s *LogSetting) MaxRangeSeconds() int64 {

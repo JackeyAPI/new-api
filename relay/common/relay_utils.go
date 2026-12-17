@@ -71,6 +71,9 @@ func isSensitiveURLQueryKey(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	switch normalized {
 	case "key",
+		"private_key",
+		"private-key",
+		"privatekey",
 		"api_key",
 		"api-key",
 		"apikey",
@@ -85,6 +88,7 @@ func isSensitiveURLQueryKey(key string) bool {
 		"secret",
 		"password",
 		"passwd",
+		"sign",
 		"signature",
 		"sig",
 		"awsaccesskeyid",

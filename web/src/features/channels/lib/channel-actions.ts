@@ -364,7 +364,13 @@ export async function handleCopyChannel(
   try {
     const response = await copyChannel(id, params)
     if (response.success) {
-      toast.success(i18next.t(SUCCESS_MESSAGES.COPIED))
+      toast.success(
+        response.data?.requires_credentials
+          ? i18next.t(
+              'Channel copied as disabled. Add credentials before enabling it.'
+            )
+          : i18next.t(SUCCESS_MESSAGES.COPIED)
+      )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       onSuccess?.(response.data?.id ?? 0)
     } else {

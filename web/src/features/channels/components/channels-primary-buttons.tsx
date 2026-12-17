@@ -95,6 +95,8 @@ export function ChannelsPrimaryButtons() {
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
+  const canWrite = hasPermission(currentUser, 'channel', 'write')
+  const canOperate = hasPermission(currentUser, 'channel', 'operate')
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -216,6 +218,7 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuSeparator className='sm:hidden' />
 
             <DropdownMenuItem
+              disabled={!canOperate}
               onClick={() => {
                 handleTestAllChannels(queryClient)
               }}
@@ -227,6 +230,7 @@ export function ChannelsPrimaryButtons() {
             </DropdownMenuItem>
 
             <DropdownMenuItem
+              disabled={!canOperate}
               onClick={() => {
                 handleUpdateAllBalances(queryClient)
               }}
@@ -241,7 +245,7 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuItem
               onClick={() => upstream.detectAllUpdates()}
-              disabled={upstream.detectAllLoading}
+              disabled={!canOperate || upstream.detectAllLoading}
             >
               {t('Detect All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -251,7 +255,7 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuItem
               onClick={() => upstream.applyAllUpdates()}
-              disabled={upstream.applyAllLoading}
+              disabled={!canWrite || upstream.applyAllLoading}
             >
               {t('Apply All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -262,6 +266,7 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuSeparator />
 
             <DropdownMenuItem
+              disabled={!canOperate}
               onSelect={(e) => {
                 e.preventDefault()
                 setShowConsistencyDialog(true)

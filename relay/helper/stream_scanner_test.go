@@ -701,8 +701,8 @@ func TestStreamWriteBudget(t *testing.T) {
 		want  time.Duration
 	}{
 		{"small event", 0, 8 << 10, 31 * time.Second},
-		{"image event gets the time a slow client needs", 0, 3600 << 10, 481 * time.Second},
-		{"next write keeps the image budget", 60 * time.Second, 8 << 10, 482 * time.Second},
+		{"image burst is bounded", 0, 3600 << 10, 90 * time.Second},
+		{"next write after the capped budget", 60 * time.Second, 8 << 10, 91 * time.Second},
 		{"budget starts over once it ran out", 600 * time.Second, 8 << 10, 631 * time.Second},
 	}
 	for _, step := range steps {
@@ -720,6 +720,6 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	require.NoError(t, StringData(c, strings.Repeat("A", 3600<<10)))
 
 	require.NotEmpty(t, recorder.deadlines)
-	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
+	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+streamMaxWriteDebt)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }

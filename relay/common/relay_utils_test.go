@@ -30,7 +30,7 @@ func TestSanitizeURLForLogMasksSensitiveQueryValues(t *testing.T) {
 }
 
 func TestSanitizeURLForLogMasksAWSAndSecretLikeQueryKeys(t *testing.T) {
-	rawURL := "https://example.test/path?X-Amz-Credential=credential&X-Amz-Signature=signature&session_token=session&client_secret=secret&model=gpt-test"
+	rawURL := "https://example.test/path?X-Amz-Credential=credential&X-Amz-Signature=signature&session_token=session&client_secret=secret&PRIVATE_key=merchant-key&model=gpt-test"
 
 	got := SanitizeURLForLog(rawURL)
 
@@ -45,6 +45,7 @@ func TestSanitizeURLForLogMasksAWSAndSecretLikeQueryKeys(t *testing.T) {
 	assert.Equal(t, "***masked***", query.Get("X-Amz-Signature"))
 	assert.Equal(t, "***masked***", query.Get("session_token"))
 	assert.Equal(t, "***masked***", query.Get("client_secret"))
+	assert.Equal(t, "***masked***", query.Get("PRIVATE_key"))
 	assert.Equal(t, "gpt-test", query.Get("model"))
 }
 

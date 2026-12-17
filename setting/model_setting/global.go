@@ -67,13 +67,10 @@ var defaultOpenaiSettings = GlobalSettings{
 // 全局实例
 var globalSettings = defaultOpenaiSettings
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("global", &globalSettings)
-}
+var loadGlobalSettings = config.RegisterSnapshot("global", &globalSettings, nil)
 
 func GetGlobalSettings() *GlobalSettings {
-	return &globalSettings
+	return loadGlobalSettings()
 }
 
 const thinkingBlacklistRegexPrefix = "re:"
@@ -94,7 +91,7 @@ func thinkingBlacklistSourceKey(entries []string) string {
 }
 
 func compiledThinkingBlacklist() ([]string, []*regexp.Regexp) {
-	entries := globalSettings.ThinkingModelBlacklist
+	entries := loadGlobalSettings().ThinkingModelBlacklist
 	key := thinkingBlacklistSourceKey(entries)
 
 	thinkingBlacklistMu.RLock()
@@ -173,7 +170,7 @@ func ShouldPreserveEffortTail(modelName string) bool {
 		bare = target[slash+1:]
 	}
 
-	for _, entry := range globalSettings.EffortTailModelIDs {
+	for _, entry := range loadGlobalSettings().EffortTailModelIDs {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue

@@ -436,6 +436,8 @@ it('filters own access history by result, generation and time and resets paginat
   await user.click(screen.getByRole('button', { name: 'Go to next page' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ p: 2, category: 'access_token' }),
     })
   )
@@ -452,6 +454,8 @@ it('filters own access history by result, generation and time and resets paginat
   await user.click(screen.getByRole('button', { name: 'Confirm' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({
         p: 1,
         success: 'false',
@@ -464,6 +468,8 @@ it('filters own access history by result, generation and time and resets paginat
   await user.click(await screen.findByRole('option', { name: 'Current token' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ token_ref: 'a'.repeat(64) }),
     })
   )
@@ -493,6 +499,8 @@ it('opens on the current token when asked and resets back to it', async () => {
   expect(get.mock.calls[0]).toEqual([
     '/api/audit/self',
     {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({
         category: 'access_token',
         token_ref: 'a'.repeat(64),
@@ -510,12 +518,16 @@ it('opens on the current token when asked and resets back to it', async () => {
   await user.click(await screen.findByRole('option', { name: 'Failed' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ success: 'false' }),
     })
   )
   await user.click(reset)
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ token_ref: 'a'.repeat(64) }),
     })
   )
@@ -547,11 +559,13 @@ it('administrator scope uses the admin endpoint and exposes the username filter'
   })
   renderViewer('all')
   await userEvent.click(screen.getByRole('button', { name: 'Expand' }))
-  fireEvent.change(screen.getByLabelText('Username'), {
-    target: { value: 'alice' },
-  })
+  const beforeTyping = get.mock.calls.length
+  await userEvent.type(screen.getByLabelText('Username'), 'alice')
+  expect(get.mock.calls.length).toBe(beforeTyping)
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ username: 'alice' }),
     })
   )
@@ -579,15 +593,19 @@ it.each([100, 10])(
     await waitFor(() => expect(get).toHaveBeenCalled())
     if (role === 100) {
       expect(get).toHaveBeenLastCalledWith('/api/audit', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.objectContaining({ channel_id: 42, p: 1 }),
       })
       fireEvent.change(screen.getByRole('spinbutton', { name: 'Channel ID' }), {
         target: { value: '17' },
       })
-      expect(queryChannel).toHaveBeenCalledWith(17)
+      await waitFor(() => expect(queryChannel).toHaveBeenCalledWith(17))
       await userEvent.click(screen.getByRole('tab', { name: 'Only Mine' }))
       await waitFor(() =>
         expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+          signal: expect.any(AbortSignal),
+          disableDuplicate: true,
           params: expect.not.objectContaining({
             channel_id: expect.anything(),
           }),
@@ -595,6 +613,8 @@ it.each([100, 10])(
       )
     } else {
       expect(get).toHaveBeenLastCalledWith('/api/audit', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.not.objectContaining({ channel_id: expect.anything() }),
       })
     }
@@ -618,6 +638,8 @@ it('changing rows per page resets pagination and sends the selected page size', 
   await user.click(screen.getByRole('button', { name: 'Go to next page' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ p: 2 }),
     })
   )
@@ -625,6 +647,8 @@ it('changing rows per page resets pagination and sends the selected page size', 
   await user.click(await screen.findByRole('option', { name: '50' }))
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ p: 1, page_size: 50 }),
     })
   )
@@ -835,6 +859,8 @@ it('mobile access history keeps pagination visible and puts result filters in a 
     await user.click(await screen.findByRole('option', { name: 'Failed' }))
     await waitFor(() =>
       expect(get).toHaveBeenLastCalledWith('/api/audit/self', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.objectContaining({ success: 'false', p: 1 }),
       })
     )

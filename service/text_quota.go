@@ -433,7 +433,17 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 		}
-		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
+		// OpenRouter reports inclusive prompt counts even for Claude. Use
+		// the same normalized text and cache split as the legacy calculation
+		// without mutating the upstream evidence used by the consume log.
+		normalized := billingUsage
+		if summary.IsClaudeUsageSemantic && relayInfo.ChannelMeta != nil && relayInfo.ChannelType == constant.ChannelTypeOpenRouter {
+			adjusted := *billingUsage
+			adjusted.PromptTokens = max(0, summary.PromptTokens)
+			adjusted.PromptTokensDetails.CachedCreationTokens = summary.CacheCreationTokens
+			normalized = &adjusted
+		}
+		tieredTokens = BuildTieredTokenParams(normalized, summary.IsClaudeUsageSemantic, tieredUsedVars)
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
 		if tieredOk {
 			tieredBillingApplied = true
@@ -463,7 +473,22 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
-	if !summary.hasBillableUsage() {
+	// The pricing expression is authoritative even if no token was returned.
+	// A failed evaluation retains the reservation per the billing contract.
+	// Both positive amounts must also reach channel and user aggregates.
+	billable := summary.hasBillableUsage()
+	zeroChargeReason := ""
+	if !billable && tieredBillingApplied && summary.Quota > 0 {
+		billable = true
+		if tieredResult == nil {
+			zeroChargeReason = "reservation_fallback"
+			extraContent = append(extraContent, common.NewMessage("Pricing evaluation failed, retained the reservation for review"))
+		} else {
+			zeroChargeReason = "formula_minimum"
+			extraContent = append(extraContent, common.NewMessage("Zero usage, charged the pricing formula minimum"))
+		}
+	}
+	if !billable {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -499,7 +524,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	evidence := &relayInfo.UsageEvidence
-	if evidence.Review != nil && !summary.hasBillableUsage() {
+	if zeroChargeReason != "" {
+		other.SetAdmin("zero_usage_charge", zeroChargeReason)
+	}
+	if evidence.Review != nil && !billable {
 		other.SetAdmin("usage_billing_path", "none")
 	} else {
 		appendUsageBillingPathForLog(other, evidence.EstimatedInput || evidence.EstimatedOutput || common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)

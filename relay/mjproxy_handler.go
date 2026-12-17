@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,81 +20,74 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
 )
 
+const maxMJImageBytes = 32 << 20
+
 func RelayMidjourneyImage(c *gin.Context) {
-	taskId := c.Param("id")
-	midjourneyTask := model.GetByOnlyMJId(taskId)
-	if midjourneyTask == nil {
-		c.JSON(400, gin.H{
-			"error": "midjourney_task_not_found",
-		})
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("Cache-Control", "private, no-store")
+	row, err := strconv.Atoi(c.Query("row"))
+	expires, e := strconv.ParseInt(c.Query("expires"), 10, 64)
+	if err != nil || e != nil || row <= 0 || expires <= time.Now().Unix() || len(c.Query("sig")) != 64 {
+		c.Status(http.StatusNotFound)
 		return
 	}
-	var httpClient *http.Client
-	var proxy string
-	if channel, err := model.CacheGetChannel(midjourneyTask.ChannelId); err == nil {
-		channelSetting := channel.GetSetting()
-		proxy = channelSetting.Proxy
-		if proxy != "" || channelSetting.OwnedBaseURL != nil {
-			if httpClient, err = service.GetHttpClientWithProxySettings(proxy, channelSetting); err != nil {
-				c.JSON(400, gin.H{
-					"error": "proxy_url_invalid",
-				})
-				return
-			}
-		}
-	}
-	if httpClient == nil {
-		httpClient = service.GetSSRFProtectedHTTPClient()
-	}
-	var validateErr error
-	if proxy == "" {
-		validateErr = service.ValidateSSRFProtectedFetchURL(midjourneyTask.ImageUrl)
-	} else {
-		// 渠道代理路径的连接由代理侧建立，无法做拨号时逐 IP 校验，
-		// 因此保留请求前的一次性 SSRF 校验。
-		fetchSetting := system_setting.GetFetchSetting()
-		validateErr = common.ValidateURLWithFetchSetting(midjourneyTask.ImageUrl, fetchSetting.EnableSSRFProtection, fetchSetting.AllowPrivateIp, fetchSetting.DomainFilterMode, fetchSetting.IpFilterMode, fetchSetting.DomainList, fetchSetting.IpList, fetchSetting.AllowedPorts, fetchSetting.ApplyIPFilterForDomain)
-	}
-	if validateErr != nil {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": fmt.Sprintf("request blocked: %v", validateErr),
-		})
+	task := model.GetMjByuId(row)
+	if !service.ValidMidjourneyImage(task, c.Param("id"), expires, c.Query("sig")) {
+		c.Status(http.StatusNotFound)
 		return
 	}
-	resp, err := httpClient.Get(midjourneyTask.ImageUrl)
+	channel, err := model.CacheGetChannel(task.ChannelId)
+	if err != nil || channel == nil {
+		c.Status(http.StatusBadGateway)
+		return
+	}
+	settings := channel.GetSetting()
+	ctx := c.Request.Context()
+	client, err := service.PublicHTTPSClient(ctx, task.ImageUrl, settings.Proxy)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "http_get_image_failed",
-		})
+		c.Status(http.StatusForbidden)
+		return
+	}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, task.ImageUrl, nil)
+	if err != nil {
+		c.Status(http.StatusBadGateway)
+		return
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		c.Status(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
-		c.JSON(resp.StatusCode, gin.H{
-			"error": string(responseBody),
-		})
+	writeMJImage(c, resp)
+}
+
+func writeMJImage(c *gin.Context, resp *http.Response) {
+	// Buffer only a bounded, successful raster image. Never serve error bodies,
+	// HTML or SVG in the management console's origin.
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > maxMJImageBytes {
+		c.Status(http.StatusBadGateway)
 		return
 	}
-	// 从Content-Type头获取MIME类型
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		// 如果无法确定内容类型，则默认为jpeg
-		contentType = "image/jpeg"
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMJImageBytes+1))
+	if err != nil || len(data) > maxMJImageBytes {
+		c.Status(http.StatusBadGateway)
+		return
 	}
-	// 设置响应的内容类型
-	c.Writer.Header().Set("Content-Type", contentType)
-	// 将图片流式传输到响应体
-	_, err = io.Copy(c.Writer, resp.Body)
-	if err != nil {
-		log.Println(common.LogText("Failed to stream image: %v", err))
+	kind := http.DetectContentType(data)
+	switch kind {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		c.Data(http.StatusOK, kind, data)
+	default:
+		c.Status(http.StatusUnsupportedMediaType)
 	}
-	return
 }
 
 func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
@@ -151,9 +143,9 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 	midjourneyTask.FinishTime = originTask.FinishTime
 	midjourneyTask.ImageUrl = ""
 	if originTask.ImageUrl != "" && setting.MjForwardUrlEnabled {
-		midjourneyTask.ImageUrl = system_setting.ServerAddress + "/mj/image/" + originTask.MjId
+		midjourneyTask.ImageUrl = service.MidjourneyImageURL(originTask)
 		if originTask.Status != "SUCCESS" {
-			midjourneyTask.ImageUrl += "?rand=" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			midjourneyTask.ImageUrl += "&rand=" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		}
 	} else {
 		midjourneyTask.ImageUrl = originTask.ImageUrl

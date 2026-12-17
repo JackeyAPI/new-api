@@ -264,6 +264,7 @@ export interface CopyChannelResponse {
   success: boolean
   message?: string
   data?: {
+    requires_credentials?: boolean
     id: number
   }
 }

@@ -57,19 +57,16 @@ var defaultGeminiSettings = GeminiSettings{
 // 全局实例
 var geminiSettings = defaultGeminiSettings
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("gemini", &geminiSettings)
-}
+var loadGeminiSettings = config.RegisterSnapshot("gemini", &geminiSettings, nil)
 
 // GetGeminiSettings 获取Gemini配置
 func GetGeminiSettings() *GeminiSettings {
-	return &geminiSettings
+	return loadGeminiSettings()
 }
 
 // GetGeminiSafetySetting 获取安全设置
 func GetGeminiSafetySetting(key string) string {
-	settings := geminiSettings.SafetySettings
+	settings := loadGeminiSettings().SafetySettings
 	if value := settings[key]; value != "" {
 		return value
 	}
@@ -102,6 +99,7 @@ func ValidateGeminiSafetySettings(value string) error {
 
 // GetGeminiVersionSetting 获取版本设置
 func GetGeminiVersionSetting(key string) string {
+	geminiSettings := loadGeminiSettings()
 	if value, ok := geminiSettings.VersionSettings[key]; ok {
 		return value
 	}
@@ -109,5 +107,5 @@ func GetGeminiVersionSetting(key string) string {
 }
 
 func IsGeminiModelSupportImagine(model string) bool {
-	return slices.Contains(geminiSettings.SupportedImagineModels, model)
+	return slices.Contains(loadGeminiSettings().SupportedImagineModels, model)
 }

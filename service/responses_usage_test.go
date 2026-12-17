@@ -58,6 +58,8 @@ func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 			accumulator := NewResponsesUsageAccumulator(info)
 			for _, item := range []dto.ResponsesOutput{
 				{Type: dto.BuildInCallWebSearchCall},
+				{Type: dto.BuildInCallWebSearchCall, Status: "cancelled"},
+				{Type: dto.BuildInCallWebSearchCall, Status: "canceled"},
 				{Type: dto.BuildInCallFileSearchCall},
 				{Type: dto.BuildInCallFunctionCall, Name: "responses_priced_fn"},
 				{Type: dto.BuildInCallFunctionCall, Name: "responses_unpriced_fn"},
@@ -71,7 +73,15 @@ func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 			terminal := &dto.ResponsesStreamResponse{
 				Type: tc.eventType,
 				Response: &dto.OpenAIResponsesResponse{
-					Usage: upstream, Output: []dto.ResponsesOutput{image},
+					Usage: upstream,
+					Output: []dto.ResponsesOutput{
+						image,
+						{Type: dto.BuildInCallFileSearchCall, Status: "completed"},
+						{Type: dto.BuildInCallFileSearchCall, Status: "cancelled"},
+						{Type: dto.BuildInCallFileSearchCall, Status: "canceled"},
+						{Type: dto.BuildInCallFunctionCall, Name: "responses_priced_fn", Status: "completed"},
+						{Type: dto.BuildInCallFunctionCall, Name: "responses_priced_fn", Status: "canceled"},
+					},
 				},
 			}
 			accumulator.Observe(terminal, nil)

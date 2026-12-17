@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -314,9 +315,23 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
 	}
-	values, err := common.ReadBodyJSONFields(storage, "model", "group")
-	if err != nil {
-		return nil, err
+	// Only ask the field reader for keys that exist. Looking for an
+	// absent optional group otherwise forces a second scan of large bodies.
+	var values [2]ojson.Result
+	if keys.count > 0 || keys.group {
+		names := []string{"model", "group"}
+		idx := 0
+		if !keys.group {
+			names = names[:1]
+		} else if keys.count == 0 {
+			names = names[1:]
+			idx = 1
+		}
+		found, err := common.ReadBodyJSONFields(storage, names...)
+		if err != nil {
+			return nil, err
+		}
+		copy(values[idx:], found)
 	}
 	model, err := getJSONStringValue(values[0], "model")
 	if err != nil {
@@ -350,10 +365,32 @@ type jsonModelKeyCounter struct {
 	key          [32]byte
 	keyLen       int
 	count        int
+	group        bool
 }
 
 func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
-	for _, current := range data {
+	for i := 0; i < len(data); i++ {
+		// Skip plain string spans, including very long code and base64
+		// values. Preserve the escape state across disk-reader boundaries.
+		if c.inString && !c.isKey && !c.escaped {
+			j := bytes.IndexByte(data[i:], '"')
+			if j < 0 {
+				n := 0
+				for k := len(data) - 1; k >= i && data[k] == '\\'; k-- {
+					n++
+				}
+				c.escaped = n%2 != 0
+				break
+			}
+			end := i + j
+			k := end - 1
+			for k >= i && data[k] == '\\' {
+				k--
+			}
+			c.escaped = (end-1-k)%2 != 0
+			i = end
+		}
+		current := data[i]
 		if c.inString {
 			if c.isKey {
 				if c.keyLen < len(c.key) {
@@ -374,9 +411,20 @@ func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
 			}
 			c.inString = false
 			if c.isKey {
-				var key string
-				if c.keyLen <= len(c.key) && common.Unmarshal(c.key[:c.keyLen], &key) == nil && key == "model" {
-					c.count++
+				if c.keyLen <= len(c.key) {
+					raw := c.key[:c.keyLen]
+					var key string
+					if bytes.IndexByte(raw, '\\') >= 0 {
+						_ = common.Unmarshal(raw, &key)
+					} else {
+						key = string(raw[1 : len(raw)-1])
+					}
+					if key == "model" {
+						c.count++
+					}
+					if key == "group" {
+						c.group = true
+					}
 				}
 				c.expectingKey = false
 				c.isKey = false
@@ -675,14 +723,14 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelName, channel.Name)
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
-	otherSettings := channel.GetOtherSettings()
+	settings, otherSettings, paramOverride, headerOverride := channel.RelaySettings()
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, settings)
 	// An ordinary request on a task plugin channel runs on the relay routes of
 	// its plugin, pinned for the request like a task relay pins its plugin.
 	var providerPlugin any
 	if channel.Type == constant.ChannelTypeTaskPlugin && c.GetString("expected_task_plugin_key") == "" {
 		generation := jsplugin.DefaultRegistry.Generation()
-		if plugin, ok := generation.Get(channel.GetSetting().TaskPluginKey); ok && plugin.Meta.HasProviderPart() {
+		if plugin, ok := generation.Get(settings.TaskPluginKey); ok && plugin.Meta.HasProviderPart() {
 			providerPlugin = jsplugin.PinnedPlugin{Generation: generation, Plugin: plugin}
 			otherSettings.AdvancedCustom = plugin.Meta.ChannelRelayConfig(plugin.ChannelConfigFor(otherSettings.PluginConfig))
 		}
@@ -691,7 +739,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyProviderPlugin, providerPlugin)
 	switch channel.Type {
 	case constant.ChannelTypeTaskPlugin:
-		c.Set("task_plugin_key", channel.GetSetting().TaskPluginKey)
+		c.Set("task_plugin_key", settings.TaskPluginKey)
 	case constant.ChannelTypeNewAPI:
 		// The bound plugin verified above executes; ordinary requests through
 		// the same gateway channel carry no pinned plugin.
@@ -700,8 +748,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		}
 	}
 	logTaskPluginChannelDecision(c, channel, modelName, "channel_selected", "")
-	paramOverride := channel.GetParamOverride()
-	headerOverride := channel.GetHeaderOverride()
+
 	if mergedParam, applied := service.ApplyChannelAffinityOverrideTemplate(c, paramOverride); applied {
 		paramOverride = mergedParam
 	}

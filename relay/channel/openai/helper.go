@@ -20,32 +20,31 @@ import (
 )
 
 // 辅助函数
-func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
+func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, decoded *dto.ChatCompletionsStreamResponse, forceFormat bool, thinkToContent bool) error {
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
 		info.SendResponseCount++
-		return sendStreamData(c, info, data, forceFormat, thinkToContent)
+		return sendStreamData(c, info, data, decoded, forceFormat, thinkToContent)
 	case types.RelayFormatClaude:
 		info.SendResponseCount++
-		return handleClaudeFormat(c, data, info)
+		return handleClaudeFormat(c, decoded, info)
 	case types.RelayFormatGemini:
 		// The stateful relaykit path owns its chunk counter so multi-hop and
 		// direct conversions observe the same stream state semantics.
-		return handleGeminiFormat(c, data, info)
+		return handleGeminiFormat(c, decoded, info)
 	}
 	return nil
 }
 
-func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo) error {
-	var streamResponse dto.ChatCompletionsStreamResponse
-	if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
-		return err
+func handleClaudeFormat(c *gin.Context, streamResponse *dto.ChatCompletionsStreamResponse, info *relaycommon.RelayInfo) error {
+	if streamResponse == nil {
+		return fmt.Errorf("missing decoded stream response")
 	}
 
 	if streamResponse.Usage != nil {
 		info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
 	}
-	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
+	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, streamResponse)
 	if err != nil {
 		return err
 	}
@@ -59,18 +58,16 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 	return nil
 }
 
-func handleGeminiFormat(c *gin.Context, data string, info *relaycommon.RelayInfo) error {
-	var streamResponse dto.ChatCompletionsStreamResponse
-	if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
-		logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
-		return err
+func handleGeminiFormat(c *gin.Context, streamResponse *dto.ChatCompletionsStreamResponse, info *relaycommon.RelayInfo) error {
+	if streamResponse == nil {
+		return fmt.Errorf("missing decoded stream response")
 	}
 
-	state, err := chatToGeminiStreamState(info, &streamResponse)
+	state, err := chatToGeminiStreamState(info, streamResponse)
 	if err != nil {
 		return err
 	}
-	results, err := service.ConvertStreamResponseChunk(c, info, state, &streamResponse)
+	results, err := service.ConvertStreamResponseChunk(c, info, state, streamResponse)
 	if err != nil {
 		return err
 	}
@@ -137,15 +134,11 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
+func processTokenData(info *relaycommon.RelayInfo, data string, decoded *dto.ChatCompletionsStreamResponse, responseTextBuilder *strings.Builder, toolCount *int) error {
 	switch info.RelayMode {
 	case relayconstant.RelayModeChatCompletions:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			return err
-		}
-		info.ObserveResponseModel(streamResponse.Model)
-		return ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
+		info.ObserveResponseModel(decoded.Model)
+		return ProcessStreamResponse(*decoded, responseTextBuilder, toolCount)
 	case relayconstant.RelayModeCompletions:
 		var streamResponse dto.CompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
@@ -162,16 +155,14 @@ func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamRespon
 	}
 }
 
-func handleLastResponse(lastStreamData string, responseId *string, createAt *int64,
+func handleLastResponse(lastStreamResponse *dto.ChatCompletionsStreamResponse, responseId *string, createAt *int64,
 	systemFingerprint *string, model *string, usage **dto.Usage,
 	containStreamUsage *bool, info *relaycommon.RelayInfo,
 	shouldSendLastResp *bool) error {
 
-	var lastStreamResponse dto.ChatCompletionsStreamResponse
-	if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &lastStreamResponse); err != nil {
-		return err
+	if lastStreamResponse == nil {
+		return fmt.Errorf("missing decoded stream response")
 	}
-
 	*responseId = lastStreamResponse.Id
 	*createAt = lastStreamResponse.Created
 	*systemFingerprint = lastStreamResponse.GetSystemFingerprint()
@@ -190,7 +181,7 @@ func handleLastResponse(lastStreamData string, responseId *string, createAt *int
 	return nil
 }
 
-func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStreamData string,
+func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, streamResponse *dto.ChatCompletionsStreamResponse,
 	responseId string, createAt int64, model string, systemFingerprint string,
 	usage *dto.Usage, containStreamUsage bool) {
 
@@ -204,15 +195,13 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		helper.Done(c)
 
 	case types.RelayFormatClaude:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
-			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
+		if streamResponse == nil {
 			return
 		}
 
 		info.ClaudeConvertInfo.Usage = usage
 
-		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
+		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, streamResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
 			return
@@ -228,20 +217,18 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		info.ClaudeConvertInfo.Done = true
 
 	case types.RelayFormatGemini:
-		var streamResponse dto.ChatCompletionsStreamResponse
-		if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
-			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
+		if streamResponse == nil {
 			return
 		}
 
-		state, err := chatToGeminiStreamState(info, &streamResponse)
+		state, err := chatToGeminiStreamState(info, streamResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error creating Gemini stream state: %s", err.Error()))
 			return
 		}
 		state.SetUsage(usage)
 
-		results, err := service.ConvertStreamResponseChunk(c, info, state, &streamResponse)
+		results, err := service.ConvertStreamResponseChunk(c, info, state, streamResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error converting final Gemini stream response: %s", err.Error()))
 			return

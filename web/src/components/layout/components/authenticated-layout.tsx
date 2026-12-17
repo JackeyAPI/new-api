@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Navigate } from '@tanstack/react-router'
+
 import { CommandMenu } from '@/components/command-menu'
 import { AnimatedOutlet } from '@/components/page-transition'
 import { SkipToMain } from '@/components/skip-to-main'
@@ -37,7 +39,9 @@ export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
   const defaultOpen = getCookie('sidebar_state') !== 'false'
   const signedIn = useAuthStore((s) => !!s.auth.user)
   // Unmount pages on sign-out, otherwise their queries refetch and toast "Session expired!" / "invalid access token"
-  if (!signedIn) return null
+  // A failed one-time proof preflight may clear the session before an HTTP
+  // response exists. The protected layout also handles cross-tab sign-out.
+  if (!signedIn) return <Navigate to='/sign-in' replace />
 
   return (
     <LayoutProvider>

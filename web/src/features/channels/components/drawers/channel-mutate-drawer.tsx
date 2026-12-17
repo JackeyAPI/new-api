@@ -515,6 +515,8 @@ function ChannelMutateDrawerContent({
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const canWriteChannel =
+    isOwned || hasPermission(currentUser, 'channel', 'write')
   const canEditSensitive = isOwned || canEditPlatformSensitive
   const canOperateChannel = hasPermission(
     currentUser,
@@ -1970,6 +1972,7 @@ function ChannelMutateDrawerContent({
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       if (isEditing && !detailsReady) return
+      if (isEditing && !canWriteChannel) return
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       if (isOwned) {
         if (
@@ -2206,6 +2209,7 @@ function ChannelMutateDrawerContent({
       boundTaskPlugin,
       pluginConfigSchema,
       providerTarget,
+      canWriteChannel,
       canEditSensitive,
       sensitiveLocked,
       detailsReady,
@@ -5963,7 +5967,7 @@ function ChannelMutateDrawerContent({
                     Boolean(currentKey.trim()) &&
                     !ownedKeyList) ||
                   (!isEditing && !canEditSensitive) ||
-                  (isEditing && !detailsReady)
+                  (isEditing && (!canWriteChannel || !detailsReady))
                 }
               >
                 {isSubmitting && (

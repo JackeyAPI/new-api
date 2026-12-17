@@ -2,15 +2,13 @@ package model
 
 func GetModelEnableGroups(modelName string) []string {
 	// 确保缓存最新
-	GetPricing()
+	snapshot := loadPricing()
 
 	if modelName == "" {
 		return make([]string, 0)
 	}
 
-	modelEnableGroupsLock.RLock()
-	groups, ok := modelEnableGroups[modelName]
-	modelEnableGroupsLock.RUnlock()
+	groups, ok := snapshot.groups[modelName]
 	if !ok {
 		return make([]string, 0)
 	}
@@ -19,11 +17,9 @@ func GetModelEnableGroups(modelName string) []string {
 
 // GetModelQuotaTypes 返回指定模型的计费类型集合（来自缓存）
 func GetModelQuotaTypes(modelName string) []int {
-	GetPricing()
+	snapshot := loadPricing()
 
-	modelEnableGroupsLock.RLock()
-	quota, ok := modelQuotaTypeMap[modelName]
-	modelEnableGroupsLock.RUnlock()
+	quota, ok := snapshot.quotaTypes[modelName]
 	if !ok {
 		return []int{}
 	}

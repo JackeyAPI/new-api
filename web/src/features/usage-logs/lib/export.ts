@@ -120,5 +120,6 @@ export function downloadCsv(filename: string, lines: string[]): void {
   anchor.href = url
   anchor.download = filename
   anchor.click()
-  URL.revokeObjectURL(url)
+  const revoke = URL.revokeObjectURL.bind(URL)
+  window.setTimeout(() => revoke(url), 60_000)
 }

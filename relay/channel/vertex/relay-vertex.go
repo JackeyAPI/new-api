@@ -1,22 +1,31 @@
 package vertex
 
-import "github.com/QuantumNous/new-api/common"
+import (
+	"regexp"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+)
+
+// A region must fit in the first DNS label together with "-aiplatform".
+var regionName = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+func ValidRegion(region string) bool {
+	return len(region) <= 63-len("-aiplatform") && regionName.MatchString(region)
+}
 
 func GetModelRegion(other string, localModelName string) string {
-	// if other is json string
-	if common.IsJsonObject(other) {
-		m, err := common.StrToMap(other)
-		if err != nil {
-			return other // return original if parsing fails
-		}
-		if m[localModelName] != nil {
-			return m[localModelName].(string)
-		} else {
-			if v, ok := m["default"]; ok {
-				return v.(string)
-			}
-			return "global"
-		}
+	other = strings.TrimSpace(other)
+	if !strings.HasPrefix(other, "{") {
+		// Owned channels store a single region instead of a JSON map.
+		return normalizeVertexRegion(other)
 	}
-	return other
+	var regions map[string]string
+	if common.UnmarshalJsonStr(other, &regions) != nil {
+		return ""
+	}
+	if region, ok := regions[localModelName]; ok {
+		return region
+	}
+	return regions["default"]
 }

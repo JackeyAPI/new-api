@@ -177,6 +177,13 @@ test.each([
         </ChannelsProvider>
       </QueryClientProvider>
     )
+    if (item.admin) {
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+      expect(
+        screen.getByRole('button', { name: 'Test Connection' })
+      ).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Disable' })).toBeDisabled()
+    }
     if (item.plugin && !item.admin) {
       await vi.waitFor(() =>
         expect(api.get).toHaveBeenCalledWith('/api/task_plugin_options')

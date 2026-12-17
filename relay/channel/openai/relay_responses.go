@@ -1,9 +1,7 @@
 package openai
 
 import (
-	"cmp"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -22,11 +20,9 @@ import (
 )
 
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	defer service.CloseResponseBodyGracefully(resp)
-
 	// read response body
 	var responsesResponse dto.OpenAIResponsesResponse
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := service.ReadUpstreamResponseBody(resp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
@@ -51,24 +47,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if usage.BillingUsage == nil && (usage.PromptTokens == 0 || usage.CompletionTokens == 0) {
 		fillResponsesUsage(c, info, &responsesResponse, responseBody, usage)
 	}
-	// Count actual tool invocations from Output (not tool declarations).
-	for _, output := range responsesResponse.Output {
-		switch output.Type {
-		case dto.BuildInCallWebSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
-		case dto.BuildInCallFileSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallFileSearchCall, "")
-		case dto.BuildInCallFunctionCall:
-			info.CountBillableToolCall(dto.BuildInCallFunctionCall, output.Name)
-		}
-	}
-	info.ApplyVendorToolUsage(responseBody)
-
-	imageCounter := &relaycommon.ImageGenerationCallCounter{}
-	for i := range responsesResponse.Output {
-		imageCounter.Observe(&responsesResponse.Output[i], &i)
-	}
-	imageCounter.Commit(info)
+	var tools service.ResponsesToolUsage
+	tools.ObserveResult(info, &responsesResponse, responseBody)
+	tools.Commit(info)
 
 	return usage, nil
 }
@@ -113,7 +94,7 @@ func fillResponsesUsage(c *gin.Context, info *relaycommon.RelayInfo, response *d
 		info.UsageEvidence.EstimatedInput = usage.PromptTokens > 0
 	}
 	if missingOutput && text != "" {
-		model := cmp.Or(info.GetOriginModelName(), info.GetUpstreamModelName())
+		model := service.ResponseTokenModel(info)
 		usage.CompletionTokens = tokenkit.Count(model, text)
 		info.UsageEvidence.EstimatedOutput = usage.CompletionTokens > 0
 	}

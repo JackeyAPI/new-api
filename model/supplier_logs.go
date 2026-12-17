@@ -49,7 +49,7 @@ func NewSupplierLogQuery(ctx context.Context, owner int, f LogFilter) (*Supplier
 	if len(ids) == 0 && f.Channel != 0 {
 		return nil, gorm.ErrRecordNotFound
 	}
-	q := LOG_DB.WithContext(ctx).Model(&Log{}).Where("channel_id IN ?", ids).
+	q := filterLogChannels(LOG_DB.WithContext(ctx).Model(&Log{}), ids).
 		Where("type IN ?", []int{LogTypeConsume, LogTypeError}).Where(ownedCallFilter)
 	// Keep ID and grant filters exact even on case-insensitive installations.
 	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
@@ -63,6 +63,7 @@ func NewSupplierLogQuery(ctx context.Context, owner int, f LogFilter) (*Supplier
 	if f.Group != "" {
 		predicate := "? = ?"
 		if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+			q = q.Where("? = ?", clause.Column{Name: "group"}, f.Group)
 			predicate = "BINARY ? = BINARY ?"
 		}
 		q = q.Where(predicate, clause.Column{Name: "group"}, f.Group)

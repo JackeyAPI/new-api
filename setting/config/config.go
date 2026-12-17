@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -31,11 +32,68 @@ func (cm *ConfigManager) Register(name string, config any) {
 	cm.configs[name] = config
 }
 
+// Snapshot registrations are for plain configuration data. Modules with
+// their own synchronization and custom loaders keep the original Register.
+type snapshotConfig interface {
+	current() any
+	publish(map[string]string) error
+}
+
+type snapshot[T any] struct {
+	value     atomic.Pointer[T]
+	normalize func(*T)
+}
+
+// RegisterSnapshot returns a lock-free reader. Callers must treat the result
+// (including slices and maps) as immutable. All writers go through the manager.
+func RegisterSnapshot[T any](name string, initial *T, normalize func(*T)) func() *T {
+	s := &snapshot[T]{normalize: normalize}
+	if normalize != nil {
+		normalize(initial)
+	}
+	s.value.Store(initial)
+	GlobalConfig.Register(name, s)
+	return s.value.Load
+}
+
+func (s *snapshot[T]) current() any { return s.value.Load() }
+
+// Called under the manager's writer lock. Unchanged fields can be shared;
+// replacements never decode into the previous snapshot's backing storage.
+func (s *snapshot[T]) publish(values map[string]string) error {
+	next := *s.value.Load()
+	if err := applyConfigFields(&next, values, true); err != nil {
+		return err
+	}
+	if s.normalize != nil {
+		s.normalize(&next)
+	}
+	s.value.Store(&next)
+	return nil
+}
+
+func (cm *ConfigManager) Update(name string, values map[string]string) bool {
+	cm.mutex.Lock()
+	defer cm.mutex.Unlock()
+	cfg, ok := cm.configs[name]
+	if !ok {
+		return false
+	}
+	if err := updateConfigFromMap(cfg, values); err != nil {
+		common.SysError(common.LogText("failed to update config %s: %s", name, err.Error()))
+	}
+	return true
+}
+
 // Get 获取指定配置模块
 func (cm *ConfigManager) Get(name string) any {
 	cm.mutex.RLock()
 	defer cm.mutex.RUnlock()
-	return cm.configs[name]
+	cfg := cm.configs[name]
+	if s, ok := cfg.(snapshotConfig); ok {
+		return s.current()
+	}
+	return cfg
 }
 
 // LoadFromDB 从数据库加载配置
@@ -91,6 +149,9 @@ func (cm *ConfigManager) SaveToDB(updateFunc func(key, value string) error) erro
 
 // 辅助函数：将配置对象转换为map
 func configToMap(config any) (map[string]string, error) {
+	if s, ok := config.(snapshotConfig); ok {
+		config = s.current()
+	}
 	result := make(map[string]string)
 
 	val := reflect.ValueOf(config)
@@ -163,6 +224,13 @@ func configToMap(config any) (map[string]string, error) {
 
 // 辅助函数：从map更新配置对象
 func updateConfigFromMap(config any, configMap map[string]string) error {
+	if s, ok := config.(snapshotConfig); ok {
+		return s.publish(configMap)
+	}
+	return applyConfigFields(config, configMap, false)
+}
+
+func applyConfigFields(config any, configMap map[string]string, snapshot bool) error {
 	val := reflect.ValueOf(config)
 	if val.Kind() != reflect.Pointer {
 		return nil
@@ -200,6 +268,23 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 			continue
 		}
 
+		if snapshot && (field.Kind() == reflect.Slice || field.Kind() == reflect.Struct || field.Kind() == reflect.Pointer) {
+			fresh := reflect.New(field.Type())
+			if field.Kind() != reflect.Slice {
+				// Keep omitted struct fields (e.g. AllChannels) without aliasing old slices.
+				old, err := common.Marshal(field.Interface())
+				if err != nil {
+					return err
+				}
+				if err := common.Unmarshal(old, fresh.Interface()); err != nil {
+					return err
+				}
+			}
+			if err := common.UnmarshalJsonStr(strValue, fresh.Interface()); err == nil {
+				field.Set(fresh.Elem())
+			}
+			continue
+		}
 		switch field.Kind() {
 		case reflect.String:
 			field.SetString(strValue)

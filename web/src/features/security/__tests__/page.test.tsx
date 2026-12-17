@@ -120,6 +120,7 @@ async function renderPage(path = '/security') {
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
+    supplier_api_base_url: 'https://upstream.example.test',
     checkin_enabled: false,
     wechat_login: true,
     github_oauth: true,
@@ -165,7 +166,7 @@ describe('security page migration', () => {
     useAuthStore.getState().auth.setUser(currentProfile)
     await renderPage()
     expect(await screen.findByText('Supplier access tokens')).toBeVisible()
-    expect(screen.getByText('https://supplier.jackey.ai')).toBeVisible()
+    expect(screen.getByText('https://upstream.example.test')).toBeVisible()
     expect(screen.getByText('71')).toBeVisible()
     expect(screen.getByRole('button', { name: 'Copy base URL' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Copy user ID' })).toBeEnabled()
@@ -210,7 +211,7 @@ describe('security page migration', () => {
     const access = screen.getByRole('region', { name: 'Sessions & Access' })
     expect(within(access).getByText('Access tokens')).toBeVisible()
     expect(
-      within(access).queryByText('https://supplier.jackey.ai')
+      within(access).queryByText('https://upstream.example.test')
     ).not.toBeInTheDocument()
     expect(
       await within(access).findByText('No active login sessions')

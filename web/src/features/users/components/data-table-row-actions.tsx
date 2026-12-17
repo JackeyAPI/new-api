@@ -194,10 +194,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
 
-  if (
-    isUserDeleted(user) ||
-    (user.role === USER_ROLE.CHANNEL_ADMIN && !viewerIsRoot)
-  ) {
+  if (isUserDeleted(user) || (user.role !== USER_ROLE.USER && !viewerIsRoot)) {
     return null
   }
 

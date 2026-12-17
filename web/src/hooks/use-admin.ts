@@ -29,3 +29,7 @@ export function useIsAdmin(): boolean {
   const { user } = useAuthStore((state) => state.auth)
   return (user?.role ?? 0) >= ROLE.ADMIN
 }
+
+export function useIsRoot(): boolean {
+  return useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN)
+}

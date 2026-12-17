@@ -16,13 +16,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import axios from 'axios'
+import axios, { type AxiosRequestConfig } from 'axios'
 
 import {
   getServerErrorMessageKey,
   getServerMessage,
   safeServerErrorMessage,
 } from './server-error-message'
+
+// A step-up proof is single-use, so the request carrying it must never be
+// replayed by the auth-refresh interceptor; it refreshes first instead.
+export function securityProofConfig(proofToken?: string): AxiosRequestConfig {
+  if (!proofToken) return {}
+  return {
+    headers: { 'X-Security-Proof': proofToken },
+    singleUseAuthorization: true,
+  }
+}
 
 export class AuthOperationError extends Error {
   readonly [safeServerErrorMessage] = true

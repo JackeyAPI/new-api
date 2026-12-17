@@ -107,6 +107,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const isEnabled = isChannelEnabled(channel)
   const isMultiKey = isMultiKeyChannel(channel)
+  const canWrite = hasPermission(currentUser, 'channel', 'write')
+  const canOperate = hasPermission(currentUser, 'channel', 'operate')
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -192,6 +194,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
                   e.stopPropagation()
                   handleEdit()
                 }}
+                disabled={!canWrite}
                 aria-label={t('Edit')}
               />
             }
@@ -209,7 +212,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               variant='ghost'
               size='icon-sm'
               onClick={handleDirectTest}
-              disabled={isTesting}
+              disabled={!canOperate || isTesting}
               aria-label={t('Test Connection')}
             />
           }
@@ -234,6 +237,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
                   e.stopPropagation()
                   handleTest()
                 }}
+                disabled={!canOperate}
                 aria-label={t('Test Channel Connection')}
               />
             }
@@ -251,7 +255,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               variant='ghost'
               size='icon-sm'
               onClick={handleToggleStatus}
-              disabled={isTogglingStatus}
+              disabled={!canOperate || isTogglingStatus}
               aria-label={isEnabled ? t('Disable') : t('Enable')}
               className={
                 isEnabled
@@ -321,7 +325,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               </DropdownMenuItem>
             )}
           {layout === 'card' && (
-            <DropdownMenuItem onClick={handleEdit}>
+            <DropdownMenuItem disabled={!canWrite} onClick={handleEdit}>
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
@@ -330,7 +334,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Test Connection */}
-          <DropdownMenuItem onClick={handleTest}>
+          <DropdownMenuItem disabled={!canOperate} onClick={handleTest}>
             {t('Test Connection')}
             <DropdownMenuShortcut>
               <PlugZap size={16} />
@@ -339,7 +343,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Query Balance */}
           {balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={handleQueryBalance}
+            >
               {t('Query Balance')}
               <DropdownMenuShortcut>
                 <DollarSign size={16} />
@@ -348,7 +355,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Fetch Models */}
-          <DropdownMenuItem onClick={handleFetchModels}>
+          <DropdownMenuItem disabled={!canOperate} onClick={handleFetchModels}>
             {t('Fetch Models')}
             <DropdownMenuShortcut>
               <Download size={16} />
@@ -358,6 +365,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           {/* Detect Upstream Updates (only for fetchable channel types) */}
           {modelFetchable && (
             <DropdownMenuItem
+              disabled={!canOperate}
               onClick={() => upstream.detectChannelUpdates(channel)}
             >
               {t('Upstream Updates')}
@@ -369,7 +377,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Ollama Models (only for Ollama channels) */}
           {channel.type === 4 && (
-            <DropdownMenuItem onClick={handleManageOllamaModels}>
+            <DropdownMenuItem
+              disabled={!canEditSensitive}
+              onClick={handleManageOllamaModels}
+            >
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
                 <Boxes size={16} />
@@ -398,7 +409,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Manage Keys (only for multi-key channels) */}
           {isMultiKey && (
-            <DropdownMenuItem onClick={handleManageKeys}>
+            <DropdownMenuItem disabled={!canOperate} onClick={handleManageKeys}>
               {t('Manage Keys')}
               <DropdownMenuShortcut>
                 <Key size={16} />

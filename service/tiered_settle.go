@@ -37,7 +37,7 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	cc1h := float64(0)
 	cc12h := float64(0)
 
-	if usage.UsageSemantic == "anthropic" {
+	if isClaudeUsageSemantic {
 		// Upstreams may report the cache-write total without a full 5m/1h
 		// split; the unlabelled remainder is billed as 5m writes.
 		split5m, split1h := relayconvert.NormalizeCacheCreationSplit(
@@ -214,7 +214,7 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 		)
 	}
 	if snap == nil {
-		return nil
+		return prepareLegacyBillingForSelectedGroup(c, relayInfo)
 	}
 	if snap.GroupRatio == 0 {
 		// Paid-to-free keeps FreeModel as-is: FreeModel means "pre-consume was
@@ -234,6 +234,41 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 	}
 	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
+	return nil
+}
+
+// Keep a cheaper retry reserved until final settlement. A more expensive
+// retry must be affordable before the upstream receives the request.
+func prepareLegacyBillingForSelectedGroup(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info == nil {
+		return nil
+	}
+	p := &info.PriceData
+	ratio := p.GroupRatioInfo.GroupRatio
+	if ratio == info.LegacyReservedGroupRatio || ratio == 0 ||
+		(p.UsePrice && p.ModelPrice == 0) || (!p.UsePrice && p.ModelRatio == 0) {
+		return nil
+	}
+	quota, err := common.QuotaFromFloatStrict(info.LegacyQuotaBeforeGroup * ratio)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if info.Billing == nil || quota > p.QuotaToPreConsume {
+		// The original free group skipped both checks. A high wallet and a
+		// token above the trust threshold still may not cover this retry.
+		if info.Billing == nil {
+			previous := info.ForcePreConsume
+			info.ForcePreConsume = true
+			defer func() { info.ForcePreConsume = previous }()
+		}
+		if apiErr := PreConsumeBilling(c, quota, info); apiErr != nil {
+			return apiErr
+		}
+		info.FinalPreConsumedQuota = info.Billing.GetPreConsumedQuota()
+	}
+	p.FreeModel = false
+	p.QuotaToPreConsume = quota
+	info.LegacyReservedGroupRatio = ratio
 	return nil
 }
 

@@ -159,15 +159,25 @@ export function hasToolSurcharge(other: LogOtherData | null): boolean {
 /**
  * Parse the 'other' field from JSON string to object
  */
-export function parseLogOther(other: string): LogOtherData | null {
+const logOtherCache = new WeakMap<
+  object,
+  { raw: string; value: LogOtherData | null }
+>()
+export function parseLogOther(
+  other: string,
+  row?: object
+): LogOtherData | null {
   if (!other) return null
+  const cached = row && logOtherCache.get(row)
+  if (cached?.raw === other) return cached.value
+  let value: LogOtherData | null = null
   try {
-    return JSON.parse(other) as LogOtherData
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.error('Failed to parse log other field:', error)
-    return null
+    value = JSON.parse(other) as LogOtherData
+  } catch {
+    // Historical rows can contain truncated JSON. Treat it as missing.
   }
+  if (row) logOtherCache.set(row, { raw: other, value })
+  return value
 }
 
 export function getReasoningEffortVariant(
@@ -242,7 +252,7 @@ export function formatModelName(log: UsageLog): {
   actualModel?: string
   responseModel?: LogOtherData['response_model']
 } {
-  const other = parseLogOther(log.other)
+  const other = parseLogOther(log.other, log)
   const isMapped = !!(
     other?.is_model_mapped &&
     other?.upstream_model_name &&

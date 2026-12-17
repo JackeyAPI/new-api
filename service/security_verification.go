@@ -21,6 +21,7 @@ const (
 	VerificationMethodPassword           = "password"
 	VerificationMethodOAuth              = "oauth"
 	VerificationMethodSession            = "session"
+	VerificationScopeBillingMutation     = "admin.billing.mutate"
 	VerificationScopeSupplierGrant       = "admin.supplier_grant.update"
 	VerificationScopeAutomationClear     = "admin.channel_automation.clear"
 	VerificationScopeChannelKeyRead      = "channel.key.read"
@@ -68,6 +69,17 @@ var (
 type VerificationOperation struct {
 	Scope   string          `json:"scope"`
 	Context json.RawMessage `json:"context,omitempty"`
+}
+
+// BillingMutationContext binds one proof to the exact order, subscription or
+// plan and reset mode. The database remains authoritative for the recipient.
+type BillingMutationContext struct {
+	Action           string `json:"action"`
+	TradeNo          string `json:"trade_no,omitempty"`
+	UserID           int    `json:"user_id,omitempty"`
+	PlanID           int    `json:"plan_id,omitempty"`
+	SubscriptionID   int    `json:"subscription_id,omitempty"`
+	AdvanceResetTime *bool  `json:"advance_reset_time,omitempty"`
 }
 
 type AutomationClearContext struct {
@@ -170,6 +182,29 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopeBillingMutation:
+		var op BillingMutationContext
+		if len(operation.Context) > 2048 || common.Unmarshal(operation.Context, &op) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		valid := false
+		switch op.Action {
+		case "complete_topup":
+			op.TradeNo = strings.TrimSpace(op.TradeNo)
+			valid = len(fields) == 2 && op.TradeNo != "" && len(op.TradeNo) <= 255
+		case "bind":
+			valid = len(fields) == 3 && op.UserID > 0 && op.PlanID > 0
+		case "reset_user":
+			valid = len(fields) == 4 && op.UserID > 0 && op.PlanID > 0 && op.AdvanceResetTime != nil
+		case "reset_plan":
+			valid = len(fields) == 3 && op.PlanID > 0 && op.AdvanceResetTime != nil
+		case "invalidate", "delete":
+			valid = len(fields) == 2 && op.SubscriptionID > 0
+		}
+		if !valid {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = op
 	case VerificationScopeSupplierGrant:
 		var grant model.SupplierGrant
 		if len(fields) != 6 || fields["enabled"] == nil || fields["revision"] == nil || fields["max_weight"] == nil ||
@@ -349,7 +384,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenUpdate, VerificationScopeAccessTokenRevoke,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
-		VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
+		VerificationScopeBillingMutation, VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
@@ -396,7 +431,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if (scope == VerificationScopeChannelKeyRead || scope == VerificationScopeSupplierGrant || scope == VerificationScopeAutomationClear) && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopeBillingMutation || scope == VerificationScopeChannelKeyRead || scope == VerificationScopeSupplierGrant || scope == VerificationScopeAutomationClear) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
@@ -414,7 +449,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
-				VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
+				VerificationScopeBillingMutation, VerificationScopeSupplierGrant, VerificationScopeAutomationClear, VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."

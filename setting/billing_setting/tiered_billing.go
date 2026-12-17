@@ -41,16 +41,14 @@ var billingSetting = BillingSetting{
 	PluginBillingExpr: make(map[string]string),
 }
 
-func init() {
-	config.GlobalConfig.Register("billing_setting", &billingSetting)
-}
+var loadBillingSetting = config.RegisterSnapshot("billing_setting", &billingSetting, nil)
 
 // ---------------------------------------------------------------------------
 // Read accessors (hot path, must be fast)
 // ---------------------------------------------------------------------------
 
 func GetBillingMode(model string) string {
-	if mode, ok := billingSetting.BillingMode[model]; ok {
+	if mode, ok := loadBillingSetting().BillingMode[model]; ok {
 		return mode
 	}
 	if _, ok := builtinBillingExpr[model]; ok {
@@ -68,7 +66,7 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
-	if expr, ok := billingSetting.BillingExpr[model]; ok {
+	if expr, ok := loadBillingSetting().BillingExpr[model]; ok {
 		return expr, true
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
@@ -96,11 +94,11 @@ func SplitPluginBillingExprKey(key string) (plugin, model string, ok bool) {
 }
 
 func GetPluginBillingExprCopy() map[string]string {
-	return maps.Clone(billingSetting.PluginBillingExpr)
+	return maps.Clone(loadBillingSetting().PluginBillingExpr)
 }
 
 func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
-	expression, ok := billingSetting.PluginBillingExpr[PluginBillingExprKey(pluginKey, model)]
+	expression, ok := loadBillingSetting().PluginBillingExpr[PluginBillingExprKey(pluginKey, model)]
 	return expression, ok
 }
 
@@ -164,7 +162,7 @@ func GetBuiltinBillingExprCopy() map[string]string {
 }
 
 func GetBillingModeCopy() map[string]string {
-	modes := lo.Assign(billingSetting.BillingMode)
+	modes := lo.Assign(loadBillingSetting().BillingMode)
 	for model := range builtinBillingExpr {
 		if _, configured := modes[model]; !configured && GetBillingMode(model) == BillingModeTieredExpr {
 			modes[model] = BillingModeTieredExpr
@@ -174,7 +172,7 @@ func GetBillingModeCopy() map[string]string {
 }
 
 func GetBillingExprCopy() map[string]string {
-	expressions := lo.Assign(billingSetting.BillingExpr)
+	expressions := lo.Assign(loadBillingSetting().BillingExpr)
 	for model := range builtinBillingExpr {
 		if _, configured := expressions[model]; configured {
 			continue

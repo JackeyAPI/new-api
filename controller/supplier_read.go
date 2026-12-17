@@ -18,7 +18,10 @@ import (
 // Build the standard channel shape from a whitelist. Never serialize the raw
 // row, even on PUT: it may hold system prompts, credentials and internal URLs.
 func supplierChannelView(ch *model.Channel, grant ...model.SupplierGrant) gin.H {
-	view := summarizeOwned(ch, grant...)
+	return supplierChannelWithGuards(ch, nil, grant...)
+}
+func supplierChannelWithGuards(ch *model.Channel, guards map[int]int64, grant ...model.SupplierGrant) gin.H {
+	view := summarizeWithGuards(ch, guards, grant...)
 	clean := model.Channel{Type: ch.Type}
 	if view.Cloud != nil {
 		_ = setOwnedCloudOptions(&clean, view.Cloud)
@@ -87,9 +90,14 @@ func SupplierChannels(c *gin.Context) {
 	if !ok {
 		return
 	}
+	guards, err := model.SupplierGuardWindows(model.DB.WithContext(c.Request.Context()), page.rows)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	items := make([]gin.H, 0, len(page.rows))
 	for i := range page.rows {
-		items = append(items, supplierChannelView(&page.rows[i], page.grant))
+		items = append(items, supplierChannelWithGuards(&page.rows[i], guards, page.grant))
 	}
 	page.SetItems(items)
 	common.ApiSuccess(c, page)

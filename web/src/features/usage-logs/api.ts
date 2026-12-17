@@ -16,9 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { api, getFreshAuthHeaders, type ApiRequestConfig } from '@/lib/api'
+import {
+  api,
+  getFreshAuthHeaders,
+  refreshAuthentication,
+  type ApiRequestConfig,
+} from '@/lib/api'
 import { requireOwnerFilter } from '@/lib/channel-owner'
 import { createServerError } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { UsageLog } from './data/schema'
 import { buildQueryParams } from './lib/query-params'
@@ -106,14 +112,33 @@ export async function exportLogs(
   const queryParams = buildQueryParams(
     params as unknown as Record<string, unknown>
   )
-  const response = await fetch(
-    `${buildApiPath('/api/log', isAdmin)}/export?${queryParams}`,
-    {
-      credentials: 'include',
-      headers: await getFreshAuthHeaders(),
-      signal: options.signal,
+  const sid = useAuthStore.getState().auth.session?.sid
+  const request = async () => {
+    const headers = await getFreshAuthHeaders()
+    options.signal.throwIfAborted()
+    if (sid && sid !== useAuthStore.getState().auth.session?.sid) {
+      throw createServerError(null)
     }
-  )
+    return fetch(`${buildApiPath('/api/log', isAdmin)}/export?${queryParams}`, {
+      credentials: 'include',
+      headers,
+      signal: options.signal,
+    })
+  }
+  let response = await request()
+  if (
+    response.status === 401 &&
+    !options.signal.aborted &&
+    sid &&
+    sid === useAuthStore.getState().auth.session?.sid
+  ) {
+    await response.body?.cancel().catch(() => undefined)
+    const outcome = await refreshAuthentication()
+    if (outcome.kind !== 'authenticated') {
+      throw createServerError({ status: 401 })
+    }
+    response = await request()
+  }
   if (!response.ok || !response.body) {
     const body: unknown = await response.json().catch(() => null)
     throw createServerError(body ?? { status: response.status })
@@ -125,31 +150,54 @@ export async function exportLogs(
     response.body
   )
   const reader = response.body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let count = 0
+  let complete = false
   let buffer = ''
-  let result: { success?: unknown; data?: { count?: number } } | null = null
-  for (;;) {
-    const { done, value } = await reader.read()
-    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = done ? '' : (lines.pop() ?? '')
-    for (const line of lines) {
-      if (!line.trim()) continue
-      let parsed
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        throw createServerError(null)
+  const cancel = () => void reader.cancel().catch(() => undefined)
+  const { signal } = options
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    signal.throwIfAborted()
+    for (;;) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      buffer += done
+        ? decoder.decode()
+        : decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = done ? '' : (lines.pop() ?? '')
+      for (const line of lines) {
+        if (!line.trim()) continue
+        if (complete) throw createServerError(null)
+        let parsed
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          throw createServerError(null)
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw createServerError(null)
+        }
+        if ('success' in parsed) {
+          if (parsed.success !== true || parsed.data?.count !== count) {
+            throw createServerError(parsed)
+          }
+          complete = true
+        } else {
+          options.onLog(parsed as UsageLog)
+          count++
+        }
       }
-      if (typeof parsed.success === 'boolean') result = parsed
-      else options.onLog(parsed as UsageLog)
+      if (done) break
     }
-    if (done) break
+    if (!complete) throw createServerError(null)
+    return count
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    cancel()
+    reader.releaseLock()
   }
-  if (result?.success !== true) {
-    throw createServerError(result)
-  }
-  return result.data?.count ?? 0
 }
 
 export async function getUserInfo(

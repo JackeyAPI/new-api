@@ -21,6 +21,8 @@ import { useEffect, useMemo, useRef } from 'react'
 import {
   useForm,
   type UseFormProps,
+  type Path,
+  type PathValue,
   type FieldValues,
   type FieldNamesMarkedBoolean,
 } from 'react-hook-form'
@@ -90,7 +92,7 @@ function collectDirtyValues<TFieldValues extends FieldValues>(
         ? (values as Record<string, unknown>)[key]
         : undefined
 
-    if (value === true) {
+    if (value === true || (Array.isArray(source) && value)) {
       result[nextKey] = source
       return
     }
@@ -195,6 +197,7 @@ export function useSettingsForm<T extends FieldValues>({
 
   const form = useForm<T>({ ...formOptions, defaultValues: expandedDefaults })
 
+  const { dirtyFields, isDirty, isSubmitting } = form.formState
   const defaultValuesRef = useRef<T>((expandedDefaults ?? ({} as T)) as T)
   const baselineRef = useRef<Record<string, unknown>>(
     flattenValues((expandedDefaults ?? ({} as T)) as T)
@@ -216,11 +219,13 @@ export function useSettingsForm<T extends FieldValues>({
       return
     }
 
+    // A refetch between two saves may contain a partially updated snapshot.
+    serializedDefaultsRef.current = serialized
+    if (isSubmitting || isDirty) return
     baselineRef.current = flattened
     defaultValuesRef.current = expandedDefaults as T
-    serializedDefaultsRef.current = serialized
     form.reset(expandedDefaults as T)
-  }, [expandedDefaults, form])
+  }, [expandedDefaults, form, isSubmitting, isDirty])
 
   const defaultCompare = (a: unknown, b: unknown): boolean => {
     if (a === b) return true
@@ -243,7 +248,7 @@ export function useSettingsForm<T extends FieldValues>({
   const compare = compareValues || defaultCompare
 
   const handleSubmit = async (data: T) => {
-    const dirtyValues = collectDirtyValues(form.formState.dirtyFields, data)
+    const dirtyValues = collectDirtyValues(dirtyFields, data)
     const changedEntries = Object.entries(dirtyValues).filter(
       ([key, value]) => !compare(value, baselineRef.current[key])
     )
@@ -261,13 +266,21 @@ export function useSettingsForm<T extends FieldValues>({
       {}
     )
 
+    const atSubmit = flattenValues(form.getValues())
     await onSubmit(data, changedFields)
+    const now = flattenValues(form.getValues())
 
     const flattenedValues = flattenValues(data)
     baselineRef.current = flattenedValues
     defaultValuesRef.current = data
-    serializedDefaultsRef.current = JSON.stringify(flattenedValues)
     form.reset(data)
+    for (const [key, value] of Object.entries(now)) {
+      if (!compare(value, atSubmit[key])) {
+        form.setValue(key as Path<T>, value as PathValue<T, Path<T>>, {
+          shouldDirty: true,
+        })
+      }
+    }
   }
 
   const handleReset = () => {
@@ -280,7 +293,7 @@ export function useSettingsForm<T extends FieldValues>({
     // eslint-disable-next-line react-hooks/refs
     handleSubmit: form.handleSubmit(handleSubmit),
     handleReset,
-    isDirty: form.formState.isDirty,
-    isSubmitting: form.formState.isSubmitting,
+    isDirty,
+    isSubmitting,
   }
 }

@@ -1,4 +1,5 @@
 {
+  "billing recovery %s: %s": "账务补偿 %s: %s",
   "%d quota points": "%d 点额度",
   "%s after refresh: %s": "%s（刷新凭证后重试）: %s",
   "%s failed: %s": "%s 构建失败，%s",

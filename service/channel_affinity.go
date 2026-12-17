@@ -39,7 +39,7 @@ var (
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
 
-	channelAffinityRegexCache sync.Map // map[string]*regexp.Regexp
+	channelAffinityRegexCache common.BoundedCache[string, *regexp.Regexp]
 )
 
 type channelAffinityMeta struct {
@@ -261,10 +261,9 @@ func matchAnyRegexCached(patterns []string, s string) bool {
 			if err != nil {
 				continue
 			}
-			re = compiled
-			channelAffinityRegexCache.Store(pattern, re)
+			re, _ = channelAffinityRegexCache.LoadOrStore(pattern, compiled)
 		}
-		if re.(*regexp.Regexp).MatchString(s) {
+		if re.MatchString(s) {
 			return true
 		}
 	}

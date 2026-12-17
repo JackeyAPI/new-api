@@ -1,7 +1,14 @@
 package model
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"gorm.io/gorm/clause"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,20 +18,23 @@ import (
 
 // QuotaData 柱状图数据
 type QuotaData struct {
-	Id                  int    `json:"id"`
-	UserID              int    `json:"user_id" gorm:"index"`
-	Username            string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
-	ModelName           string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
-	CreatedAt           int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
-	UseGroup            string `json:"use_group" gorm:"index;size:64;default:''"`
-	TokenID             int    `json:"token_id" gorm:"index;default:0"`
-	ChannelID           int    `json:"channel_id" gorm:"index;default:0"`
-	NodeName            string `json:"node_name" gorm:"index;size:64;default:''"`
-	TokenUsed           int    `json:"token_used" gorm:"default:0"`
-	Count               int    `json:"count" gorm:"default:0"`
-	Quota               int    `json:"quota" gorm:"default:0"`
-	CacheReadTokens     int64  `json:"cache_read_tokens" gorm:"default:0"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens" gorm:"default:0"`
+	// Old rows remain NULL. Grouped reads sum historical and live rows, so a
+	// rolling upgrade needs no rewrite of the existing hourly history.
+	Bucket              *string `json:"-" gorm:"size:64;uniqueIndex:idx_dashboard_bucket"`
+	Id                  int     `json:"id"`
+	UserID              int     `json:"user_id" gorm:"index"`
+	Username            string  `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
+	ModelName           string  `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
+	CreatedAt           int64   `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
+	UseGroup            string  `json:"use_group" gorm:"index;size:64;default:''"`
+	TokenID             int     `json:"token_id" gorm:"index;default:0"`
+	ChannelID           int     `json:"channel_id" gorm:"index;default:0"`
+	NodeName            string  `json:"node_name" gorm:"index;size:64;default:''"`
+	TokenUsed           int     `json:"token_used" gorm:"default:0"`
+	Count               int     `json:"count" gorm:"default:0"`
+	Quota               int     `json:"quota" gorm:"default:0"`
+	CacheReadTokens     int64   `json:"cache_read_tokens" gorm:"default:0"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens" gorm:"default:0"`
 }
 
 type QuotaDataLogParams struct {
@@ -55,8 +65,8 @@ func UpdateQuotaData() {
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
 
-func logQuotaDataCache(quotaData *QuotaData) {
-	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
+func dashboardKey(quotaData *QuotaData) string {
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
 		quotaData.Username,
 		quotaData.ModelName,
@@ -66,6 +76,9 @@ func logQuotaDataCache(quotaData *QuotaData) {
 		quotaData.ChannelID,
 		quotaData.NodeName,
 	)
+}
+func logQuotaDataCache(quotaData *QuotaData) {
+	key := dashboardKey(quotaData)
 	count := quotaData.Count
 	quota := quotaData.Quota
 	tokenUsed := quotaData.TokenUsed
@@ -106,46 +119,100 @@ func LogQuotaData(params QuotaDataLogParams) {
 }
 
 func SaveQuotaDataCache() {
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
-		}
+	if err := FlushQuotaDataContext(context.Background()); err != nil {
+		common.SysError(common.LogText("increaseQuotaData error: %s", err))
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(common.LogText("saved dashboard data, %d records", size))
 }
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-		Updates(map[string]any{
-			"count":                 gorm.Expr("count + ?", quotaData.Count),
-			"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
-			"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
-			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
-			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-		}).Error
-	if err != nil {
-		common.SysLog(common.LogText("increaseQuotaData error: %s", err))
+type dashboardBatch struct {
+	ID   string
+	At   int64
+	Rows []QuotaData
+}
+
+// The gate serializes flushes, never request-side increments. If all recovery
+// stores fail, keep the same ID rather than merging an ambiguous commit back.
+var dashboardGate = make(chan struct{}, 1)
+var unsavedDashboard *dashboardBatch
+
+func FlushQuotaDataContext(ctx context.Context) error {
+	select {
+	case dashboardGate <- struct{}{}:
+		defer func() { <-dashboardGate }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+	if unsavedDashboard != nil {
+		if err := persistDashboard(ctx, unsavedDashboard); err != nil {
+			return err
+		}
+		unsavedDashboard = nil
+	}
+	CacheQuotaDataLock.Lock()
+	rows := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	if len(rows) == 0 {
+		return nil
+	}
+	b := &dashboardBatch{ID: common.GetUUID(), At: common.GetTimestamp(), Rows: make([]QuotaData, 0, len(rows))}
+	for key, entry := range rows {
+		sum := sha256.Sum256([]byte(key))
+		bucket := hex.EncodeToString(sum[:])
+		entry.Bucket = &bucket
+		b.Rows = append(b.Rows, *entry)
+	}
+	slices.SortFunc(b.Rows, func(a, b QuotaData) int { return strings.Compare(*a.Bucket, *b.Bucket) })
+	if err := persistDashboard(ctx, b); err != nil {
+		unsavedDashboard = b
+		return err
+	}
+	return nil
+}
+func persistDashboard(ctx context.Context, b *dashboardBatch) error {
+	if err := applyDashboard(ctx, b); err != nil {
+		if e := queueRecovery(ctx, "dashboard", b.ID, b); e != nil {
+			recoveryAlert("unsaved", "dashboard-"+b.ID)
+			return errors.Join(err, e)
+		}
+		recoveryAlert("pending", "dashboard-"+b.ID)
+	}
+	return nil
+}
+func applyDashboard(ctx context.Context, b *dashboardBatch) error {
+	return withBatchReceipt(DB.WithContext(ctx), b.ID, b.At, func(tx *gorm.DB) error {
+		updates := clause.Set{}
+		for _, name := range []string{"count", "quota", "token_used", "cache_read_tokens", "cache_creation_tokens"} {
+			col := clause.Column{Name: name}
+			delta := gorm.Expr("? + ?", clause.Column{Table: clause.CurrentTable, Name: name}, clause.Column{Table: "excluded", Name: name})
+			if tx.Dialector.Name() == "mysql" {
+				delta = gorm.Expr("? + VALUES(?)", col, col)
+			}
+			updates = append(updates, clause.Assignment{Column: col, Value: delta})
+		}
+		// Omit PK even on retries. RETURNING / LastInsertId from a rolled-back
+		// statement must never dictate the ID used in a later attempt.
+		rows := slices.Clone(b.Rows)
+		return tx.Omit("Id").Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "bucket"}}, DoUpdates: updates}).CreateInBatches(rows, 50).Error
+	})
+}
+
+func replayDashboard(ctx context.Context, id string, raw []byte) error {
+	var b dashboardBatch
+	if err := common.Unmarshal(raw, &b); err != nil {
+		return err
+	}
+	if len(id) != 32 || id != b.ID || len(b.Rows) == 0 {
+		return errors.New("invalid dashboard batch")
+	}
+	for i := range b.Rows {
+		// Bucket is deliberately not part of the public JSON representation.
+		key := dashboardKey(&b.Rows[i])
+		sum := sha256.Sum256([]byte(key))
+		bucket := hex.EncodeToString(sum[:])
+		b.Rows[i].Bucket = &bucket
+	}
+	return applyDashboard(ctx, &b)
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {

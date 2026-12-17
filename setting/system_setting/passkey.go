@@ -31,7 +31,7 @@ var ErrPasskeyRPIDUnavailable = errors.New("This Passkey domain is not available
 // mutable settings pointer with a WebAuthn ceremony.
 func PasskeySettingsSnapshot() PasskeySettings {
 	common.OptionMapRWMutex.RLock()
-	settings, serverAddress := defaultPasskeySettings, ServerAddress
+	settings, serverAddress := *GetPasskeySettings(), ServerAddress
 	common.OptionMapRWMutex.RUnlock()
 	return settings.WithDefaults(serverAddress)
 }
@@ -143,12 +143,10 @@ var defaultPasskeySettings = PasskeySettings{
 	AttachmentPreference: "",
 }
 
-func init() {
-	config.GlobalConfig.Register("passkey", &defaultPasskeySettings)
-}
+var loadDefaultPasskeySettings = config.RegisterSnapshot("passkey", &defaultPasskeySettings, nil)
 
 func GetPasskeySettings() *PasskeySettings {
-	return &defaultPasskeySettings
+	return loadDefaultPasskeySettings()
 }
 
 func (s PasskeySettings) WithDefaults(serverAddress string) PasskeySettings {

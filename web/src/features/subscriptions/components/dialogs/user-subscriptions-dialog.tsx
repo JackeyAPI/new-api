@@ -48,6 +48,11 @@ import {
   SheetDescription,
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
+import {
+  SecureVerificationDialog,
+  useSecureVerification,
+} from '@/features/auth/secure-verification'
+import { useIsRoot } from '@/hooks/use-admin'
 import { formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { getServerMessage } from '@/lib/server-error-message'
@@ -107,6 +112,8 @@ function SubscriptionStatusBadge(props: {
 
 export function UserSubscriptionsDialog(props: Props) {
   const { t } = useTranslation()
+  const verification = useSecureVerification()
+  const isRoot = useIsRoot()
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
   const [plans, setPlans] = useState<PlanRecord[]>([])
@@ -164,15 +171,26 @@ export function UserSubscriptionsDialog(props: Props) {
   }, [props.open, props.user?.id, loadData])
 
   const handleCreate = async () => {
+    if (!isRoot) return
     if (!props.user?.id || !selectedPlanId) {
       toast.error(t('Please select a subscription plan'))
       return
     }
     setCreating(true)
     try {
-      const res = await createUserSubscription(props.user.id, {
-        plan_id: Number(selectedPlanId),
+      const planId = Number(selectedPlanId)
+      const proof = await verification.requestVerification({
+        scope: 'admin.billing.mutate',
+        context: { action: 'bind', user_id: props.user.id, plan_id: planId },
+        title: t('Add subscription'),
+        description: `${t('User')} #${props.user.id} · ${t('Plan')} #${planId}`,
       })
+      if (!proof) return
+      const res = await createUserSubscription(
+        props.user.id,
+        { plan_id: planId },
+        proof.proof_token
+      )
       if (res.success) {
         toast.success(getServerMessage(res.data) || t('Added successfully'))
         setSelectedPlanId('')
@@ -189,10 +207,26 @@ export function UserSubscriptionsDialog(props: Props) {
   }
 
   const handleConfirmAction = async () => {
-    if (!confirmAction) return
+    if (!confirmAction || !isRoot) return
     try {
+      const proof = await verification.requestVerification({
+        scope: 'admin.billing.mutate',
+        context: {
+          action: confirmAction.type,
+          subscription_id: confirmAction.subId,
+        },
+        title:
+          confirmAction.type === 'invalidate'
+            ? t('Confirm invalidate')
+            : t('Confirm delete'),
+        description: `${t('Subscription')} #${confirmAction.subId}`,
+      })
+      if (!proof) return
       if (confirmAction.type === 'invalidate') {
-        const res = await invalidateUserSubscription(confirmAction.subId)
+        const res = await invalidateUserSubscription(
+          confirmAction.subId,
+          proof.proof_token
+        )
         if (res.success) {
           toast.success(getServerMessage(res.data) || t('Has been invalidated'))
           await loadData()
@@ -201,7 +235,10 @@ export function UserSubscriptionsDialog(props: Props) {
           handleServerError(res)
         }
       } else {
-        const res = await deleteUserSubscription(confirmAction.subId)
+        const res = await deleteUserSubscription(
+          confirmAction.subId,
+          proof.proof_token
+        )
         if (res.success) {
           toast.success(t('Deleted'))
           await loadData()
@@ -218,13 +255,29 @@ export function UserSubscriptionsDialog(props: Props) {
   }
 
   const handleResetConfirm = async () => {
-    if (!props.user?.id || !resetAction) return
+    if (!props.user?.id || !resetAction || !isRoot) return
     setResetting(true)
     try {
-      const res = await resetUserSubscriptionsByPlan(props.user.id, {
-        plan_id: resetAction.planId,
-        advance_reset_time: advanceResetTime,
+      const proof = await verification.requestVerification({
+        scope: 'admin.billing.mutate',
+        context: {
+          action: 'reset_user',
+          user_id: props.user.id,
+          plan_id: resetAction.planId,
+          advance_reset_time: advanceResetTime,
+        },
+        title: t('Reset subscription quota'),
+        description: `${t('User')} #${props.user.id} · ${t('Plan')} #${resetAction.planId}`,
       })
+      if (!proof) return
+      const res = await resetUserSubscriptionsByPlan(
+        props.user.id,
+        {
+          plan_id: resetAction.planId,
+          advance_reset_time: advanceResetTime,
+        },
+        proof.proof_token
+      )
       if (res.success) {
         toast.success(
           t('Reset {{count}} active subscriptions', {
@@ -256,25 +309,27 @@ export function UserSubscriptionsDialog(props: Props) {
           </SheetHeader>
 
           <div className={sideDrawerFormClassName()}>
-            <div className='flex gap-2'>
-              <Combobox
-                options={plans.map((p) => ({
-                  value: String(p.plan.id),
-                  label: `${p.plan.title} ($${Number(p.plan.price_amount || 0).toFixed(2)})`,
-                }))}
-                value={selectedPlanId}
-                onValueChange={(v) => v !== null && setSelectedPlanId(v)}
-                className='flex-1'
-                placeholder={t('Select subscription plan')}
-              />
-              <Button
-                onClick={handleCreate}
-                disabled={creating || !selectedPlanId}
-              >
-                <Plus className='mr-1 h-4 w-4' />
-                {t('Add subscription')}
-              </Button>
-            </div>
+            {isRoot && (
+              <div className='flex gap-2'>
+                <Combobox
+                  options={plans.map((p) => ({
+                    value: String(p.plan.id),
+                    label: `${p.plan.title} ($${Number(p.plan.price_amount || 0).toFixed(2)})`,
+                  }))}
+                  value={selectedPlanId}
+                  onValueChange={(v) => v !== null && setSelectedPlanId(v)}
+                  className='flex-1'
+                  placeholder={t('Select subscription plan')}
+                />
+                <Button
+                  onClick={handleCreate}
+                  disabled={creating || !selectedPlanId}
+                >
+                  <Plus className='mr-1 h-4 w-4' />
+                  {t('Add subscription')}
+                </Button>
+              </div>
+            )}
 
             <StaticDataTable
               data={loading ? [] : subs}
@@ -351,6 +406,7 @@ export function UserSubscriptionsDialog(props: Props) {
                   cellClassName: 'text-right',
                   cell: (record) => {
                     const sub = record.subscription
+                    if (!isRoot) return null
                     const now = Date.now() / 1000
                     const isExpired =
                       (sub.end_time || 0) > 0 && sub.end_time < now
@@ -414,7 +470,8 @@ export function UserSubscriptionsDialog(props: Props) {
         </SheetContent>
       </Sheet>
 
-      {confirmAction && (
+      <SecureVerificationDialog {...verification.dialogProps} />
+      {confirmAction && !verification.isActive && (
         <ConfirmDialog
           open
           onOpenChange={(v) => !v && setConfirmAction(null)}
@@ -437,7 +494,7 @@ export function UserSubscriptionsDialog(props: Props) {
         />
       )}
 
-      {resetAction && (
+      {resetAction && !verification.isActive && (
         <ConfirmDialog
           open
           onOpenChange={(v) => !v && setResetAction(null)}

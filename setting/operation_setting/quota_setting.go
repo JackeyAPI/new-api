@@ -21,13 +21,10 @@ var quotaSetting = QuotaSetting{
 	PreConsumeMultiplier:      1,
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("quota_setting", &quotaSetting)
-}
+var loadQuotaSetting = config.RegisterSnapshot("quota_setting", &quotaSetting, nil)
 
 func GetQuotaSetting() *QuotaSetting {
-	return &quotaSetting
+	return loadQuotaSetting()
 }
 
 // ValidateQuotaOption validates reservation settings before they are persisted.
@@ -47,7 +44,7 @@ func ValidateQuotaOption(key, value string) error {
 
 // InputPreConsumeMultiplier rejects invalid runtime settings as well as invalid saves.
 func InputPreConsumeMultiplier() (float64, error) {
-	multiplier := quotaSetting.PreConsumeMultiplier
+	multiplier := loadQuotaSetting().PreConsumeMultiplier
 	if multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
 		return 0, fmt.Errorf("pre-consume multiplier must be a finite number greater than zero")
 	}

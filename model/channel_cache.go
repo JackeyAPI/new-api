@@ -54,6 +54,7 @@ func ReloadChannelCache() error {
 	}
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
+		channel.prepareRelaySnapshot()
 		if channel.ChannelInfo.IsMultiKey {
 			channel.Keys = channel.GetKeys()
 			channel.pollingCursor = new(atomic.Int64)
@@ -285,21 +286,35 @@ func refreshChannelStatusCache(id int) {
 	if err != nil {
 		return
 	}
-	channel.Keys = channel.GetKeys()
 	channelSyncLock.Lock()
 	defer channelSyncLock.Unlock()
 	old := channelsIDM[id]
 	if old == nil {
 		return
 	}
+	publishChannelStateLocked(old, channel)
+}
+
+// The key list, enabled indexes and routing membership must become visible
+// together. Callers hold channelSyncLock and pass a private copy of the row.
+func publishChannelStateLocked(old, channel *Channel) {
+	id := channel.Id
+	channel.Keys = nil
+	channel.Keys = channel.GetKeys()
+	channel.pollingCursor = nil
 	if channel.ChannelInfo.IsMultiKey {
 		channel.pollingCursor = old.pollingCursor
-		if channel.pollingCursor == nil || old.Key != channel.Key {
+		if channel.pollingCursor == nil || old.Key != channel.Key || old.ChannelInfo.MultiKeyMode != channel.ChannelInfo.MultiKeyMode {
 			channel.pollingCursor = new(atomic.Int64)
 			channel.pollingCursor.Store(int64(channel.ChannelInfo.MultiKeyPollingIndex))
 		}
 	}
+	channel.prepareRelaySnapshot()
 	channelsIDM[id] = channel
+	if old.routingEnabled() == channel.routingEnabled() && old.Group == channel.Group &&
+		old.Models == channel.Models && old.GetPriority() == channel.GetPriority() {
+		return
+	}
 	for _, group := range old.GetGroups() {
 		for _, model := range old.GetModels() {
 			if routes := group2model2channels[group]; routes != nil {
@@ -309,6 +324,9 @@ func refreshChannelStatusCache(id int) {
 	}
 	if !channel.routingEnabled() {
 		return
+	}
+	if group2model2channels == nil {
+		group2model2channels = make(map[string]map[string][]int)
 	}
 	for _, group := range channel.GetGroups() {
 		if group2model2channels[group] == nil {
@@ -365,6 +383,19 @@ func CacheUpdateChannel(channel *Channel) {
 	if oldChannel, ok := channelsIDM[channel.Id]; ok {
 		logger.LogDebug(nil, "CacheUpdateChannel before: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, oldChannel.ChannelInfo.MultiKeyPollingIndex)
 	}
+	copyChannel := *channel
+	channel = &copyChannel
+	if channel.ChannelInfo.IsMultiKey {
+		channel.Keys = nil
+		channel.Keys = channel.GetKeys()
+		if old := channelsIDM[channel.Id]; old != nil && old.Key == channel.Key && old.pollingCursor != nil {
+			channel.pollingCursor = old.pollingCursor
+		} else {
+			channel.pollingCursor = new(atomic.Int64)
+			channel.pollingCursor.Store(int64(channel.ChannelInfo.MultiKeyPollingIndex))
+		}
+	}
+	channel.prepareRelaySnapshot()
 	channelsIDM[channel.Id] = channel
 	if channel2advancedCustomConfig == nil {
 		channel2advancedCustomConfig = make(map[int]*kitdto.AdvancedCustomConfig)

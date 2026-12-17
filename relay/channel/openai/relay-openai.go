@@ -3,7 +3,6 @@ package openai
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -22,20 +22,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
-	if data == "" {
-		return nil
-	}
-
-	if !forceFormat && !thinkToContent {
+func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, decoded *dto.ChatCompletionsStreamResponse, forceFormat bool, thinkToContent bool) error {
+	// Preserve the provider's exact wire representation (including unknown
+	// fields) on native streams. Converted streams already have a DTO.
+	if data != "" && !forceFormat && !thinkToContent {
 		return helper.StringData(c, data)
 	}
-
-	var lastStreamResponse dto.ChatCompletionsStreamResponse
-	if err := common.UnmarshalJsonStr(data, &lastStreamResponse); err != nil {
-		return err
+	if decoded == nil {
+		return fmt.Errorf("missing decoded stream response")
 	}
-
+	lastStreamResponse := *decoded
 	if !thinkToContent {
 		return helper.ObjectData(c, lastStreamResponse)
 	}
@@ -123,6 +119,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var toolCount int
 	var usage = &dto.Usage{}
 	var lastStreamData string
+	var lastChunk *dto.ChatCompletionsStreamResponse
 	var reportedUsageFrame string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
@@ -130,7 +127,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			if err := HandleStreamFormat(c, info, lastStreamData, lastChunk, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
@@ -146,14 +143,22 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				sr.Stop(nil)
 				return
 			}
-			chunkUsage := observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			var decodeErr error
+			lastChunk, decodeErr = observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			var chunkUsage *dto.Usage
+			if decodeErr == nil {
+				chunkUsage = lastChunk.Usage
+			} else if info.RelayMode == relayconstant.RelayModeChatCompletions {
+				sr.Error(decodeErr)
+				return
+			}
 			if !progress.Output && strings.Contains(data, `"refusal"`) {
 				progress.Output = hasChatRefusal(common.StringToByteSlice(data), "delta.refusal")
 			}
 			if chunkUsage != nil && (reportedUsageFrame == "" || service.ValidUsage(chunkUsage)) {
 				reportedUsageFrame = data
 			}
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+			if err := processTokenData(info, data, lastChunk, &responseTextBuilder, &toolCount); err != nil {
 				sr.Error(err)
 			} else {
 				progress.Frames++
@@ -180,7 +185,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			usage, containStreamUsage = billable, true
 		}
 	} else if lastStreamData != "" {
-		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+		if err := handleLastResponse(lastChunk, &responseId, &createAt, &systemFingerprint, &model, &usage,
 			&containStreamUsage, info, &shouldSendLastResp); err != nil {
 			shouldSendLastResp = false
 		}
@@ -210,7 +215,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	if failure == nil && info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+			_ = sendStreamData(c, info, lastStreamData, lastChunk, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
 
@@ -262,7 +267,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
-	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
+	HandleFinalResponse(c, info, lastChunk, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return usage, nil
 }
@@ -339,11 +344,11 @@ func observeChatReply(info *relaycommon.RelayInfo, response *dto.OpenAITextRespo
 }
 
 // observeStreamChoices collects billable function call names and health facts,
-// and returns the existing decoded usage object for this chunk, if any.
-func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) *dto.Usage {
+// and shares the decoded chunk with accounting and rendering.
+func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) (*dto.ChatCompletionsStreamResponse, error) {
 	var streamResponse dto.ChatCompletionsStreamResponse
 	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-		return nil
+		return nil, err
 	}
 	observeChatChunk(info, &streamResponse, data)
 	for _, choice := range streamResponse.Choices {
@@ -388,14 +393,12 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			*names = append(*names, name)
 		}
 	}
-	return streamResponse.Usage
+	return &streamResponse, nil
 }
 
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	defer service.CloseResponseBodyGracefully(resp)
-
 	var simpleResponse dto.OpenAITextResponse
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := service.ReadUpstreamResponseBody(resp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
@@ -435,8 +438,19 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 	}
 
+	var generated strings.Builder
+	missingOutput := simpleResponse.Usage.CompletionTokens == 0 && simpleResponse.Usage.BillingUsage == nil &&
+		(!info.UsageEvidence.HasUsage || info.UsageEvidence.Output < 0)
 	for _, choice := range simpleResponse.Choices {
+		if missingOutput {
+			generated.WriteString(choice.Message.StringContent())
+			generated.WriteString(choice.Message.GetReasoningContent())
+		}
 		for _, tc := range choice.Message.ParseToolCalls() {
+			if missingOutput {
+				generated.WriteString(tc.Function.Name)
+				generated.WriteString(tc.Function.Arguments)
+			}
 			info.CountBillableToolCall(dto.BuildInCallFunctionCall, tc.Function.Name)
 		}
 	}
@@ -448,21 +462,18 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	usageModified := false
-	if simpleResponse.Usage.PromptTokens == 0 {
-		promptTokens := info.FallbackPromptTokens()
-		info.UsageEvidence.EstimatedInput = promptTokens > 0
-		completionTokens := simpleResponse.Usage.CompletionTokens
-		if completionTokens == 0 {
-			for _, choice := range simpleResponse.Choices {
-				ctkm := tokenkit.Count(info.UpstreamModelName, choice.Message.StringContent()+choice.Message.GetReasoningContent())
-				completionTokens += ctkm
-			}
-			info.UsageEvidence.EstimatedOutput = completionTokens > 0
-		}
-		simpleResponse.Usage.PromptTokens = promptTokens
-		simpleResponse.Usage.CompletionTokens = completionTokens
-		simpleResponse.Usage.TotalTokens = promptTokens + completionTokens
+	if simpleResponse.Usage.PromptTokens == 0 && simpleResponse.Usage.BillingUsage == nil {
+		simpleResponse.Usage.PromptTokens = info.FallbackPromptTokens()
+		info.UsageEvidence.EstimatedInput = simpleResponse.Usage.PromptTokens > 0
 		usageModified = true
+	}
+	if missingOutput && generated.Len() > 0 {
+		simpleResponse.Usage.CompletionTokens = tokenkit.Count(service.ResponseTokenModel(info), generated.String())
+		info.UsageEvidence.EstimatedOutput = simpleResponse.Usage.CompletionTokens > 0
+		usageModified = true
+	}
+	if usageModified {
+		simpleResponse.Usage.TotalTokens = simpleResponse.Usage.PromptTokens + simpleResponse.Usage.CompletionTokens
 	}
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)

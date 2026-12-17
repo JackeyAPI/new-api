@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -63,66 +64,70 @@ type PricingVendor struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
-var (
-	pricingMap           []Pricing
-	vendorsList          []PricingVendor
-	supportedEndpointMap map[string]common.EndpointInfo
-	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
-
-	// 缓存映射：模型名 -> 启用分组 / 计费类型
-	modelEnableGroups     = make(map[string][]string)
-	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
-)
-
-var (
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
-	modelSupportEndpointsLock = sync.RWMutex{}
-)
-
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
-		}
-	}
-	return pricingMap
+// Published snapshots and everything reachable from them are read-only.
+// Build all indexes locally so a reader never observes partially rebuilt data.
+type pricingSnapshot struct {
+	prices        []Pricing
+	vendors       []PricingVendor
+	endpoints     map[string]common.EndpointInfo
+	groups        map[string][]string
+	quotaTypes    map[string]int
+	endpointTypes map[string][]constant.EndpointType
+	refreshedAt   time.Time
 }
+
+var currentPricing atomic.Pointer[pricingSnapshot]
+var updatePricingLock sync.Mutex
+
+func (s *pricingSnapshot) fresh() bool {
+	return s != nil && len(s.prices) > 0 && time.Since(s.refreshedAt) <= time.Minute
+}
+
+func loadPricing() *pricingSnapshot {
+	if s := currentPricing.Load(); s.fresh() {
+		return s
+	}
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	if s := currentPricing.Load(); s.fresh() {
+		return s
+	}
+	updatePricing()
+	if s := currentPricing.Load(); s != nil {
+		return s
+	}
+	// First refresh failed. Never cache a failed load.
+	return &pricingSnapshot{}
+}
+
+// GetPricingCatalog pins the read-only data for one pricing response.
+func GetPricingCatalog() ([]Pricing, []PricingVendor, map[string]common.EndpointInfo) {
+	s := loadPricing()
+	return s.prices, s.vendors, s.endpoints
+}
+
+func GetPricing() []Pricing { return loadPricing().prices }
 
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
-
-	pricingMap = nil
-	vendorsList = nil
-	lastGetPricingTime = time.Time{}
-}
-
-// GetVendors 返回当前定价接口使用到的供应商信息
-func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		// 保证先刷新一次
-		GetPricing()
+	if previous := currentPricing.Load(); previous != nil {
+		// Endpoint-only readers can continue using the last complete view.
+		stale := *previous
+		stale.refreshedAt = time.Time{}
+		currentPricing.Store(&stale)
 	}
-	return vendorsList
 }
+
+func GetVendors() []PricingVendor { return loadPricing().vendors }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
-	if model == "" {
-		return make([]constant.EndpointType, 0)
+	if s := currentPricing.Load(); s != nil && model != "" {
+		if endpoints, ok := s.endpointTypes[model]; ok {
+			return endpoints
+		}
 	}
-	modelSupportEndpointsLock.RLock()
-	defer modelSupportEndpointsLock.RUnlock()
-	if endpoints, ok := modelSupportEndpointTypes[model]; ok {
-		return endpoints
-	}
-	return make([]constant.EndpointType, 0)
+	return []constant.EndpointType{}
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
@@ -223,7 +228,10 @@ func updatePricing() {
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	if err := DB.Find(&allMeta).Error; err != nil {
+		common.SysLog(common.LogText("pricing metadata load failed: %v", err))
+		return
+	}
 	names := make([]string, 0, len(enableAbilities))
 	for _, ability := range enableAbilities {
 		names = append(names, ability.Model)
@@ -232,7 +240,10 @@ func updatePricing() {
 
 	// 预加载供应商
 	var vendors []Vendor
-	_ = DB.Find(&vendors).Error
+	if err := DB.Find(&vendors).Error; err != nil {
+		common.SysLog(common.LogText("pricing metadata load failed: %v", err))
+		return
+	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
@@ -242,7 +253,7 @@ func updatePricing() {
 	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	vendorsList := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
 		vendorsList = append(vendorsList, PricingVendor{
 			ID:          v.Id,
@@ -310,7 +321,7 @@ func updatePricing() {
 		}
 	}
 
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	modelSupportEndpointTypes := make(map[string][]constant.EndpointType)
 	for model, endpoints := range modelSupportEndpointsStr {
 		supportedEndpoints := make([]constant.EndpointType, 0)
 		for _, endpointStr := range endpoints {
@@ -321,7 +332,7 @@ func updatePricing() {
 	}
 
 	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	supportedEndpointMap := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
 	for _, endpoints := range modelSupportEndpointTypes {
 		for _, et := range endpoints {
@@ -359,7 +370,7 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	pricingMap := make([]Pricing, 0)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
@@ -482,19 +493,27 @@ func updatePricing() {
 	}
 
 	// 刷新缓存映射，供高并发快速查询
-	modelEnableGroupsLock.Lock()
-	modelEnableGroups = make(map[string][]string)
-	modelQuotaTypeMap = make(map[string]int)
+	modelEnableGroups := make(map[string][]string)
+	modelQuotaTypeMap := make(map[string]int)
 	for _, p := range pricingMap {
 		modelEnableGroups[p.ModelName] = p.EnableGroup
 		modelQuotaTypeMap[p.ModelName] = p.QuotaType
 	}
-	modelEnableGroupsLock.Unlock()
-
-	lastGetPricingTime = time.Now()
+	currentPricing.Store(&pricingSnapshot{
+		prices:        pricingMap,
+		vendors:       vendorsList,
+		endpoints:     supportedEndpointMap,
+		groups:        modelEnableGroups,
+		quotaTypes:    modelQuotaTypeMap,
+		endpointTypes: modelSupportEndpointTypes,
+		refreshedAt:   time.Now(),
+	})
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
-	return supportedEndpointMap
+	if s := currentPricing.Load(); s != nil {
+		return s.endpoints
+	}
+	return nil
 }

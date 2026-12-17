@@ -11,11 +11,8 @@ type DiscordSettings struct {
 // 默认配置
 var defaultDiscordSettings = DiscordSettings{}
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("discord", &defaultDiscordSettings)
-}
+var loadDefaultDiscordSettings = config.RegisterSnapshot("discord", &defaultDiscordSettings, nil)
 
 func GetDiscordSettings() *DiscordSettings {
-	return &defaultDiscordSettings
+	return loadDefaultDiscordSettings()
 }

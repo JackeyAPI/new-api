@@ -143,9 +143,14 @@ export function UsersMutateDrawer({
     defaultValues: USER_FORM_DEFAULT_VALUES,
   })
 
+  const isRoot = currentUser?.role === ROLE.SUPER_ADMIN
+  const canEditTarget =
+    isRoot ||
+    (currentUser?.role === ROLE.ADMIN &&
+      (!currentRow || currentRow.role === ROLE.USER))
   // Load existing data when updating
   useEffect(() => {
-    if (open && isUpdate && currentRow) {
+    if (open && isUpdate && currentRow && canEditTarget) {
       // For update, fetch fresh data
       getUser(currentRow.id)
         .then((result) => {
@@ -161,7 +166,7 @@ export function UsersMutateDrawer({
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
-  }, [open, isUpdate, currentRow, form, t])
+  }, [open, isUpdate, currentRow, form, t, canEditTarget])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
@@ -169,7 +174,6 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
-  const isRoot = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
   const createRoleOptions = [
     { value: String(ROLE.USER), label: t('Common User') },
@@ -179,10 +183,16 @@ export function UsersMutateDrawer({
       value: String(ROLE.CHANNEL_ADMIN),
       label: t('Channel Admin'),
     })
+    createRoleOptions.push({ value: String(ROLE.ADMIN), label: t('Admin') })
   }
-  createRoleOptions.push({ value: String(ROLE.ADMIN), label: t('Admin') })
 
   const onSubmit = async (data: UserFormValues) => {
+    if (
+      !canEditTarget ||
+      (!isRoot && Number(data.role ?? ROLE.USER) !== ROLE.USER)
+    ) {
+      return
+    }
     if (!isUpdate || data.password) {
       if (!accountPasswordSchema.safeParse(data.password ?? '').success) {
         form.setError('password', {
@@ -291,7 +301,7 @@ export function UsersMutateDrawer({
   return (
     <>
       <Sheet
-        open={open}
+        open={open && canEditTarget}
         onOpenChange={(v) => {
           onOpenChange(v)
           if (!v) {

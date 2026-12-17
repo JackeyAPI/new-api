@@ -2,6 +2,8 @@ package model
 
 import (
 	"context"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,27 +58,28 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 }
 
 type Log struct {
-	Id                int    `json:"id" gorm:"index:idx_owned_channel_consumption,priority:4;index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
-	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64  `json:"created_at" gorm:"index:idx_owned_channel_consumption,priority:3;bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
-	Type              int    `json:"type" gorm:"index:idx_owned_channel_consumption,priority:2;index:idx_created_at_type"`
-	Content           string `json:"content"`
-	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
-	TokenName         string `json:"token_name" gorm:"index;default:''"`
-	ModelName         string `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
-	Quota             int    `json:"quota" gorm:"default:0"`
-	PromptTokens      int    `json:"prompt_tokens" gorm:"default:0"`
-	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
-	UseTime           int    `json:"use_time" gorm:"default:0"`
-	IsStream          bool   `json:"is_stream"`
-	ChannelId         int    `json:"channel" gorm:"index:idx_owned_channel_consumption,priority:1;index"`
-	ChannelName       string `json:"channel_name" gorm:"->"`
-	TokenId           int    `json:"token_id" gorm:"default:0;index"`
-	Group             string `json:"group" gorm:"index"`
-	Ip                string `json:"ip" gorm:"index;default:''"`
-	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
-	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
-	Other             string `json:"other"`
+	RecoveryID        *string `json:"-" gorm:"type:varchar(36);uniqueIndex:idx_log_recovery_id"`
+	Id                int     `json:"id" gorm:"index:idx_owned_channel_consumption,priority:4;index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
+	UserId            int     `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
+	CreatedAt         int64   `json:"created_at" gorm:"index:idx_owned_channel_consumption,priority:3;bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+	Type              int     `json:"type" gorm:"index:idx_owned_channel_consumption,priority:2;index:idx_created_at_type"`
+	Content           string  `json:"content"`
+	Username          string  `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
+	TokenName         string  `json:"token_name" gorm:"index;default:''"`
+	ModelName         string  `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
+	Quota             int     `json:"quota" gorm:"default:0"`
+	PromptTokens      int     `json:"prompt_tokens" gorm:"default:0"`
+	CompletionTokens  int     `json:"completion_tokens" gorm:"default:0"`
+	UseTime           int     `json:"use_time" gorm:"default:0"`
+	IsStream          bool    `json:"is_stream"`
+	ChannelId         int     `json:"channel" gorm:"index:idx_owned_channel_consumption,priority:1;index"`
+	ChannelName       string  `json:"channel_name" gorm:"->"`
+	TokenId           int     `json:"token_id" gorm:"default:0;index"`
+	Group             string  `json:"group" gorm:"index"`
+	Ip                string  `json:"ip" gorm:"index;default:''"`
+	RequestId         string  `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+	UpstreamRequestId string  `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+	Other             string  `json:"other"`
 }
 
 // don't use iota, avoid change log type value
@@ -99,7 +102,7 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
-	return LOG_DB.Create(log).Error
+	return writeUsageEvidence(log)
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -277,6 +280,16 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	}
 }
 
+func recordLogIP(c *gin.Context, userID int) bool {
+	if userID > 0 && (userID == c.GetInt("id") || userID == c.GetInt("user_id")) {
+		if prefs, ok := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting); ok {
+			return prefs.RecordIpLog
+		}
+	}
+	prefs, err := GetUserSetting(userID, false)
+	return err == nil && prefs.RecordIpLog
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
@@ -285,12 +298,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
+	needRecordIp := recordLogIP(c, userId)
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
@@ -345,7 +353,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if !common.LogConsumeEnabled {
 		return
 	}
-	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	if common.DebugEnabled {
+		logger.LogDebug(c, "record consume log: userId=%d, params=%s", userId, common.GetJsonString(params))
+	}
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
@@ -354,12 +364,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	content := other.setContent(params.Content)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
+	needRecordIp := recordLogIP(c, userId)
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
@@ -481,6 +486,33 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 // LogFilter is shared by the usage log list, statistics and export.
 // Only Root can select a ChannelOwner. A selection refers to currently
 // existing channels, including disabled ones.
+// Keep one logical query for a correct global ORDER/LIMIT and aggregates.
+// For large ownership sets emit ONLY database int IDs, never user text. ORs
+// alone with placeholders still exceed SQLite's total bind variable budget.
+func filterLogChannels(tx *gorm.DB, ids []int) *gorm.DB {
+	if len(ids) == 0 {
+		return tx.Where("1 = 0")
+	}
+	if len(ids) <= OwnedChannelIDChunk {
+		return tx.Where("logs.channel_id IN ?", ids)
+	}
+	var out strings.Builder
+	out.WriteByte('(')
+	for i, id := range ids {
+		if i%OwnedChannelIDChunk == 0 {
+			if i > 0 {
+				out.WriteString(") OR ")
+			}
+			out.WriteString("logs.channel_id IN (")
+		} else {
+			out.WriteByte(',')
+		}
+		out.WriteString(strconv.Itoa(id))
+	}
+	out.WriteString("))")
+	return tx.Where(out.String())
+}
+
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -543,7 +575,7 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 		if len(ids) == 0 {
 			return tx.Where("1 = 0"), nil
 		}
-		tx = tx.Where("logs.channel_id IN ?", ids)
+		tx = filterLogChannels(tx, ids)
 	} else if f.Channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
 	}
@@ -554,7 +586,10 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
+	return GetAllLogsContext(context.Background(), filter, startIdx, num)
+}
+func GetAllLogsContext(ctx context.Context, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	tx, err := filter.apply(LOG_DB.WithContext(ctx))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -601,7 +636,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err = DB.WithContext(ctx).Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return logs, total, err
 			}
 		}
@@ -620,11 +655,15 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.applyUser(LOG_DB, userId)
+	return GetUserLogsContext(context.Background(), userId, filter, startIdx, num)
+}
+func GetUserLogsContext(ctx context.Context, userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	tx, err := filter.applyUser(LOG_DB.WithContext(ctx), userId)
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
+	bounded := tx.Session(&gorm.Session{}).Model(&Log{}).Select("1").Limit(logSearchCountLimit)
+	err = LOG_DB.WithContext(ctx).Table("(?) AS bounded_logs", bounded).Count(&total).Error
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
@@ -753,16 +792,22 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 // UsageStats keeps the panel's two time bases: total consumption for the
 // requested interval, and live RPM/TPM for the latest 60 seconds.
 func (f LogFilter) UsageStats() (Stat, error) {
-	return f.usageStats(LOG_DB.Table("logs"))
+	return f.UsageStatsContext(context.Background())
+}
+func (f LogFilter) UsageStatsContext(ctx context.Context) (Stat, error) {
+	return f.usageStats(LOG_DB.WithContext(ctx).Table("logs"))
 }
 
 // UserUsageStats binds both aggregates to the authenticated account even if
 // the user was renamed. An empty identity must never select the admin view.
 func (f LogFilter) UserUsageStats(id int) (Stat, error) {
+	return f.UserUsageStatsContext(context.Background(), id)
+}
+func (f LogFilter) UserUsageStatsContext(ctx context.Context, id int) (Stat, error) {
 	if id <= 0 || f.Channel != 0 || f.ChannelOwner.OwnerID != nil || f.UpstreamRequestId != "" || f.Username != "" {
 		return Stat{}, common.NewMessage("You do not have permission to perform this action.")
 	}
-	return f.usageStats(LOG_DB.Table("logs").Where("logs.user_id = ?", id))
+	return f.usageStats(LOG_DB.WithContext(ctx).Table("logs").Where("logs.user_id = ?", id))
 }
 
 func (f LogFilter) usageStats(logs *gorm.DB) (stat Stat, err error) {
@@ -869,7 +914,17 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 		return total, nil
 	}
 
-	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
+	// GORM drops LIMIT on DELETE on PostgreSQL and SQLite. Select a
+	// bounded primary-key set first and recheck the cutoff at mutation time.
+	db := LOG_DB.WithContext(ctx)
+	var ids []int
+	if err := db.Model(&Log{}).Where("created_at < ?", targetTimestamp).Order("created_at, id").Limit(min(limit, OwnedChannelIDChunk)).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := db.Where("created_at < ? AND id IN ?", targetTimestamp, ids).Delete(&Log{})
 	if nil != result.Error {
 		return 0, result.Error
 	}

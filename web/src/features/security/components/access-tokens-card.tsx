@@ -46,6 +46,7 @@ import {
 } from '@/components/ui/sheet'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { AuditLogViewer } from '@/features/usage-logs/audit/components/audit-log-viewer'
+import { useStatus } from '@/hooks/use-status'
 import { toIntlLocale } from '@/i18n/languages'
 
 import type { AccessTokenItem as AccessToken } from '../api'
@@ -56,20 +57,24 @@ import { AccessTokenCreateDialog } from './dialogs/access-token-create-dialog'
 import { AccessTokenDialog } from './dialogs/access-token-dialog'
 import { AccessTokenEditDialog } from './dialogs/access-token-edit-dialog'
 
-const supplierBaseUrl = 'https://supplier.jackey.ai'
-
 function SupplierConnection(props: { id: number }) {
+  const { status } = useStatus()
+  const supplierBaseUrl = status?.supplier_api_base_url
   const { t } = useTranslation()
   return (
     <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-md border px-3 py-2 text-sm'>
       <div className='flex min-w-0 flex-wrap items-center gap-2'>
-        <span className='text-muted-foreground'>{t('Base URL')}</span>
-        <code className='break-all'>{supplierBaseUrl}</code>
-        <CopyButton
-          value={supplierBaseUrl}
-          size='sm'
-          tooltip={t('Copy base URL')}
-        />
+        {supplierBaseUrl && (
+          <>
+            <span className='text-muted-foreground'>{t('Base URL')}</span>
+            <code className='break-all'>{supplierBaseUrl}</code>
+            <CopyButton
+              value={supplierBaseUrl}
+              size='sm'
+              tooltip={t('Copy base URL')}
+            />
+          </>
+        )}
       </div>
       <div className='flex items-center gap-2'>
         <span className='text-muted-foreground'>{t('User ID')}</span>

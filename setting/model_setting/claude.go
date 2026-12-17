@@ -2,6 +2,7 @@ package model_setting
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -36,18 +37,20 @@ var defaultClaudeSettings = ClaudeSettings{
 // 全局实例
 var claudeSettings = defaultClaudeSettings
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("claude", &claudeSettings)
-}
+var loadClaudeSettings = config.RegisterSnapshot("claude", &claudeSettings, func(next *ClaudeSettings) {
+	if _, ok := next.DefaultMaxTokens["default"]; !ok {
+		tokens := maps.Clone(next.DefaultMaxTokens)
+		if tokens == nil {
+			tokens = make(map[string]int)
+		}
+		tokens["default"] = 8192
+		next.DefaultMaxTokens = tokens
+	}
+})
 
 // GetClaudeSettings 获取Claude配置
 func GetClaudeSettings() *ClaudeSettings {
-	// check default max tokens must have default key
-	if _, ok := claudeSettings.DefaultMaxTokens["default"]; !ok {
-		claudeSettings.DefaultMaxTokens["default"] = 8192
-	}
-	return &claudeSettings
+	return loadClaudeSettings()
 }
 
 func (c *ClaudeSettings) WriteHeaders(originModel string, httpHeader *http.Header) {

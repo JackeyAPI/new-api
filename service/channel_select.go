@@ -440,8 +440,21 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		selected := ""
+		if retry.TokenGroup == "auto" {
+			for _, group := range GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup)) {
+				if model.IsChannelEnabledForGroupModel(group, modelName, channel.Id) {
+					selected = group
+					break
+				}
+			}
+			if selected == "" {
+				return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
+			}
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, selected)
+		}
 		markShadowSelection(c, modelName, channel.Id, "pinned")
-		return channel, "", nil
+		return channel, selected, nil
 	}
 
 	usingGroup := retry.TokenGroup

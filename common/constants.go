@@ -286,3 +286,6 @@ const (
 	TopUpStatusFailed  = "failed"
 	TopUpStatusExpired = "expired"
 )
+
+// SupplierAPIHost is shared by host dispatch and the dashboard connection hint.
+const SupplierAPIHost = "supplier.jackey.ai"

@@ -579,3 +579,46 @@ func runUpdateSystemTaskStateIdenticalPayloadKeepsLock(t *testing.T, taskType st
 	require.NotNil(t, finished)
 	assert.Equal(t, SystemTaskStatusSucceeded, finished.Status)
 }
+
+func TestExpireStaleSystemTaskLockRechecksRenewal(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&SystemTaskLock{}))
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&SystemTaskLock{})) })
+			now := common.GetTimestamp()
+			task := &SystemTask{TaskID: "lease-test", Type: SystemTaskTypeLogCleanup, LockedBy: "runner-a", Status: SystemTaskStatusRunning, ActiveKey: common.GetPointer("active")}
+			require.NoError(t, db.Create(task).Error)
+			require.NoError(t, db.Create(&SystemTaskLock{TaskID: task.TaskID, Type: task.Type, LockedBy: task.LockedBy, LockedUntil: now + 60}).Error)
+			// An already selected candidate can be renewed before its conditional delete.
+			triggered := false
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:renew_after_selection", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*[]*SystemTaskLock); ok && !triggered {
+					triggered = true
+					require.NoError(t, RenewSystemTaskLock(task.TaskID, task.LockedBy, now+120))
+				}
+			}))
+			require.NoError(t, ExpireStaleSystemTaskLocks(now+61))
+			require.True(t, triggered)
+			saved, err := GetSystemTaskByTaskID(task.TaskID)
+			require.NoError(t, err)
+			assert.Equal(t, SystemTaskStatusRunning, saved.Status)
+			assert.NotNil(t, saved.ActiveKey)
+
+			// On a subsequent real expiry, marking failure must be atomic with deletion.
+			const fail = "test:fail_expiry"
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register(fail, func(tx *gorm.DB) {
+				tx.AddError(context.Canceled)
+			}))
+			require.ErrorIs(t, ExpireStaleSystemTaskLocks(now+121), context.Canceled)
+			var lock SystemTaskLock
+			require.NoError(t, db.First(&lock, "task_id = ?", task.TaskID).Error)
+			assert.Equal(t, now+120, lock.LockedUntil)
+			require.NoError(t, db.Callback().Update().Remove(fail))
+			require.NoError(t, ExpireStaleSystemTaskLocks(now+121))
+			saved, err = GetSystemTaskByTaskID(task.TaskID)
+			require.NoError(t, err)
+			assert.Equal(t, SystemTaskStatusFailed, saved.Status)
+		})
+	}
+}

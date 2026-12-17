@@ -134,7 +134,7 @@ func (c *routeCounter) snapshots(now int64) []routeMinute {
 
 func (c *routeCounter) publish(ctx context.Context, r *redis.Client, now int64) error {
 	snapshots := c.snapshots(now)
-	_, err := r.TxPipelined(ctx, func(p redis.Pipeliner) error {
+	_, err := r.Pipelined(ctx, func(p redis.Pipeliner) error {
 		for _, m := range snapshots {
 			data, err := common.Marshal(m)
 			if err != nil {

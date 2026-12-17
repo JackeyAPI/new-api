@@ -39,15 +39,16 @@ var performanceSetting = PerformanceSetting{
 	MonitorDiskThreshold:   95,
 }
 
+var loadPerformanceSetting = config.RegisterSnapshot("performance_setting", &performanceSetting, nil)
+
 func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("performance_setting", &performanceSetting)
 	// 同步初始配置到 common 包
 	syncToCommon()
 }
 
 // syncToCommon 将配置同步到 common 包
 func syncToCommon() {
+	performanceSetting := loadPerformanceSetting()
 	common.SetDiskCacheConfig(common.DiskCacheConfig{
 		Enabled:     performanceSetting.DiskCacheEnabled,
 		ThresholdMB: performanceSetting.DiskCacheThresholdMB,
@@ -65,7 +66,7 @@ func syncToCommon() {
 
 // GetPerformanceSetting 获取性能设置
 func GetPerformanceSetting() *PerformanceSetting {
-	return &performanceSetting
+	return loadPerformanceSetting()
 }
 
 // UpdateAndSync 更新配置并同步到 common 包

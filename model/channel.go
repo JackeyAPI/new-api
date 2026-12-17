@@ -67,6 +67,7 @@ type Channel struct {
 	// cache info
 	Keys          []string `json:"-" gorm:"-"`
 	pollingCursor *atomic.Int64
+	readSnapshot  *channelReadSnapshot
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
@@ -232,6 +233,33 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 	if len(keys) == 0 {
 		// No keys available, return error, should disable the channel
 		return "", 0, types.NewError(errors.New("no keys available"), types.ErrorCodeChannelNoAvailableKey)
+	}
+
+	// Published snapshots never share the management lock (including its
+	// audit I/O). CAS preserves round-robin order across cache generations.
+	if snap := channel.readSnapshot; snap != nil {
+		enabled := snap.enabled
+		if len(enabled) == 0 {
+			return "", 0, types.NewError(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey)
+		}
+		switch channel.ChannelInfo.MultiKeyMode {
+		case constant.MultiKeyModeRandom:
+			i := enabled[rand.Intn(len(enabled))]
+			return keys[i], i, nil
+		case constant.MultiKeyModePolling:
+			if cursor := channel.pollingCursor; cursor != nil {
+				for {
+					old := cursor.Load()
+					pos, _ := slices.BinarySearch(enabled, int(old))
+					i := enabled[pos%len(enabled)]
+					if cursor.CompareAndSwap(old, int64((i+1)%len(keys))) {
+						return keys[i], i, nil
+					}
+				}
+			}
+		default:
+			return keys[enabled[0]], enabled[0], nil
+		}
 	}
 
 	lock := GetChannelPollingLock(channel.Id)
@@ -818,43 +846,21 @@ func (channel *Channel) Delete() error {
 	return err
 }
 
-// channelPollingLocks stores locks for each channel.id to ensure thread-safe polling
-var channelPollingLocks sync.Map
+// Fixed stripes cannot be evicted while held. Only offline/management
+// operations use these locks, never the immutable cached key selector.
+var channelPollingLocks [4096]sync.Mutex
 
-// GetChannelPollingLock returns or creates a mutex for the given channel ID
 func GetChannelPollingLock(channelId int) *sync.Mutex {
-	if lock, exists := channelPollingLocks.Load(channelId); exists {
-		return lock.(*sync.Mutex)
-	}
-	// Create new lock for this channel
-	newLock := &sync.Mutex{}
-	actual, _ := channelPollingLocks.LoadOrStore(channelId, newLock)
-	return actual.(*sync.Mutex)
+	return &channelPollingLocks[uint(channelId)%uint(len(channelPollingLocks))]
 }
 
-// CleanupChannelPollingLocks removes locks for channels that no longer exist
-// This is optional and can be called periodically to prevent memory leaks
-func CleanupChannelPollingLocks() {
-	var activeChannelIds []int
-	DB.Model(&Channel{}).Pluck("id", &activeChannelIds)
+// Kept for callers of the old API. Stripes have bounded process lifetime.
+func CleanupChannelPollingLocks() {}
 
-	activeChannelSet := make(map[int]bool)
-	for _, id := range activeChannelIds {
-		activeChannelSet[id] = true
-	}
-
-	channelPollingLocks.Range(func(key, value any) bool {
-		channelId := key.(int)
-		if !activeChannelSet[channelId] {
-			channelPollingLocks.Delete(channelId)
-		}
-		return true
-	})
+var sqlitePluginRefreshLocks [4096]struct {
+	once sync.Once
+	lock chan struct{}
 }
-
-// sqlitePluginRefreshLocks serialize the credential refreshes of a channel on
-// SQLite, which serves one node: channel id -> chan struct{} of capacity one.
-var sqlitePluginRefreshLocks sync.Map
 
 // pluginRefreshLockSpace is the first key of the PostgreSQL advisory locks of
 // credential refreshes; the channel id is the second.
@@ -898,8 +904,9 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 			return refresh()
 		})
 	default:
-		value, _ := sqlitePluginRefreshLocks.LoadOrStore(channelID, make(chan struct{}, 1))
-		lock := value.(chan struct{})
+		slot := &sqlitePluginRefreshLocks[uint(channelID)%uint(len(sqlitePluginRefreshLocks))]
+		slot.once.Do(func() { slot.lock = make(chan struct{}, 1) })
+		lock := slot.lock
 		select {
 		case lock <- struct{}{}:
 		case <-ctx.Done():
@@ -1441,10 +1448,7 @@ func (channel *Channel) GetSetting() dto.ChannelSettings {
 		err := common.Unmarshal([]byte(*channel.Setting), &setting)
 		if err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
-			channel.Setting = nil // 清空设置以避免后续错误
-			// Only the cleared column is written: the rest of this copy, its key
-			// included, may be older than the stored channel.
-			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", nil).Error
+			setting = dto.ChannelSettings{OwnedBaseURL: setting.OwnedBaseURL}
 		}
 	}
 	return setting
@@ -1465,9 +1469,7 @@ func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {
 		err := common.UnmarshalJsonStr(channel.OtherSettings, &setting)
 		if err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
-			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			// Only the cleared column is written, as in GetSetting.
-			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error
+			setting = dto.ChannelOtherSettings{}
 		}
 	}
 	if preset := common.GetAdvancedCustomPreset(channel.Type); preset != nil {

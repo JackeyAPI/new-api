@@ -16,22 +16,20 @@ var checkinSetting = CheckinSetting{
 	MaxQuota: 10000, // 默认最大额度 10000 (约 0.02 USD)
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("checkin_setting", &checkinSetting)
-}
+var loadCheckinSetting = config.RegisterSnapshot("checkin_setting", &checkinSetting, nil)
 
 // GetCheckinSetting 获取签到配置
 func GetCheckinSetting() *CheckinSetting {
-	return &checkinSetting
+	return loadCheckinSetting()
 }
 
 // IsCheckinEnabled 是否启用签到功能
 func IsCheckinEnabled() bool {
-	return checkinSetting.Enabled
+	return loadCheckinSetting().Enabled
 }
 
 // GetCheckinQuotaRange 获取签到额度范围
 func GetCheckinQuotaRange() (min, max int) {
+	checkinSetting := loadCheckinSetting()
 	return checkinSetting.MinQuota, checkinSetting.MaxQuota
 }

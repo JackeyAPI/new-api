@@ -36,17 +36,19 @@ func appendVertexAPIVersion(baseURL, version string) string {
 }
 
 func BuildAPIBaseURL(baseURL, version, projectID, region string) string {
+	region = normalizeVertexRegion(region)
+	if !ValidRegion(region) {
+		return ""
+	}
 	if normalized := normalizeVertexBaseURL(baseURL); normalized != "" {
 		normalized = appendVertexAPIVersion(normalized, version)
 
-		region = normalizeVertexRegion(region)
 		if strings.TrimSpace(projectID) != "" {
 			normalized = fmt.Sprintf("%s/projects/%s/locations/%s", normalized, projectID, region)
 		}
 		return normalized
 	}
 
-	region = normalizeVertexRegion(region)
 	host := region + "-aiplatform.googleapis.com"
 	switch region {
 	case "global":
@@ -62,13 +64,11 @@ func BuildAPIBaseURL(baseURL, version, projectID, region string) string {
 }
 
 func BuildPublisherModelURL(baseURL, version, projectID, region, publisher, modelName, action string) string {
-	return fmt.Sprintf(
-		"%s/publishers/%s/models/%s:%s",
-		BuildAPIBaseURL(baseURL, version, projectID, region),
-		publisher,
-		modelName,
-		action,
-	)
+	base := BuildAPIBaseURL(baseURL, version, projectID, region)
+	if base == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/publishers/%s/models/%s:%s", base, publisher, modelName, action)
 }
 
 func BuildGoogleModelURL(baseURL, version, projectID, region, modelName, action string) string {
@@ -80,8 +80,9 @@ func BuildAnthropicModelURL(baseURL, version, projectID, region, modelName, acti
 }
 
 func BuildOpenSourceChatCompletionsURL(baseURL, projectID, region string) string {
-	return fmt.Sprintf(
-		"%s/endpoints/openapi/chat/completions",
-		BuildAPIBaseURL(baseURL, OpenSourceAPIVersion, projectID, region),
-	)
+	base := BuildAPIBaseURL(baseURL, OpenSourceAPIVersion, projectID, region)
+	if base == "" {
+		return ""
+	}
+	return base + "/endpoints/openapi/chat/completions"
 }

@@ -163,12 +163,6 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	}
 	targetURL = strings.TrimSpace(targetURL)
 
-	parsedURL, err := url.Parse(targetURL)
-	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		common.ApiErrorT(c, "Invalid Discovery URL. Only http and https are supported")
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
 
@@ -179,27 +173,21 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	}
 	httpReq.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client, err := service.PublicHTTPSClient(ctx, targetURL, "")
+	if err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": "public HTTPS discovery URL required"})
+		return
+	}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": "request failed"})
 		return
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = resp.Status
-		}
-		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": message})
-		return
-	}
-
-	var discovery map[string]any
-	if err = common.DecodeJson(resp.Body, &discovery); err != nil {
-		common.ApiErrorT(c, "Failed to parse the Discovery configuration: {{error}}", map[string]any{"error": err.Error()})
+	discovery, ok := readPublicDiscovery(ctx, resp)
+	if !ok {
+		common.ApiErrorT(c, "Failed to parse the Discovery configuration: {{error}}", map[string]any{"error": "invalid discovery response"})
 		return
 	}
 
@@ -599,4 +587,39 @@ func UnbindCustomOAuthByAdmin(c *gin.Context) {
 		"success": true,
 		"message": "success",
 	})
+}
+
+// Only return the fields used by the editor. Treat all advertised endpoints
+// as untrusted, including when the discovery document itself came from HTTPS.
+func readPublicDiscovery(ctx context.Context, resp *http.Response) (map[string]any, bool) {
+	const limit = 1 << 20
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > limit {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var doc struct {
+		Issuer        string   `json:"issuer"`
+		Authorization string   `json:"authorization_endpoint"`
+		Token         string   `json:"token_endpoint"`
+		Userinfo      string   `json:"userinfo_endpoint"`
+		Scopes        []string `json:"scopes_supported"`
+	}
+	if err != nil || len(data) > limit || common.Unmarshal(data, &doc) != nil || doc.Authorization == "" || doc.Token == "" {
+		return nil, false
+	}
+	out := map[string]any{}
+	for k, v := range map[string]string{"issuer": doc.Issuer, "authorization_endpoint": doc.Authorization, "token_endpoint": doc.Token, "userinfo_endpoint": doc.Userinfo} {
+		if v == "" {
+			continue
+		}
+		u, e := url.Parse(v)
+		if e != nil || u.User != nil || u.Scheme != "https" || u.Fragment != "" || service.ValidateOwnedChannelBaseURL(ctx, "https://"+u.Host) != nil {
+			return nil, false
+		}
+		out[k] = v
+	}
+	if len(doc.Scopes) != 0 {
+		out["scopes_supported"] = doc.Scopes
+	}
+	return out, true
 }

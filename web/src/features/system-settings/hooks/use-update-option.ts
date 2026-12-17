@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  type QueryClient,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
@@ -26,52 +30,35 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { updatePasskeyDomains, updateSystemOption } from '../api'
 import type { UpdateOptionRequest, UpdatePasskeyDomainsRequest } from '../types'
 
-// Configuration keys that require status refresh
-const STATUS_RELATED_KEYS = new Set([
-  'HeaderNavModules',
-  'SidebarModulesAdmin',
-  'Notice',
-  'LogConsumeEnabled',
-  'log_setting.user_export_enabled',
-  'log_setting.max_range_days',
-  'QuotaPerUnit',
-  'USDExchangeRate',
-  'DisplayInCurrencyEnabled',
-  'DisplayTokenStatEnabled',
-  'general_setting.quota_display_type',
-  'general_setting.custom_currency_symbol',
-  'general_setting.custom_currency_exchange_rate',
-  'oidc.display_name',
-  'ServerAddress',
-  'passkey.enabled',
-  'passkey.rp_id',
-  'passkey.legacy_rp_ids',
-  'passkey.origins',
-  'QuotaRemindEnabled',
-  'QuotaRemindThreshold',
-])
+// Status includes feature flags, branding, authentication and billing settings.
+// Coalesce writes, including promises that settle in the same microtask turn.
+// isMutating() alone cannot detect the last write in that case.
+const pendingRefresh = new WeakMap<QueryClient, number>()
+function scheduleRefresh(client: QueryClient) {
+  try {
+    window.localStorage.removeItem('status')
+  } catch {
+    /* Storage may be disabled. */
+  }
+  window.clearTimeout(pendingRefresh.get(client))
+  pendingRefresh.set(
+    client,
+    window.setTimeout(() => {
+      pendingRefresh.delete(client)
+      void client.invalidateQueries({ queryKey: ['system-options'] })
+      void client.invalidateQueries({ queryKey: ['status'] })
+    }, 100)
+  )
+}
 
 export function useUpdateOption() {
   const queryClient = useQueryClient()
-
   return useMutation({
     mutationFn: async (request: UpdateOptionRequest) =>
       requireServerSuccess(await updateSystemOption(request)),
-    onSuccess: (data, variables) => {
+    onSuccess: (data) => {
       if (data.success) {
-        // Always refresh system-options
-        queryClient.invalidateQueries({ queryKey: ['system-options'] })
-
-        // If updating frontend-display-related config, also refresh status
-        if (STATUS_RELATED_KEYS.has(variables.key)) {
-          queryClient.invalidateQueries({ queryKey: ['status'] })
-          try {
-            window.localStorage.removeItem('status')
-          } catch {
-            /* empty */
-          }
-        }
-
+        scheduleRefresh(queryClient)
         toast.success(i18next.t('Setting updated successfully'))
       } else {
         handleServerError(data, i18next.t('Failed to update setting'))

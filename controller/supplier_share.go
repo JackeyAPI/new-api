@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -34,6 +35,8 @@ func sharePct(part, total int) float64 {
 // threshold never decides admission. Only committed positive gains are stored.
 func supplierShares(tx *gorm.DB, before, after *model.Channel, commit bool) ([]supplierShare, error) {
 	var shares []supplierShare
+	var events []model.SupplierShareGain
+	var positions []int
 	now := time.Now().Unix()
 	for _, group := range after.GetGroups() {
 		var peers []model.Channel
@@ -67,19 +70,40 @@ func supplierShares(tx *gorm.DB, before, after *model.Channel, commit bool) ([]s
 			gain := (row.OwnerAfter - row.OwnerBefore) / 100
 			if gain > 0 {
 				pool := common.HmacSha256(group+"\x00"+name+"\x00"+strconv.FormatInt(after.GetPriority(), 10), common.CryptoSecret)
-				var sum float64
-				if err := tx.Model(&model.SupplierShareGain{}).Select("COALESCE(SUM(gain),0)").Where("owner_id = ? AND pool = ? AND at > ?", after.OwnerUserID, pool, now-300).Scan(&sum).Error; err != nil {
-					return nil, err
-				}
-				row.Alert = sum+gain >= 0.1-1e-12
-				if commit {
-					event := model.SupplierShareGain{OwnerID: after.OwnerUserID, Pool: pool, At: now, Gain: gain}
-					if err := tx.Create(&event).Error; err != nil {
-						return nil, err
-					}
-				}
+				events = append(events, model.SupplierShareGain{OwnerID: after.OwnerUserID, Pool: pool, At: now, Gain: gain})
+				positions = append(positions, len(shares))
 			}
 			shares = append(shares, row)
+		}
+	}
+	// Scope the aggregate by owner and pool. Keep the original order and
+	// include earlier gains from this transaction for duplicate route names.
+	totals := make(map[string]float64, len(events))
+	for part := range slices.Chunk(events, model.OwnedChannelIDChunk) {
+		pools := make([]string, len(part))
+		for i, e := range part {
+			pools[i] = e.Pool
+		}
+		var sums []struct {
+			Pool  string
+			Total float64
+		}
+		if err := tx.Model(&model.SupplierShareGain{}).Select("pool, SUM(gain) AS total").Where("owner_id = ? AND pool IN ? AND at > ?", after.OwnerUserID, pools, now-300).Group("pool").Scan(&sums).Error; err != nil {
+			return nil, err
+		}
+		for _, sum := range sums {
+			totals[sum.Pool] = sum.Total
+		}
+	}
+	for i, ev := range events {
+		shares[positions[i]].Alert = totals[ev.Pool]+ev.Gain >= 0.1-1e-12
+		if commit {
+			totals[ev.Pool] += ev.Gain
+		}
+	}
+	if commit && len(events) > 0 {
+		if err := tx.CreateInBatches(&events, 100).Error; err != nil {
+			return nil, err
 		}
 	}
 	if commit {

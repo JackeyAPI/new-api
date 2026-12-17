@@ -43,10 +43,20 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
 					logger.LogError(c, err.Error())
 					sr.Error(err)
-				} else if simpleResponse.Usage.TotalTokens != 0 {
-					usage.PromptTokens = simpleResponse.Usage.InputTokens
-					usage.CompletionTokens = simpleResponse.OutputTokens
-					usage.TotalTokens = simpleResponse.TotalTokens
+				} else if simpleResponse.InputTokens >= 0 && simpleResponse.OutputTokens >= 0 &&
+					(simpleResponse.InputTokens > 0 || simpleResponse.OutputTokens > 0) {
+					input, inputClamp := common.QuotaFromFloatChecked(float64(simpleResponse.InputTokens))
+					output, outputClamp := common.QuotaFromFloatChecked(float64(simpleResponse.OutputTokens))
+					if info.QuotaClamp == nil {
+						info.QuotaClamp = inputClamp
+						if inputClamp == nil {
+							info.QuotaClamp = outputClamp
+						}
+					}
+					usage.PromptTokens, usage.CompletionTokens = input, output
+					usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+					usage.PromptTokensDetails.TextTokens = usage.PromptTokens
+					usage.CompletionTokenDetails.AudioTokens = usage.CompletionTokens
 				}
 			}
 			if err := helper.StringData(c, data); err != nil {
@@ -115,9 +125,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 }
 
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
-	defer service.CloseResponseBodyGracefully(resp)
-
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := service.ReadUpstreamResponseBody(resp)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}

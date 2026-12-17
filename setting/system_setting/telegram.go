@@ -13,12 +13,10 @@ type TelegramSettings struct {
 
 var telegramSettings TelegramSettings
 
-func init() {
-	config.GlobalConfig.Register("telegram", &telegramSettings)
-}
+var loadTelegramSettings = config.RegisterSnapshot("telegram", &telegramSettings, nil)
 
 func GetTelegramSettings() *TelegramSettings {
-	return &telegramSettings
+	return loadTelegramSettings()
 }
 
 func (s *TelegramSettings) IsConfigured() bool {

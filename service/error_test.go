@@ -158,3 +158,63 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 		common.DebugEnabled = oldDebug
 	})
 }
+
+type trackedErrorBody struct {
+	io.Reader
+	closes int
+}
+
+func (r *trackedErrorBody) Close() error {
+	r.closes++
+	return nil
+}
+
+func TestRelayErrorBodyBoundaries(t *testing.T) {
+	const limit = 1 << 20
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+	}{
+		{"read failure", io.MultiReader(strings.NewReader("secret"), errorReader{})},
+		{"untrusted size", strings.NewReader(strings.Repeat("x", limit+2))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &trackedErrorBody{Reader: tc.body}
+			resp := &http.Response{Body: body, StatusCode: http.StatusTooManyRequests}
+			apiErr := RelayErrorHandler(context.Background(), resp, true)
+			require.Equal(t, 1, body.closes)
+			require.Equal(t, 429, apiErr.StatusCode)
+			require.Error(t, apiErr.Err)
+			require.Less(t, len(apiErr.Err.Error()), 256)
+			require.NotContains(t, apiErr.Err.Error(), "secret")
+			if reader, ok := tc.body.(*strings.Reader); ok {
+				require.Equal(t, 1, reader.Len(), "do not drain oversized error bodies")
+			}
+		})
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestBufferedResponseLimitAndClose(t *testing.T) {
+	for _, content := range []string{"ok", "too"} {
+		body := &trackedErrorBody{Reader: strings.NewReader(content)}
+		data, err := readAndCloseResponse(&http.Response{Body: body}, 2)
+		require.Equal(t, 1, body.closes)
+		if content == "ok" {
+			require.NoError(t, err)
+			require.Equal(t, content, string(data))
+		} else {
+			require.Error(t, err)
+			require.Nil(t, data)
+		}
+	}
+	for _, resp := range []*http.Response{nil, {StatusCode: 502}} {
+		data, err := ReadUpstreamResponseBody(resp)
+		require.Error(t, err)
+		require.Nil(t, data)
+		require.Equal(t, 502, RelayErrorHandler(context.Background(), resp, false).StatusCode)
+	}
+}

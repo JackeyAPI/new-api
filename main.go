@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -196,10 +197,12 @@ func main() {
 	service.StartOwnedChangeNotifications()
 	service.StartSystemTaskRunner()
 
+	model.StartConsumeLogRecovery()
+	var stopBatch func(context.Context) error
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
 		common.SysLog(common.LogText("batch update enabled with interval %ss", strconv.Itoa(common.BatchUpdateInterval)))
-		model.InitBatchUpdater()
+		stopBatch = model.InitBatchUpdater()
 	}
 
 	host := os.Getenv("HOST")
@@ -252,6 +255,7 @@ func main() {
 		Handler: handler,
 	}
 
+	drain := prepareHTTPServer(srv)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
@@ -267,18 +271,86 @@ func main() {
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
-	// SSE streams may run for minutes; give them time to finish before forced exit
-	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
+	if err := shutdownServer(srv, shutdownHTTPTimeout(), drain, stopBatch); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 	}
-	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
-	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
-	}
 	common.SysLog(common.LogText("server exited"))
+}
+
+// Fargate sends SIGKILL at 120s. Keep 20s for refunds, accounting and close.
+// Standalone deployments retain their configured HTTP grace period.
+func shutdownHTTPTimeout() time.Duration {
+	seconds := common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)
+	if os.Getenv("AWS_EXECUTION_ENV") == "AWS_ECS_FARGATE" || os.Getenv("ECS_CONTAINER_METADATA_URI_V4") != "" {
+		seconds = min(seconds, 100)
+	}
+	return time.Duration(max(0, seconds)) * time.Second
+}
+
+// Server.Shutdown does not wait for hijacked handlers or handlers still
+// unwinding after forced close. A final writer barrier covers both cases.
+func prepareHTTPServer(srv *http.Server) func(context.Context) error {
+	srv.ReadHeaderTimeout = 30 * time.Second
+	srv.IdleTimeout = 120 * time.Second
+	base, cancel := context.WithCancel(context.Background())
+	srv.BaseContext = func(net.Listener) context.Context { return base }
+	var handlers sync.RWMutex
+	closed := false
+	handler := srv.Handler
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if closed {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+	return func(ctx context.Context) error {
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			handlers.Lock()
+			closed = true
+			handlers.Unlock()
+			service.WaitForBillingRefunds()
+			close(done)
+		}()
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func shutdownServer(srv *http.Server, grace time.Duration, drain, stopBatch func(context.Context) error) error {
+	start := time.Now()
+	httpEnd := start.Add(grace)
+	httpCtx, endHTTP := context.WithDeadline(context.Background(), httpEnd)
+	err := srv.Shutdown(httpCtx)
+	endHTTP()
+	if err != nil {
+		err = errors.Join(err, srv.Close())
+	}
+
+	// Deadlines are absolute. An idle node donates the unused HTTP time to
+	// settlement. A stalled worker cannot spend the final DB-close reserve.
+	run := func(extra time.Duration, fn func(context.Context) error) {
+		ctx, cancel := context.WithDeadline(context.Background(), httpEnd.Add(extra))
+		defer cancel()
+		err = errors.Join(err, fn(ctx))
+	}
+	run(5*time.Second, drain)
+	if stopBatch != nil {
+		run(15*time.Second, stopBatch)
+	}
+	if common.DataExportEnabled {
+		run(17*time.Second, model.FlushQuotaDataContext)
+	}
+	run(18*time.Second, model.StopConsumeLogRecovery)
+	return err
 }
 
 func InjectUmamiAnalytics() {

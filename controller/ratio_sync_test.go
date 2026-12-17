@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"github.com/QuantumNous/new-api/model"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -68,7 +70,7 @@ func TestRatioConfigExportsEffectiveExpressions(t *testing.T) {
 }
 
 func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
-	modelManagementDB(t, "sqlite", "")
+	db := modelManagementDB(t, "sqlite", "")
 	before := config.GlobalConfig.ExportAllConfigs()
 	oldRatios, oldCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
 	t.Cleanup(func() {
@@ -82,7 +84,7 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	expressions, err := common.Marshal(map[string]string{"sync-already": expression})
 	require.NoError(t, err)
 	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"billing_mode": `{"sync-already":"tiered_expr"}`, "billing_expr": string(expressions)})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data any
 		if r.URL.Path == "/ratio_config" {
 			data = map[string]any{
@@ -109,6 +111,17 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 		_, _ = w.Write(encoded)
 	}))
 	defer server.Close()
+	// Local transport is injected only for the parser fixture, while the channel
+	// binding, URL construction and key selection stay on the production path.
+	for i, name := range []string{"Expressions", "Legacy"} {
+		require.NoError(t, db.Create(&model.Channel{Id: i + 1, Name: name, BaseURL: &server.URL}).Error)
+	}
+	fetch := func(c *gin.Context) {
+		fetchUpstreamRatios(c, func(_ context.Context, _ string, _ string) (*http.Client, error) {
+			return server.Client(), nil
+		})
+	}
+
 	var response struct {
 		Success bool
 		Data    struct {
@@ -124,7 +137,7 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 		{"id": 1, "name": "Expressions", "base_url": server.URL, "endpoint": "/ratio_config"},
 		{"id": 2, "name": "Legacy", "base_url": server.URL, "endpoint": "/pricing"},
 	}}
-	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/channel/fetch_upstream_ratios", body, &response)
+	recorder := modelManagementRequest(t, fetch, http.MethodPost, "/api/channel/fetch_upstream_ratios", body, &response)
 	require.True(t, response.Success, recorder.Body.String())
 	require.Len(t, response.Data.TestResults, 2)
 	for _, result := range response.Data.TestResults {
@@ -142,7 +155,7 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	assert.Equal(t, float64(0), response.Data.Prices["sync-free"].Upstreams["Legacy(2)"]["model_ratio"])
 	assert.NotContains(t, response.Data.Prices, "sync-already")
 	body["include_unchanged"] = true
-	recorder = modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+	recorder = modelManagementRequest(t, fetch, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
 	require.True(t, response.Success, recorder.Body.String())
 	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-already"].Upstreams["Expressions(1)"])
 	assert.NotContains(t, response.Data.Prices["sync-already"].Upstreams, "Legacy(2)")

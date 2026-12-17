@@ -300,6 +300,8 @@ describe('access tokens card', () => {
     await screen.findByRole('dialog', { name: 'Access records' })
     await waitFor(() =>
       expect(api.get).toHaveBeenCalledWith('/api/audit/self', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.objectContaining({
           category: 'access_token',
           token_ref: 'b'.repeat(64),
@@ -623,10 +625,14 @@ describe('access tokens card', () => {
     expect(sheet).toHaveClass('w-full', 'sm:max-w-5xl')
     await waitFor(() =>
       expect(api.get).toHaveBeenCalledWith('/api/audit/self', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.objectContaining({ category: 'access_token' }),
       })
     )
     expect(api.get).not.toHaveBeenCalledWith('/api/audit/self', {
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
       params: expect.objectContaining({ token_ref: expect.anything() }),
     })
     expect(api.get).not.toHaveBeenCalledWith('/api/audit', expect.anything())
@@ -648,6 +654,8 @@ describe('access tokens card', () => {
     ).toHaveValue('Current token')
     await waitFor(() =>
       expect(api.get).toHaveBeenLastCalledWith('/api/audit/self', {
+        signal: expect.any(AbortSignal),
+        disableDuplicate: true,
         params: expect.objectContaining({
           category: 'access_token',
           token_ref: 'c'.repeat(64),

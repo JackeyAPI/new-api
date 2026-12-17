@@ -143,6 +143,71 @@ func TestUpdateChannelLocked(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestUpdateChannelLockedReindexesMultiKeyCache(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := Channel{Name: "multi", Key: "remove\nblocked\nfirst\nlast", Status: common.ChannelStatusEnabled,
+		Models: "multi", Group: "default", ChannelInfo: ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 4, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyPollingIndex: 2,
+			MultiKeyStatusList:     map[int]int{1: common.ChannelStatusManuallyDisabled},
+			MultiKeyDisabledReason: map[int]string{1: "manual"},
+			MultiKeyDisabledTime:   map[int]int64{1: 123},
+		}}
+	require.NoError(t, channel.Insert())
+	InitChannelCache()
+	old, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	key, _, keyErr := old.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	require.Equal(t, "first", key)
+
+	stored, err := UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.Key = "blocked\nfirst\nlast"
+		info := &stored.ChannelInfo
+		info.MultiKeySize = 3
+		info.MultiKeyStatusList = map[int]int{0: info.MultiKeyStatusList[1]}
+		info.MultiKeyDisabledReason = map[int]string{0: info.MultiKeyDisabledReason[1]}
+		info.MultiKeyDisabledTime = map[int]int64{0: info.MultiKeyDisabledTime[1]}
+		return nil
+	})
+	require.NoError(t, err)
+	// Before a full reload, selection must already use the new indexes.
+	cached, err := GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+	assert.Equal(t, stored.ChannelInfo, cached.ChannelInfo)
+	clear(stored.ChannelInfo.MultiKeyStatusList)
+	clear(stored.ChannelInfo.MultiKeyDisabledReason)
+	clear(stored.ChannelInfo.MultiKeyDisabledTime)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, cached.ChannelInfo.MultiKeyStatusList[0])
+	assert.Equal(t, "manual", cached.ChannelInfo.MultiKeyDisabledReason[0])
+	assert.Equal(t, int64(123), cached.ChannelInfo.MultiKeyDisabledTime[0])
+	for _, want := range []string{"last", "first", "last"} {
+		key, _, keyErr = cached.GetNextEnabledKey()
+		require.Nil(t, keyErr)
+		assert.Equal(t, want, key)
+	}
+	key, index, keyErr := old.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "last", key, "an in-flight request keeps the old keys and cursor")
+	assert.Equal(t, 3, index)
+
+	// A different node rotates a credential and disables another. A key-only
+	// notification must not apply the previous status indexes to this list.
+	const rotated = "rotated\nfirst\nlast"
+	remote := cached.ChannelInfo
+	remote.MultiKeyStatusList = map[int]int{1: common.ChannelStatusManuallyDisabled, 2: common.ChannelStatusManuallyDisabled}
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
+		"key": rotated, "channel_info": remote,
+	}).Error)
+	CacheUpdateChannelKey(channel.Id, rotated)
+	current, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	key, index, keyErr = current.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "rotated", key)
+	assert.Zero(t, index)
+}
+
 func TestUpdateChannelLockedRollsBackWhenAbilityStatusFails(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	channel := Channel{Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
@@ -418,6 +483,12 @@ func TestScheduledChannelLockedMultiKey(t *testing.T) {
 			MultiKeyDisabledReason: map[int]string{0: "exhausted", 1: "manual"}}}
 	require.NoError(t, channel.Insert())
 	InitChannelCache()
+	before, err := CacheGetChannel(channel.Id)
+	require.NoError(t, err)
+	key, index, keyErr := before.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	require.Equal(t, "three", key)
+	require.Equal(t, 2, index)
 	stored, err := UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
 		assert.False(t, SetScheduledChannelKeyStatus(stored, 1, common.ChannelStatusEnabled, ""))
 		assert.False(t, SetScheduledChannelKeyStatus(stored, 1, common.ChannelStatusAutoDisabled, ""))
@@ -432,6 +503,10 @@ func TestScheduledChannelLockedMultiKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, stored.ChannelInfo.MultiKeyStatusList, cached.ChannelInfo.MultiKeyStatusList)
 	assert.Equal(t, 2, cached.ChannelInfo.MultiKeyPollingIndex)
+	key, index, keyErr = cached.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "one", key, "status-only changes preserve the live polling cursor")
+	assert.Zero(t, index)
 
 	_, err = UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
 		require.True(t, SetScheduledChannelKeyStatus(stored, 0, common.ChannelStatusAutoDisabled, "empty"))
@@ -453,7 +528,7 @@ func TestScheduledChannelLockedMultiKey(t *testing.T) {
 	selected, err = GetRandomSatisfiedChannel("default", channel.Models, 0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selected)
-	key, index, keyErr := selected.GetNextEnabledKey()
+	key, index, keyErr = selected.GetNextEnabledKey()
 	require.Nil(t, keyErr)
 	assert.Equal(t, "one", key)
 	assert.Zero(t, index)

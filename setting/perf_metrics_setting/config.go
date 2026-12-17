@@ -16,16 +16,14 @@ var perfMetricsSetting = PerfMetricsSetting{
 	RetentionDays: 0,
 }
 
-func init() {
-	config.GlobalConfig.Register("perf_metrics_setting", &perfMetricsSetting)
-}
+var loadPerfMetricsSetting = config.RegisterSnapshot("perf_metrics_setting", &perfMetricsSetting, nil)
 
 func GetSetting() PerfMetricsSetting {
-	return perfMetricsSetting
+	return *loadPerfMetricsSetting()
 }
 
 func GetBucketSeconds() int64 {
-	switch perfMetricsSetting.BucketTime {
+	switch loadPerfMetricsSetting().BucketTime {
 	case "minute":
 		return 60
 	case "5min":
@@ -38,6 +36,7 @@ func GetBucketSeconds() int64 {
 }
 
 func GetFlushIntervalMinutes() int {
+	perfMetricsSetting := loadPerfMetricsSetting()
 	if perfMetricsSetting.FlushInterval < 1 {
 		return 1
 	}

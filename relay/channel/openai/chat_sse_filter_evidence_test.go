@@ -22,7 +22,10 @@ func TestChatStandaloneFilterEvidence(t *testing.T) {
 			info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
 			var names []string
 			for _, frame := range []string{tc.frame, `{"error":{"code":"server_error"}}`} {
-				assert.Nil(t, observeStreamChoices(info, frame, nil, &names))
+				chunk, err := observeStreamChoices(info, frame, nil, &names)
+				if assert.NoError(t, err) {
+					assert.Nil(t, chunk.Usage)
+				}
 			}
 			assert.Equal(t, relaycommon.UsageEvidence{ContentFilter: tc.filtered}, info.UsageEvidence)
 			assert.Empty(t, info.StreamStatus.ResponseOutcome())

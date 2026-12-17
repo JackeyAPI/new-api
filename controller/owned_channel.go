@@ -104,6 +104,9 @@ func visibleOwnedRoute(ch *model.Channel, grants ...model.SupplierGrant) (string
 }
 
 func summarizeOwned(ch *model.Channel, grants ...model.SupplierGrant) ownedChannelSummary {
+	return summarizeWithGuards(ch, nil, grants...)
+}
+func summarizeWithGuards(ch *model.Channel, guards map[int]int64, grants ...model.SupplierGrant) ownedChannelSummary {
 	row := ownedChannelSummary{Tag: ch.GetTag(), TestModel: ch.TestModel, Id: ch.Id, Name: ch.Name, Type: ch.Type, Status: ch.Status, Models: ch.Models,
 		Balance: ch.Balance, BalanceUpdatedTime: ch.BalanceUpdatedTime, ResponseTime: ch.ResponseTime, TestTime: ch.TestTime,
 		PlatformBlocked: ch.PlatformBlocked, OwnedApprovedAt: ch.OwnedApprovedAt, ServiceState: "pending"}
@@ -157,7 +160,11 @@ func summarizeOwned(ch *model.Channel, grants ...model.SupplierGrant) ownedChann
 	row.MultiKey = ch.ChannelInfo.IsMultiKey
 	row.Group, row.Weight, row.Priority = visibleOwnedRoute(ch, grants...)
 	if row.Group != "" {
-		row.ProtectedUntil = model.SupplierGuardUntil(model.DB, ch)
+		if guards != nil {
+			row.ProtectedUntil = guards[ch.Id]
+		} else {
+			row.ProtectedUntil = model.SupplierGuardUntil(model.DB, ch)
+		}
 		row.AutomationState, _ = info["automation_state"].(string)
 		row.AutomationReason, _ = info["automation_reason"].(string)
 		row.CooldownUntil = automationNumber(info, "cooldown_until")
@@ -200,6 +207,11 @@ func GetOwnedChannels(c *gin.Context) {
 		return
 	}
 	stored := page.rows
+	guards, err := model.SupplierGuardWindows(model.DB.WithContext(c.Request.Context()), stored)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	ids := make([]int, 0, len(stored))
 	for _, ch := range stored {
 		ids = append(ids, ch.Id)
@@ -209,7 +221,7 @@ func GetOwnedChannels(c *gin.Context) {
 	times, activityErr := model.LatestOwnedChannelCalls(ctx, ids)
 	channels := make([]ownedChannelSummary, 0, len(stored))
 	for i := range stored {
-		row := summarizeOwned(&stored[i], page.grant)
+		row := summarizeWithGuards(&stored[i], guards, page.grant)
 		row.ActivityAvailable = activityErr == nil
 		if ts, ok := times[row.Id]; ok {
 			row.LastCallAt = &ts

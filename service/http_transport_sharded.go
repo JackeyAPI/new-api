@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,7 +17,7 @@ type shardedRoundTripper struct {
 	shards   []http.RoundTripper
 	n        uint32
 	policy   HTTPTransportPolicy
-	counters sync.Map // origin -> *atomic.Uint32
+	counters common.BoundedCache[string, *atomic.Uint32]
 }
 
 func newShardedRoundTripper(policy HTTPTransportPolicy, factory func() *http.Transport) *shardedRoundTripper {
@@ -48,8 +47,10 @@ func (s *shardedRoundTripper) pickShard(origin string) uint32 {
 	if s.n <= 1 {
 		return 0
 	}
-	counterAny, _ := s.counters.LoadOrStore(origin, &atomic.Uint32{})
-	counter := counterAny.(*atomic.Uint32)
+	counter, ok := s.counters.Load(origin)
+	if !ok {
+		counter, _ = s.counters.LoadOrStore(origin, &atomic.Uint32{})
+	}
 	return (counter.Add(1) - 1) % s.n
 }
 

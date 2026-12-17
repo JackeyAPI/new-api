@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -347,6 +350,26 @@ func AdminUpdateSubscriptionPlanStatus(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+func billingAdminError(c *gin.Context, err error) {
+	if errors.Is(err, model.ErrBillingAdminForbidden) || errors.Is(err, model.ErrUserSessionInactive) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Forbidden"})
+		return
+	}
+	common.ApiError(c, err)
+}
+
+func requireBillingAdmin(c *gin.Context, op service.BillingMutationContext) (model.BillingAdmin, bool) {
+	if c.GetInt("role") != common.RoleRootUser || c.GetBool("use_access_token") || c.GetInt("id") <= 0 || op.UserID == c.GetInt("id") {
+		billingAdminError(c, model.ErrBillingAdminForbidden)
+		return model.BillingAdmin{}, false
+	}
+	auth := requireAdminUserProof(c, service.VerificationScopeBillingMutation, op)
+	if auth == nil {
+		return model.BillingAdmin{}, false
+	}
+	return model.BillingAdmin(auth.AuthSessionIdentity), true
+}
+
 type AdminBindSubscriptionRequest struct {
 	UserId int `json:"user_id"`
 	PlanId int `json:"plan_id"`
@@ -362,9 +385,13 @@ func AdminBindSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	msg, err := model.AdminBindSubscription(req.UserId, req.PlanId, "")
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "bind", UserID: req.UserId, PlanID: req.PlanId})
+	if !ok {
+		return
+	}
+	msg, err := admin.AdminBindSubscription(req.UserId, req.PlanId)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	subscriptionChangeSuccess(c, msg)
@@ -388,6 +415,11 @@ func AdminListUserSubscriptions(c *gin.Context) {
 	userId, _ := strconv.Atoi(c.Param("id"))
 	if userId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
+	var target model.User
+	if err := model.DB.Select("id", "role").First(&target, userId).Error; err != nil || c.GetInt("id") == userId || !canManageTargetRole(c.GetInt("role"), target.Role) {
+		billingAdminError(c, model.ErrBillingAdminForbidden)
 		return
 	}
 	subs, err := model.GetAllUserSubscriptions(userId)
@@ -443,9 +475,13 @@ func AdminCreateUserSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	msg, err := model.AdminBindSubscription(userId, req.PlanId, "")
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "bind", UserID: userId, PlanID: req.PlanId})
+	if !ok {
+		return
+	}
+	msg, err := admin.AdminBindSubscription(userId, req.PlanId)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	subscriptionChangeSuccess(c, msg)
@@ -467,9 +503,13 @@ func AdminResetUserSubscriptionsByPlan(c *gin.Context) {
 		return
 	}
 	advanceResetTime := resolveAdvanceResetTime(req.AdvanceResetTime)
-	result, err := model.AdminResetUserSubscriptionsByPlan(userId, req.PlanId, advanceResetTime)
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "reset_user", UserID: userId, PlanID: req.PlanId, AdvanceResetTime: &advanceResetTime})
+	if !ok {
+		return
+	}
+	result, err := admin.AdminResetUserSubscriptionsByPlan(userId, req.PlanId, advanceResetTime)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	recordSubscriptionResetUserLogs(c, result, auditOperatorInfo(c))
@@ -496,9 +536,13 @@ func AdminResetPlanSubscriptions(c *gin.Context) {
 		return
 	}
 	advanceResetTime := resolveAdvanceResetTime(req.AdvanceResetTime)
-	result, err := model.AdminResetPlanSubscriptions(planId, advanceResetTime)
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "reset_plan", PlanID: planId, AdvanceResetTime: &advanceResetTime})
+	if !ok {
+		return
+	}
+	result, err := admin.AdminResetPlanSubscriptions(planId, advanceResetTime)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	recordSubscriptionResetUserLogs(c, result, auditOperatorInfo(c))
@@ -521,9 +565,13 @@ func AdminInvalidateUserSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid subscription ID")
 		return
 	}
-	msg, err := model.AdminInvalidateUserSubscription(subId)
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "invalidate", SubscriptionID: subId})
+	if !ok {
+		return
+	}
+	msg, err := admin.AdminInvalidateUserSubscription(subId)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	subscriptionChangeSuccess(c, msg)
@@ -536,9 +584,13 @@ func AdminDeleteUserSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid subscription ID")
 		return
 	}
-	msg, err := model.AdminDeleteUserSubscription(subId)
+	admin, ok := requireBillingAdmin(c, service.BillingMutationContext{Action: "delete", SubscriptionID: subId})
+	if !ok {
+		return
+	}
+	msg, err := admin.AdminDeleteUserSubscription(subId)
 	if err != nil {
-		common.ApiError(c, err)
+		billingAdminError(c, err)
 		return
 	}
 	subscriptionChangeSuccess(c, msg)

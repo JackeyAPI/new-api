@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -117,7 +119,8 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 		requestHeader.Set(key, value)
 	}
 
-	if isNovaModel(awsModelId) {
+	a.IsNova = isNovaModel(awsModelId)
+	if a.IsNova {
 		var novaReq *NovaRequest
 		err = common.DecodeJson(requestBody, &novaReq)
 		if err != nil {
@@ -243,7 +246,11 @@ func awsHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (*types
 	ctx, cancel := newAwsInvokeContext(requestContext)
 	defer cancel()
 
-	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
+	input, ok := a.AwsReq.(*bedrockruntime.InvokeModelInput)
+	if !ok || input == nil || a.AwsClient == nil {
+		return types.NewError(errors.New("invalid Bedrock request"), types.ErrorCodeInvalidRequest), nil
+	}
+	awsResp, err := a.AwsClient.InvokeModel(ctx, input)
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}
@@ -273,7 +280,11 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	ctx, cancel := newAwsInvokeContext(requestContext)
 	defer cancel()
 
-	awsResp, err := a.AwsClient.InvokeModelWithResponseStream(ctx, a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput))
+	input, ok := a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput)
+	if !ok || input == nil || a.AwsClient == nil {
+		return types.NewError(errors.New("invalid Bedrock stream request"), types.ErrorCodeInvalidRequest), nil
+	}
+	awsResp, err := a.AwsClient.InvokeModelWithResponseStream(ctx, input)
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModelWithResponseStream"), nil
 	}
@@ -288,38 +299,105 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 		Usage:        &dto.Usage{},
 	}
 
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	timeout := time.Duration(constant.StreamingTimeout) * time.Second
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	idle := time.NewTimer(timeout)
+	defer idle.Stop()
+	var heartbeat <-chan time.Time
+	settings := operation_setting.GetGeneralSetting()
+	if settings.PingIntervalEnabled && !info.DisablePing {
+		interval := time.Duration(settings.PingIntervalSeconds) * time.Second
+		if interval <= 0 {
+			interval = helper.DefaultPingInterval
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		heartbeat = ticker.C
+	}
+
 	events := stream.Events()
+	end := relaycommon.StreamEndReasonScannerErr
+	var streamErr error
 streamLoop:
 	for {
 		select {
 		case <-ctx.Done():
+			streamErr = ctx.Err()
+			if errors.Is(streamErr, context.DeadlineExceeded) {
+				end = relaycommon.StreamEndReasonTimeout
+			}
 			break streamLoop
+		case <-idle.C:
+			end, streamErr = relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded
+			break streamLoop
+		case <-heartbeat:
+			// Never commit a stream before its first valid upstream output.
+			if c.Writer.Written() {
+				if err := helper.PingData(c); err != nil {
+					end, streamErr = relaycommon.StreamEndReasonPingFail, err
+					break streamLoop
+				}
+			}
 		case event, ok := <-events:
 			if !ok {
+				streamErr = stream.Err()
+				if streamErr == nil && info.StreamStatus.ResponseOutcome() == "" {
+					streamErr = io.ErrUnexpectedEOF
+				}
 				break streamLoop
 			}
 			if ctx.Err() != nil {
+				streamErr = ctx.Err()
 				break streamLoop
 			}
-
-			switch v := event.(type) {
-			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
-				info.SetFirstResponseTime()
-				respErr := claude.HandleStreamResponseData(c, info, claudeInfo, string(v.Value.Bytes))
-				if respErr != nil {
-					return respErr, nil
-				}
-			case *bedrockruntimeTypes.UnknownUnionMember:
-				fmt.Println(common.LogText("unknown tag: %v", v.Tag))
-				return types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest), nil
-			default:
-				fmt.Println(common.LogText("union is nil or unknown type"))
-				return types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest), nil
+			idle.Reset(timeout)
+			chunk, ok := event.(*bedrockruntimeTypes.ResponseStreamMemberChunk)
+			if !ok || chunk == nil {
+				streamErr = errors.New("invalid Bedrock stream event")
+				break streamLoop
+			}
+			info.SetFirstResponseTime()
+			if err := claude.HandleStreamResponseData(c, info, claudeInfo, string(chunk.Value.Bytes)); err != nil {
+				streamErr = err
+				break streamLoop
 			}
 		}
 	}
 
-	_ = stream.Close()
+	if requestContext.Err() != nil || end == relaycommon.StreamEndReasonPingFail {
+		if requestContext.Err() != nil {
+			end = relaycommon.StreamEndReasonClientGone
+		}
+		info.StreamStatus.SetEndReason(end, streamErr)
+		claude.FinalizeStreamUsage(c, info, claudeInfo)
+		return nil, claudeInfo.Usage
+	}
+	if streamErr != nil {
+		status := http.StatusBadGateway
+		var coded interface{ ErrorCode() string }
+		if errors.As(streamErr, &coded) && coded.ErrorCode() == "ThrottlingException" {
+			status = http.StatusTooManyRequests
+		}
+		info.StreamStatus.SetEndReason(end, streamErr)
+		info.StreamStatus.MarkFailed("bedrock_stream_error", "upstream_error", status)
+		failure := types.NewOpenAIError(errors.New("Bedrock stream interrupted"), types.ErrorCodeAwsInvokeError, status)
+		if !c.Writer.Written() {
+			return failure, nil
+		}
+		if info.RelayFormat == types.RelayFormatClaude {
+			_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: failure.ToClaudeError()})
+		} else {
+			_ = helper.ObjectData(c, gin.H{"error": failure.ToOpenAIError()})
+		}
+		claude.FinalizeStreamUsage(c, info, claudeInfo)
+		return nil, claudeInfo.Usage
+	}
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	claude.HandleStreamFinalResponse(c, info, claudeInfo)
 	return nil, claudeInfo.Usage
 }
@@ -331,7 +409,11 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 	ctx, cancel := newAwsInvokeContext(requestContext)
 	defer cancel()
 
-	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
+	input, ok := a.AwsReq.(*bedrockruntime.InvokeModelInput)
+	if !ok || input == nil || a.AwsClient == nil {
+		return types.NewError(errors.New("invalid Bedrock request"), types.ErrorCodeInvalidRequest), nil
+	}
+	awsResp, err := a.AwsClient.InvokeModel(ctx, input)
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}

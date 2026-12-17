@@ -20,13 +20,10 @@ type OIDCSettings struct {
 // 默认配置
 var defaultOIDCSettings = OIDCSettings{}
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("oidc", &defaultOIDCSettings)
-}
+var loadDefaultOIDCSettings = config.RegisterSnapshot("oidc", &defaultOIDCSettings, nil)
 
 func GetOIDCSettings() *OIDCSettings {
-	return &defaultOIDCSettings
+	return loadDefaultOIDCSettings()
 }
 
 // GetEffectiveDisplayName returns the admin-configured display name, or the

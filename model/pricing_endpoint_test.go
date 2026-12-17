@@ -292,3 +292,29 @@ func TestCacheUpdateChannelSyncsAdvancedCustomConfig(t *testing.T) {
 
 	assert.Nil(t, channel2advancedCustomConfig[401])
 }
+
+func TestPricingConcurrentRefreshAndRead(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	insertPricingEndpointChannel(t, 42, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 42, "gpt-4o")
+	InitChannelCache()
+	RefreshPricing()
+	require.NotEmpty(t, GetPricing())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 8 {
+			InvalidatePricingCache()
+			RefreshPricing()
+		}
+	}()
+	for range 100 {
+		assert.NotEmpty(t, GetPricing())
+		_ = GetVendors()
+		assert.NotEmpty(t, GetSupportedEndpointMap())
+		assert.NotEmpty(t, GetModelEnableGroups("gpt-4o"))
+		assert.NotEmpty(t, GetModelQuotaTypes("gpt-4o"))
+		assert.NotEmpty(t, GetModelSupportEndpointTypes("gpt-4o"))
+	}
+	<-done
+}

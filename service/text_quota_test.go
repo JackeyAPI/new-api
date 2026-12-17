@@ -92,6 +92,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
+			runProtocolAccountingCases(t)
 		})
 	}
 }
@@ -162,6 +163,8 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "token reservation refunds to fixed price", expression: mixed, estimate: 50000, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "fixed reservation settles token fallback", expression: mixed, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, unit: billingexpr.BillingUnitToken},
 		{name: "missing usage uses estimated token fallback", expression: mixed, estimate: 50000, want: 50000, unit: billingexpr.BillingUnitToken},
+		{name: "zero usage formula minimum", expression: `tier("floor", p * 2 + 10000)`, estimate: 100, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitToken},
+		{name: "zero usage evaluation fallback", expression: `p == 0 ? tier("error", param("missing") * p + img_cr * 2) : tier("regular", p * 2)`, estimate: 100, usage: &dto.Usage{}, want: 100, unit: billingexpr.BillingUnitToken},
 		{name: "evaluation error retains fixed reservation metadata", expression: `p == 50 ? tier("error", param("missing") * p + img_cr * 2) : tier("request", fixed(0.01))`, estimate: 100, usage: &dto.Usage{PromptTokens: 50, TotalTokens: 50}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "explicit zero remains free", expression: `tier("free", fixed(0))`, usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, unit: billingexpr.BillingUnitRequest},
 		{name: "multipliers and separate tool surcharge", expression: flat + ` * (param("fast") == true ? 2 : 1)`, groupRatio: 1.5, tool: true, want: 18000, unit: billingexpr.BillingUnitRequest},
@@ -327,6 +330,15 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
+					if tc.name == "zero usage formula minimum" || tc.name == "zero usage evaluation fallback" {
+						require.NoError(t, db.First(&channel, channel.Id).Error)
+						assert.Equal(t, tc.want, int(channel.UsedQuota))
+						var reason = "formula_minimum"
+						if tc.name == "zero usage evaluation fallback" {
+							reason = "reservation_fallback"
+						}
+						assert.Equal(t, reason, other["admin_info"].(map[string]any)["zero_usage_charge"])
+					}
 					if tc.expression == shortInput {
 						assert.Equal(t, "short_input", other["matched_tier"])
 						admin := other["admin_info"].(map[string]any)

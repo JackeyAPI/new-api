@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { securityProofConfig } from '@/lib/secure-verification'
 
 import type {
   RedemptionRequest,
@@ -241,8 +242,13 @@ export async function getAllBillingHistory(
  * Complete a pending order (admin only)
  */
 export async function completeOrder(
-  request: CompleteOrderRequest
+  request: CompleteOrderRequest,
+  proofToken: string
 ): Promise<ApiResponse> {
-  const res = await api.post('/api/user/topup/complete', request)
+  const res = await api.post(
+    '/api/user/topup/complete',
+    request,
+    securityProofConfig(proofToken)
+  )
   return res.data
 }

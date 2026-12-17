@@ -490,8 +490,12 @@ func UpdateSystemTaskState(taskID string, lockedBy string, state any) error {
 }
 
 func RenewSystemTaskLock(taskID string, lockedBy string, lockUntil int64) error {
+	return RenewSystemTaskLockContext(context.Background(), taskID, lockedBy, lockUntil)
+}
+
+func RenewSystemTaskLockContext(ctx context.Context, taskID string, lockedBy string, lockUntil int64) error {
 	now := common.GetTimestamp()
-	result := DB.Model(&SystemTaskLock{}).
+	result := DB.WithContext(ctx).Model(&SystemTaskLock{}).
 		Where("task_id = ? AND locked_by = ? AND locked_until >= ?", taskID, lockedBy, now).
 		Updates(map[string]any{
 			"locked_until": lockUntil,
@@ -507,7 +511,11 @@ func RenewSystemTaskLock(taskID string, lockedBy string, lockUntil int64) error 
 }
 
 func MarkSystemTaskLeaseExpired(taskID string) error {
-	result := DB.Model(&SystemTask{}).
+	return markSystemTaskLeaseExpired(DB, taskID)
+}
+
+func markSystemTaskLeaseExpired(tx *gorm.DB, taskID string) error {
+	result := tx.Model(&SystemTask{}).
 		Where("task_id = ? AND status = ?", taskID, SystemTaskStatusRunning).
 		Updates(map[string]any{
 			"status":     SystemTaskStatusFailed,
@@ -524,13 +532,15 @@ func ExpireStaleSystemTaskLocks(now int64) error {
 		return err
 	}
 	for _, lock := range locks {
-		if err := MarkSystemTaskLeaseExpired(lock.TaskID); err != nil {
+		// The runner may have renewed or released the lease since Find.
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			result := tx.Where("type = ? AND task_id = ? AND locked_by = ? AND locked_until < ?", lock.Type, lock.TaskID, lock.LockedBy, now).Delete(&SystemTaskLock{})
+			if result.Error != nil || result.RowsAffected == 0 {
+				return result.Error
+			}
+			return markSystemTaskLeaseExpired(tx, lock.TaskID)
+		}); err != nil {
 			return err
-		}
-		result := DB.Where("type = ? AND task_id = ? AND locked_by = ? AND locked_until < ?", lock.Type, lock.TaskID, lock.LockedBy, now).
-			Delete(&SystemTaskLock{})
-		if result.Error != nil {
-			return result.Error
 		}
 	}
 	return nil

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { securityProofConfig } from '@/lib/secure-verification'
 
 import type {
   ApiResponse,
@@ -81,51 +82,62 @@ export async function getUserSubscriptions(
 
 export async function createUserSubscription(
   userId: number,
-  data: CreateUserSubscriptionRequest
+  data: CreateUserSubscriptionRequest,
+  proofToken: string
 ): Promise<ApiResponse<{ message?: string }>> {
   const res = await api.post(
     `/api/subscription/admin/users/${userId}/subscriptions`,
-    data
+    data,
+    securityProofConfig(proofToken)
   )
   return res.data
 }
 
 export async function invalidateUserSubscription(
-  subId: number
+  subId: number,
+  proofToken: string
 ): Promise<ApiResponse<{ message?: string }>> {
   const res = await api.post(
-    `/api/subscription/admin/user_subscriptions/${subId}/invalidate`
+    `/api/subscription/admin/user_subscriptions/${subId}/invalidate`,
+    undefined,
+    securityProofConfig(proofToken)
   )
   return res.data
 }
 
 export async function deleteUserSubscription(
-  subId: number
+  subId: number,
+  proofToken: string
 ): Promise<ApiResponse> {
   const res = await api.delete(
-    `/api/subscription/admin/user_subscriptions/${subId}`
+    `/api/subscription/admin/user_subscriptions/${subId}`,
+    securityProofConfig(proofToken)
   )
   return res.data
 }
 
 export async function resetUserSubscriptionsByPlan(
   userId: number,
-  data: ResetUserSubscriptionsRequest
+  data: ResetUserSubscriptionsRequest,
+  proofToken: string
 ): Promise<ApiResponse<SubscriptionResetResult>> {
   const res = await api.post(
     `/api/subscription/admin/users/${userId}/subscriptions/reset`,
-    data
+    data,
+    securityProofConfig(proofToken)
   )
   return res.data
 }
 
 export async function resetPlanSubscriptions(
   planId: number,
-  data: ResetPlanSubscriptionsRequest
+  data: ResetPlanSubscriptionsRequest,
+  proofToken: string
 ): Promise<ApiResponse<SubscriptionResetResult>> {
   const res = await api.post(
     `/api/subscription/admin/plans/${planId}/subscriptions/reset`,
-    data
+    data,
+    securityProofConfig(proofToken)
   )
   return res.data
 }

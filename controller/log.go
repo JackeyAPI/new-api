@@ -83,7 +83,7 @@ func GetAllLogs(c *gin.Context) {
 		return
 	}
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	logs, total, err := model.GetAllLogsContext(c.Request.Context(), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -142,7 +142,7 @@ func GetUserLogs(c *gin.Context) {
 		}
 		filter.StartTimestamp = startTimestamp
 	}
-	logs, total, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	logs, total, err := model.GetUserLogsContext(c.Request.Context(), c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -270,7 +270,7 @@ func GetLogsStat(c *gin.Context) {
 	if !ok {
 		return
 	}
-	stat, err := filter.UsageStats()
+	stat, err := filter.UsageStatsContext(c.Request.Context())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -299,7 +299,7 @@ func GetLogsSelfStat(c *gin.Context) {
 			return
 		}
 	}
-	quotaNum, err := filter.UserUsageStats(c.GetInt("id"))
+	quotaNum, err := filter.UserUsageStatsContext(c.Request.Context(), c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return

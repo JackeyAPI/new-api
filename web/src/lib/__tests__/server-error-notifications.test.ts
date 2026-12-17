@@ -485,3 +485,53 @@ it('rejects an unsuccessful setting update so callers cannot proceed as if it sa
   unmount()
   client.clear()
 })
+
+it.each(['AUTH_TOKEN_EXPIRED', 'AUTH_SESSION_REVOKED'])(
+  'ends a revoked one-time authorization session on %s without replay',
+  async (code) => {
+    useAuthStore.getState().auth.setBundle({
+      access_token: 'access',
+      token_type: 'Bearer',
+      access_expires_at: 2_000_000_000,
+      user: { id: 1, username: 'test-user', role: 1 },
+      session: {
+        sid: 'proof-session',
+        current: true,
+        login_method: 'password',
+        ip: '',
+        user_agent: '',
+        created_at: 1,
+        last_active_at: 1,
+        expires_at: 2_000_000_000,
+      },
+    })
+
+    const send = vi.spyOn(XMLHttpRequest.prototype, 'send')
+    const adapter = vi.fn<AxiosAdapter>(async (config) => {
+      throw new AxiosError(
+        'Unauthorized',
+        'ERR_BAD_REQUEST',
+        config,
+        undefined,
+        {
+          data: { code },
+          status: 401,
+          statusText: 'Unauthorized',
+          headers: {},
+          config,
+        }
+      )
+    })
+    api.defaults.adapter = adapter
+    await expect(
+      api.post(
+        '/protected',
+        {},
+        { headers: { 'X-Security-Proof': 'one-use' }, skipErrorHandler: true }
+      )
+    ).rejects.toMatchObject({ response: { status: 401 } })
+    expect(useAuthStore.getState().auth.user).toBeNull()
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+  }
+)

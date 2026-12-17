@@ -319,6 +319,10 @@ type RelayInfo struct {
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int
 	ImageQuotaBeforeGroup float64
+	// Legacy pricing retries reuse the unrounded estimate even if the first
+	// group was free. The charged model and request multipliers stay frozen.
+	LegacyQuotaBeforeGroup   float64
+	LegacyReservedGroupRatio float64
 
 	Request dto.Request
 

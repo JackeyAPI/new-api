@@ -22,6 +22,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
 	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		return PolicyDecision{Action: "stop", Reason: "client_disconnected", Source: "system"}
+	}
 	// Replaying an HTTP response after sending content would splice two
 	// answers into one stream. A WebSocket upgrade alone has no body.
 	if c != nil && c.Writer != nil && c.Writer.Size() > 0 {

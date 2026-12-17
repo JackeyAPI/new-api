@@ -341,7 +341,7 @@ func TestPasskeyDomainRemovalWithoutAffectedCredentialsNeedsNoOverride(t *testin
 	assert.Zero(t, change.AffectedCredentials)
 	assert.Zero(t, change.UnknownCredentials)
 	assert.False(t, change.ConfirmationRequired)
-	assert.Equal(t, upper, settings.LegacyRPIDs)
+	assert.Equal(t, upper, system_setting.GetPasskeySettings().LegacyRPIDs)
 }
 
 func TestPasskeySnapshotDoesNotMaterializeDefaults(t *testing.T) {
@@ -405,7 +405,7 @@ func TestPasskeyDomainPreviewConfirmationAndAudit(t *testing.T) {
 	response = passkeyDomainRequest(t, "/api/option/passkey/domains", request, identity, "https://example.com", UpdatePasskeyDomains)
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 	require.True(t, result.Success, response.Body.String())
-	assert.Equal(t, upper, settings.LegacyRPIDs)
+	assert.Equal(t, upper, system_setting.GetPasskeySettings().LegacyRPIDs)
 	var audits []model.AuditLog
 	require.NoError(t, model.LOG_DB.Find(&audits).Error)
 	for _, audit := range audits {
@@ -436,7 +436,7 @@ func TestPasskeyDomainPreviewConfirmationAndAudit(t *testing.T) {
 	assert.Contains(t, string(encoded), "option.passkey_domains_blocked")
 	assert.NotContains(t, string(encoded), preview.RemovalConfirmation)
 	// Simulate an old node's cache after removal: persistence must use DB trust.
-	settings.LegacyRPIDs = lower + "," + upper
+	system_setting.GetPasskeySettings().LegacyRPIDs = lower + "," + upper
 	assert.ErrorIs(t, model.UpdatePasskeyAssertionState(user.Id, &webauthn.Credential{ID: []byte("0")}, time.Now(), lower), system_setting.ErrPasskeyRPIDUnavailable)
 	assert.ErrorIs(t, model.RegisterPasskeyForSession(identity, &model.PasskeyCredential{UserID: user.Id, RPID: &lower, CredentialID: "replacement", PublicKey: "key"}), system_setting.ErrPasskeyRPIDUnavailable)
 }
@@ -477,7 +477,7 @@ func TestPasskeyImplicitDomainChangesRetainPreviousTrust(t *testing.T) {
 	system_setting.ServerAddress = "https://www.example.com"
 	require.NoError(t, model.UpdateOption("ServerAddress", "https://example.com"))
 	assert.Equal(t, []string{"example.com", "www.example.com"}, system_setting.PasskeySettingsSnapshot().RelyingPartyIDs())
-	assert.Equal(t, "https://www.example.com,https://example.com", settings.Origins)
+	assert.Equal(t, "https://www.example.com,https://example.com", system_setting.GetPasskeySettings().Origins)
 	// Moving the retained RP into the primary is not a removal.
 	change, err := model.UpdatePasskeyDomainOptions(map[string]string{"passkey.rp_id": "www.example.com", "passkey.legacy_rp_ids": ""}, false, "")
 	require.NoError(t, err)

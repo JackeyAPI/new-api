@@ -152,3 +152,12 @@ it('restores the user group filter from the page URL on load', async () => {
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 })
+
+it('restores the channel admin role without first requesting all users', async () => {
+  const { get, router } = await renderUsers('/users/?role=%5B%225%22%5D')
+  expect(router.state.location.search).toMatchObject({ role: ['5'] })
+  expect(get).toHaveBeenCalledWith(
+    '/api/user/search?keyword=&group=&role=5&p=1&page_size=20'
+  )
+  expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
+})

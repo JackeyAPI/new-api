@@ -732,3 +732,24 @@ func TestOwnedDraftCannotStartFromStatusOrKey(t *testing.T) {
 		require.Equal(t, tc.want, ch.Status)
 	}
 }
+
+// OwnerUserID == 0 uses the native platform mutation, not the supplier path.
+func TestR16PlatformAutoDisabledLastKey(t *testing.T) {
+	db, router := ownedConfigFixture(t)
+	router.POST("/nativekeys", func(c *gin.Context) { c.Set("role", common.RoleRootUser); ManageMultiKeys(c) })
+	ch := model.Channel{Name: "native-auto-disabled", Type: 1, Status: common.ChannelStatusAutoDisabled, Key: "disabled-a\ndisabled-b", Models: "alpha", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusAutoDisabled}}}
+	require.NoError(t, db.Create(&ch).Error)
+	call := func() string {
+		return ownedConfigRequest(router, "POST", "/nativekeys", 21, fmt.Sprintf(`{"channel_id":%d,"action":"delete_disabled_keys"}`, ch.Id)).Body.String()
+	}
+	require.Contains(t, call(), `"success":false`)
+	var after model.Channel
+	require.NoError(t, db.First(&after, ch.Id).Error)
+	require.Equal(t, ch.Key, after.Key)
+	require.Equal(t, 2, after.ChannelInfo.MultiKeySize)
+	delete(ch.ChannelInfo.MultiKeyStatusList, 1)
+	require.NoError(t, db.Model(&ch).UpdateColumn("channel_info", ch.ChannelInfo).Error)
+	require.Contains(t, call(), `"success":true`)
+	require.NoError(t, db.First(&after, ch.Id).Error)
+	require.Equal(t, "disabled-b", after.Key)
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -603,6 +604,29 @@ func normalizePluginConfig(channel *model.Channel, plugin *jsplugin.LoadedPlugin
 	return nil
 }
 
+func validateVertexRegions(raw string) error {
+	if raw == "" {
+		return common.NewMessage("Deployment region cannot be empty")
+	}
+
+	regionMap, err := common.StrToMap(raw)
+	if err != nil {
+		return common.NewMessage("Deployment region must be valid JSON, for example {{example}}", map[string]any{"example": `{"default": "us-central1", "region2": "us-east1"}`})
+	}
+
+	if regionMap["default"] == nil {
+		return common.NewMessage("Deployment region must include a default field")
+	}
+
+	for _, value := range regionMap {
+		region, ok := value.(string)
+		if !ok || !vertex.ValidRegion(region) {
+			return common.NewMessage("Invalid cloud upstream configuration or credential format")
+		}
+	}
+	return nil
+}
+
 // validateChannel 通用的渠道校验函数
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
@@ -725,17 +749,8 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 
 	// VertexAI 特殊校验
 	if channel.Type == constant.ChannelTypeVertexAi {
-		if channel.Other == "" {
-			return common.NewMessage("Deployment region cannot be empty")
-		}
-
-		regionMap, err := common.StrToMap(channel.Other)
-		if err != nil {
-			return common.NewMessage("Deployment region must be valid JSON, for example {{example}}", map[string]any{"example": `{"default": "us-central1", "region2": "us-east1"}`})
-		}
-
-		if regionMap["default"] == nil {
-			return common.NewMessage("Deployment region must include a default field")
+		if err := validateVertexRegions(channel.Other); err != nil {
+			return err
 		}
 
 		switch channel.GetOtherSettings().VertexAPIVersion {
@@ -1230,6 +1245,9 @@ func EditTagChannels(c *gin.Context) {
 	var notices []model.Channel
 	audit := recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit")
 	err := scope.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
+		if err := checkPlatformCredentialBinding(tx, c, before, after, false); err != nil {
+			return err
+		}
 		if before.Group != after.Group || before.GetWeight() != after.GetWeight() || before.GetPriority() != after.GetPriority() || ownedTargetChanged(before, after) {
 			info := before.GetOtherInfo()
 			if model.HasActiveChannelAutomation(info) || info[model.SKU429RecoveryLeaseKey] != nil || info[model.SKU429RecoveryPhaseKey] != nil {
@@ -1543,6 +1561,7 @@ func UpdateChannel(c *gin.Context) {
 		if channelHasSensitiveChanges(&channel, stored, requestData) && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
 			return common.NewMessage("Unauthorized, insufficient privileges")
 		}
+		before := *stored
 		if keyChanged {
 			next, err := nextKey(stored.Key, stored.ChannelInfo.IsMultiKey)
 			if err != nil {
@@ -1600,6 +1619,10 @@ func UpdateChannel(c *gin.Context) {
 		}
 		var current model.Channel
 		if err := tx.First(&current, stored.Id).Error; err != nil {
+			return err
+		}
+		replace := strings.TrimSpace(channel.Key) != "" && (channel.KeyMode == nil || *channel.KeyMode != "append") && current.Key == channel.Key
+		if err := checkPlatformCredentialBinding(tx, c, &before, &current, replace); err != nil {
 			return err
 		}
 		if err := current.UpdateAbilities(tx); err != nil {
@@ -2037,7 +2060,7 @@ func GetTagModels(c *gin.Context) {
 	return
 }
 
-// CopyChannel handles cloning an existing channel with its key.
+// CopyChannel retains credentials only for authorized Root callers.
 // POST /api/channel/copy/:id
 // Optional query params:
 //
@@ -2098,6 +2121,14 @@ func CopyChannel(c *gin.Context) {
 		return
 	}
 
+	requiresCredentials := !model.RootChannelAccess(model.DB, c, service.AccessTokenScopeOf(authz.ChannelSecretView), false)
+	if requiresCredentials {
+		stripPlatformCopyCredentials(&clone)
+		if err := clone.ValidateSettings(); err != nil {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
 	// insert
 	if err := clone.Insert(); err != nil {
 		common.SysError(common.LogText("failed to clone channel: %s", err.Error()))
@@ -2111,7 +2142,7 @@ func CopyChannel(c *gin.Context) {
 		"name":     clone.Name,
 	})
 	// success
-	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id, "requires_credentials": requiresCredentials}})
 }
 
 // MultiKeyManageRequest represents the request for multi-key management operations
@@ -2580,6 +2611,10 @@ func ManageMultiKeys(c *gin.Context) {
 
 			if deletedCount == 0 {
 				return common.NewMessage("No auto-disabled keys to delete")
+			}
+
+			if len(remainingKeys) == 0 {
+				return common.NewMessage("Cannot delete the last key")
 			}
 
 			// Update channel with remaining keys

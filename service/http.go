@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -13,6 +14,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// UpstreamUsageGrace lets an already-started response deliver its final usage
+// after a disconnect. It never extends a transport deadline or delays retries.
+const UpstreamUsageGrace = 2 * time.Second
 
 func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	if httpResponse == nil || httpResponse.Body == nil {
@@ -22,6 +27,28 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	if err != nil {
 		common.SysError(common.LogText("failed to close response body: %s", err.Error()))
 	}
+}
+
+// ReadUpstreamResponseBody consumes and closes a buffered response, including
+// failed reads. Count bytes after transport decompression; Content-Length can
+// be missing or inaccurate. Never hand a truncated payload to usage parsers.
+func ReadUpstreamResponseBody(resp *http.Response) ([]byte, error) {
+	return readAndCloseResponse(resp, 64<<20)
+}
+
+func readAndCloseResponse(resp *http.Response, limit int64) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, fmt.Errorf("missing upstream response body")
+	}
+	defer CloseResponseBodyGracefully(resp)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("upstream response body exceeds %d bytes", limit)
+	}
+	return body, nil
 }
 
 // UpstreamRequestID keeps the same ID in the database and in stream diagnostics.

@@ -49,6 +49,7 @@ func TestMain(m *testing.M) {
 		&Log{},
 		&Channel{},
 		&QuotaData{},
+		&BatchQuotaReceipt{},
 		&Ability{},
 		&TopUp{},
 		&SubscriptionPlan{},

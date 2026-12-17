@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { getRouteApi } from '@tanstack/react-router'
 import { Loader2 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useRef, useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -58,6 +58,12 @@ export function ExportLogsDialog(props: { filtersPending?: boolean }) {
   const [exportedCount, setExportedCount] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+    },
+    []
+  )
   if (!canManageScope && status?.log_export_enabled === false) return null
 
   const maxDays = status?.log_max_range_days || DEFAULT_MAX_RANGE_DAYS
@@ -134,6 +140,7 @@ export function ExportLogsDialog(props: { filtersPending?: boolean }) {
           },
         }
       )
+      controller.signal.throwIfAborted()
       downloadCsv(
         `usage-logs-${dayjs(range.start).format('YYYYMMDD')}-${dayjs(range.end).format('YYYYMMDD')}.csv`,
         lines
@@ -141,7 +148,9 @@ export function ExportLogsDialog(props: { filtersPending?: boolean }) {
       toast.success(t('Exported {{count}} logs', { count }))
       setOpen(false)
     } catch (error) {
-      handleServerError(error, t('Failed to export logs'))
+      if (!controller.signal.aborted) {
+        handleServerError(error, t('Failed to export logs'))
+      }
     } finally {
       abortRef.current = null
       setExportedCount(null)

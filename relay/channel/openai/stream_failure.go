@@ -78,7 +78,7 @@ func writeChatStreamFailure(c *gin.Context, info *relaycommon.RelayInfo, failure
 // This helper only replaces missing totals. Record the two sides independently:
 // an empty output or disabled input estimate supplies no local tokens.
 func estimatedTextUsage(c *gin.Context, info *relaycommon.RelayInfo, text string) *dto.Usage {
-	u := service.ResponseText2Usage(c, text, info.UpstreamModelName, info.FallbackPromptTokens())
+	u := service.ResponseText2Usage(c, text, service.ResponseTokenModel(info), info.FallbackPromptTokens())
 	info.UsageEvidence.EstimatedInput = u.PromptTokens > 0
 	info.UsageEvidence.EstimatedOutput = u.CompletionTokens > 0
 	return u

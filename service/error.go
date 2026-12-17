@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -85,13 +84,16 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 }
 
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	if resp == nil {
+		return types.NewOpenAIError(errors.New("missing upstream response"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
-
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := readAndCloseResponse(resp, 1<<20)
 	if err != nil {
+		// Preserve the original HTTP code for policy and retry decisions.
+		newApiErr.Err = fmt.Errorf("bad response status code %d, error body unavailable", resp.StatusCode)
 		return
 	}
-	CloseResponseBodyGracefully(resp)
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)

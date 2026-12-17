@@ -309,35 +309,55 @@ func runSystemTaskScheduler() {
 	}
 }
 
+// Renewal starts 20s into the 60s lease. Even a slow database must not
+// consume the entire remaining lease. Lost ownership is final, not retriable.
+func renewTaskLease(parent context.Context, renew func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(parent, systemTaskLockTTL/3)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := renew(ctx)
+		if err == nil || errors.Is(err, model.ErrSystemTaskLockLost) || attempt == 2 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * time.Second):
+		}
+	}
+}
+
 // runWithLeaseHeartbeat renews the per-type lock on a background ticker while
 // fn runs. A handler deadline stops both execution and lease renewal.
 func runWithLeaseHeartbeat(parent context.Context, task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-
-	interval := systemTaskLockTTL / 3
-	if interval <= 0 {
-		interval = systemTaskLockTTL
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	done := make(chan struct{})
+	defer func() {
+		cancel()
+		<-done
+	}()
 	go func() {
+		defer close(done)
+		ticker := time.NewTicker(systemTaskLockTTL / 3)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if ctx.Err() != nil {
-					return
-				}
-				if err := model.RenewSystemTaskLock(task.TaskID, runnerID, systemTaskLockUntil()); err != nil {
+				err := renewTaskLease(ctx, func(ctx context.Context) error {
+					return model.RenewSystemTaskLockContext(ctx, task.TaskID, runnerID, systemTaskLockUntil())
+				})
+				if err != nil {
 					cancel()
 					return
 				}
 			}
 		}
 	}()
-
 	fn(ctx)
 }
 

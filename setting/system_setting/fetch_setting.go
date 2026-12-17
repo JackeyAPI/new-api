@@ -24,11 +24,8 @@ var defaultFetchSetting = FetchSetting{
 	ApplyIPFilterForDomain: true,
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("fetch_setting", &defaultFetchSetting)
-}
+var loadDefaultFetchSetting = config.RegisterSnapshot("fetch_setting", &defaultFetchSetting, nil)
 
 func GetFetchSetting() *FetchSetting {
-	return &defaultFetchSetting
+	return loadDefaultFetchSetting()
 }

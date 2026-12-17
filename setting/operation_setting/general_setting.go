@@ -32,32 +32,30 @@ var generalSetting = GeneralSetting{
 	CustomCurrencyExchangeRate: 1.0,
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("general_setting", &generalSetting)
-}
+var loadGeneralSetting = config.RegisterSnapshot("general_setting", &generalSetting, nil)
 
 func GetGeneralSetting() *GeneralSetting {
-	return &generalSetting
+	return loadGeneralSetting()
 }
 
 // IsCurrencyDisplay 是否以货币形式展示（美元或人民币）
 func IsCurrencyDisplay() bool {
-	return generalSetting.QuotaDisplayType != QuotaDisplayTypeTokens
+	return loadGeneralSetting().QuotaDisplayType != QuotaDisplayTypeTokens
 }
 
 // IsCNYDisplay 是否以人民币展示
 func IsCNYDisplay() bool {
-	return generalSetting.QuotaDisplayType == QuotaDisplayTypeCNY
+	return loadGeneralSetting().QuotaDisplayType == QuotaDisplayTypeCNY
 }
 
 // GetQuotaDisplayType 返回额度展示类型
 func GetQuotaDisplayType() string {
-	return generalSetting.QuotaDisplayType
+	return loadGeneralSetting().QuotaDisplayType
 }
 
 // GetCurrencySymbol 返回当前展示类型对应符号
 func GetCurrencySymbol() string {
+	generalSetting := loadGeneralSetting()
 	switch generalSetting.QuotaDisplayType {
 	case QuotaDisplayTypeUSD:
 		return "$"
@@ -75,6 +73,7 @@ func GetCurrencySymbol() string {
 
 // GetUsdToCurrencyRate 返回 1 USD = X <currency> 的 X（TOKENS 不适用）
 func GetUsdToCurrencyRate(usdToCny float64) float64 {
+	generalSetting := loadGeneralSetting()
 	switch generalSetting.QuotaDisplayType {
 	case QuotaDisplayTypeUSD:
 		return 1

@@ -1,11 +1,14 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -20,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
+func newResponsesChatTestContext(t testing.TB, body string, isStream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
 	t.Helper()
 
 	recorder := httptest.NewRecorder()
@@ -401,5 +404,171 @@ func TestResponsesReconciliationConvertedError(t *testing.T) {
 			assert.NotContains(t, other.JSONString(), "mGk_LiVe_fixture")
 			assert.Equal(t, map[string]any{"input_tokens": 70, "output_tokens": 0, "cached_tokens": 50, "cache_write_tokens": nil}, admin["upstream_usage"])
 		})
+	}
+}
+
+func TestBufferedResponsesDisconnectAndStall(t *testing.T) {
+	configureStreamTestTimeout(t)
+	for _, tc := range []struct {
+		name             string
+		cancel, complete bool
+		end              relaycommon.StreamEndReason
+	}{
+		{"idle", false, false, relaycommon.StreamEndReasonTimeout},
+		{"cancel", true, false, relaycommon.StreamEndReasonClientGone},
+		{"final usage", true, true, relaycommon.StreamEndReasonDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, resp, info := newResponsesChatTestContext(t, "", false)
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				defer cancel()
+				c.Request = c.Request.WithContext(ctx)
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				resp.Body = reader
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					u, err := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+					if tc.complete {
+						assert.Nil(t, err)
+						if assert.NotNil(t, u) {
+							assert.Equal(t, 37, u.TotalTokens)
+						}
+					} else {
+						assert.Nil(t, u)
+						assert.NotNil(t, err)
+					}
+				}()
+				_, err := io.WriteString(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+				require.NoError(t, err)
+				synctest.Wait()
+				limit := 31 * time.Second
+				if tc.cancel {
+					cancel()
+					limit = 3 * time.Second
+				}
+				if tc.complete {
+					<-time.After(100 * time.Millisecond)
+					_, err = io.WriteString(writer, "data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":35,\"output_tokens\":2,\"total_tokens\":37}}}\n\n")
+					require.NoError(t, err)
+				}
+				select {
+				case <-done:
+					require.Equal(t, tc.end, info.StreamStatus.EndReason)
+					require.Equal(t, tc.complete, info.UsageEvidence.HasUsage)
+					if tc.complete {
+						require.Equal(t, 35, info.UsageEvidence.Input)
+						require.Equal(t, 2, info.UsageEvidence.Output)
+					}
+				case <-time.After(limit):
+					t.Fatal("buffered upstream reader did not stop")
+				}
+			})
+		})
+	}
+}
+func TestResponsesThroughChatToolUsage(t *testing.T) {
+	orig := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = orig })
+	const image = `{"id":"img","type":"image_generation_call","status":"completed","result":"b64bytes"}`
+	const search = `{"id":"ws","type":"web_search_call","status":"completed"}`
+	const file = `{"id":"fs","type":"file_search_call","status":"completed"}`
+	const response = `{"id":"resp_123","status":"completed","model":"gpt-5","tool_usage":{"web_search":{"num_requests":3}},"output":[` + search + `,` + image + `,` + file + `,{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}`
+	const events = "data: " + `{"type":"response.output_item.done","output_index":0,"item":` + search + `}` + "\n\ndata: " + `{"type":"response.output_item.done","output_index":1,"item":` + image + `}` + "\n\ndata: " + `{"type":"response.completed","response":` + response + `}` + "\n\n"
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+		for _, test := range []struct {
+			name, body string
+			handler    func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		}{{"json", response, OaiResponsesToChatHandler}, {"stream", events, OaiResponsesToChatStreamHandler}, {"buffered", events, OaiResponsesToChatBufferedStreamHandler}} {
+			t.Run(string(format)+"/"+test.name, func(t *testing.T) {
+				c, _, resp, info := newResponsesChatTestContext(t, test.body, test.name == "stream")
+				info.ChannelType = constant.ChannelTypeAzure
+				info.RelayFormat = format
+				info.RelayMode = relayconstant.RelayModeChatCompletions
+				adaptor := &Adaptor{}
+				adaptor.Init(info)
+				info.RelayMode = relayconstant.RelayModeResponses
+				_, convertErr := adaptor.ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{Model: info.UpstreamModelName})
+				require.NoError(t, convertErr)
+				usage, err := test.handler(c, info, resp)
+				require.Nil(t, err)
+				require.NotNil(t, usage)
+				require.Equal(t, 9, usage.TotalTokens)
+				require.NotNil(t, info.ResponsesUsageInfo)
+				tools := info.ResponsesUsageInfo.BuiltInTools
+				for name, count := range map[string]int{"bing_web_search": 3, dto.BuildInToolWebSearchPreview: 0, dto.BuildInToolFileSearch: 1, dto.BuildInToolImageGeneration: 1} {
+					require.Contains(t, tools, name)
+					require.Equal(t, count, tools[name].CallCount, name)
+				}
+			})
+		}
+	}
+}
+
+func TestChatPartialUsageAndToolFallback(t *testing.T) {
+	for _, tc := range []struct {
+		usage  string
+		output int
+	}{
+		{`{"prompt_tokens":77}`, -1},
+		{`{"prompt_tokens":77,"completion_tokens":0,"total_tokens":77}`, 0},
+		{`{"prompt_tokens":77,"completion_tokens":11,"total_tokens":88}`, 11},
+	} {
+		body := `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"lookup","arguments":"{\"key\":\"hello\"}"}}]}}],"usage":` + tc.usage + "}"
+		c, _, resp, info := newResponsesChatTestContext(t, body, false)
+		info.OriginModelName = "gpt-6.2-astra"
+		info.UpstreamModelName = "deployment-id"
+		usage, err := OpenaiHandler(c, info, resp)
+		require.Nil(t, err)
+		require.Equal(t, 77, usage.PromptTokens)
+		require.Equal(t, tc.output < 0, info.UsageEvidence.EstimatedOutput)
+		if tc.output < 0 {
+			require.Positive(t, usage.CompletionTokens)
+		} else {
+			require.Equal(t, tc.output, usage.CompletionTokens)
+		}
+		require.Equal(t, 77+usage.CompletionTokens, usage.TotalTokens)
+	}
+}
+
+func TestAudioStreamTokenDetails(t *testing.T) {
+	orig := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = orig })
+	c, _, resp, info := newResponsesChatTestContext(t, "data: "+`{"type":"speech.audio.done","usage":{"input_tokens":8,"output_tokens":13,"total_tokens":21}}`+"\n\ndata: [DONE]\n\n", true)
+	usage := OpenaiTTSHandler(c, resp, info)
+	require.Equal(t, 8, usage.PromptTokensDetails.TextTokens)
+	require.Equal(t, 13, usage.CompletionTokenDetails.AudioTokens)
+	require.Equal(t, 21, usage.TotalTokens)
+}
+
+func TestGeminiToAzureURL(t *testing.T) {
+	_, _, _, info := newResponsesChatTestContext(t, "", true)
+	info.RelayFormat = types.RelayFormatGemini
+	info.ChannelType = constant.ChannelTypeAzure
+	info.ApiVersion = "test"
+	info.ChannelBaseUrl = "https://endpoint.example"
+	info.RequestURLPath = "/v1beta/models/gemini:streamGenerateContent?alt=sse"
+	got, err := (&Adaptor{}).GetRequestURL(info)
+	require.NoError(t, err)
+	require.Equal(t, "https://endpoint.example/openai/deployments/gpt-test/chat/completions?api-version=test", got)
+}
+
+func BenchmarkOpenAIChatSSEFrames(b *testing.B) {
+	timeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	b.Cleanup(func() { constant.StreamingTimeout = timeout })
+	body := strings.Repeat("data: "+`{"id":"chatcmpl-example","model":"gpt-6.2-astra","choices":[{"index":0,"delta":{"content":"hello world"}}],"custom":"preserve"}`+"\n\n", 128) + "data: " + `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":256,"total_tokens":266}}` + "\n\ndata: [DONE]\n\n"
+	b.ReportAllocs()
+	for b.Loop() {
+		c, _, resp, info := newResponsesChatTestContext(b, body, true)
+		info.RelayMode = relayconstant.RelayModeChatCompletions
+		usage, err := OaiStreamHandler(c, info, resp)
+		if err != nil || usage.TotalTokens != 266 {
+			b.Fatal("invalid SSE result")
+		}
 	}
 }

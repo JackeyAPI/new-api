@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
@@ -50,6 +50,8 @@ export function AuditLogViewer(props: {
   const [filters, setFilters] = useState<AuditFilters>({ p: 1, page_size: 20 })
   const defaultTokenScope = props.defaultTokenScope ?? 'all'
   const [tokenScope, setTokenScope] = useState<string>(defaultTokenScope)
+  const [typed, setTyped] = useState<Partial<AuditFilters>>({})
+  const [pending, setPending] = useState(false)
   const params = { ...filters }
   const canFilterChannel =
     user?.role === ROLE.SUPER_ADMIN &&
@@ -74,8 +76,8 @@ export function AuditLogViewer(props: {
     filters.start_timestamp > filters.end_timestamp
   const query = useQuery({
     queryKey: ['audit', userId, props.scope, user?.role, params],
-    queryFn: async () =>
-      requireServerSuccess(await getAuditLogs(props.scope, params)),
+    queryFn: async ({ signal }) =>
+      requireServerSuccess(await getAuditLogs(props.scope, params, signal)),
     enabled: canQuery && !invalidRange,
     retry: false,
   })
@@ -117,9 +119,30 @@ export function AuditLogViewer(props: {
     manualFiltering: true,
     manualPagination: true,
   })
+  const onChannelIdChange = props.onChannelIdChange
+  const applyTyped = useCallback(() => {
+    if (canFilterChannel && 'channel_id' in typed) {
+      onChannelIdChange?.(typed.channel_id)
+    }
+    setFilters((previous) => ({ ...previous, ...typed, p: 1 }))
+    setPending(false)
+    setTyped({})
+  }, [typed, canFilterChannel, onChannelIdChange])
+  useEffect(() => {
+    if (!pending) return
+    const timer = window.setTimeout(applyTyped, 300)
+    return () => window.clearTimeout(timer)
+  }, [pending, applyTyped])
   const update = (patch: Partial<AuditFilters>) => {
-    if (canFilterChannel && 'channel_id' in patch) {
-      props.onChannelIdChange?.(patch.channel_id)
+    if (
+      'username' in patch ||
+      'request_id' in patch ||
+      'token_ref' in patch ||
+      'channel_id' in patch
+    ) {
+      setTyped((previous) => ({ ...previous, ...patch }))
+      setPending(true)
+      return
     }
     setFilters((previous) => ({ ...previous, ...patch, p: 1 }))
   }
@@ -144,7 +167,7 @@ export function AuditLogViewer(props: {
           <div className='shrink-0 space-y-2'>
             <AuditLogFilterBar
               table={table}
-              filters={{ ...filters, channel_id: params.channel_id }}
+              filters={{ ...filters, channel_id: params.channel_id, ...typed }}
               canFilterChannel={canFilterChannel}
               onChange={update}
               scope={props.scope}
@@ -158,9 +181,12 @@ export function AuditLogViewer(props: {
               }}
               isFetching={query.isFetching}
               onSearch={() => {
-                if (!invalidRange && canQuery) void query.refetch()
+                if (pending) applyTyped()
+                else if (!invalidRange && canQuery) void query.refetch()
               }}
               onReset={() => {
+                setPending(false)
+                setTyped({})
                 if (canFilterChannel) props.onChannelIdChange?.(undefined)
                 setTokenScope(defaultTokenScope)
                 setFilters({ p: 1, page_size: filters.page_size })

@@ -88,6 +88,7 @@ export interface ApiResponse<T = unknown> {
 // ============================================================================
 
 export interface SystemStatus {
+  supplier_api_base_url?: string
   success?: boolean
   message?: string
   data?: {

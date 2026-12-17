@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,12 +28,14 @@ var (
 		clients: make(map[string]*http.Client),
 		aliases: make(map[string]string),
 	}
-	legacyProxyURLWarnings sync.Map
+	legacyProxyURLWarnings common.BoundedCache[string, struct{}]
 )
 
 type proxyHTTPClientCache struct {
 	mutex   sync.RWMutex
 	clients map[string]*http.Client
+	used    map[string]*atomic.Uint64
+	tick    atomic.Uint64
 	aliases map[string]string // rawProxyURL -> canonicalProxyURL
 }
 
@@ -214,10 +217,44 @@ func ValidateProxyURL(rawProxyURL string) error {
 	return err
 }
 
+const maxProxyClients = 128
+
+func (cache *proxyHTTPClientCache) touchLocked(key string) {
+	if cache.used == nil {
+		cache.used = make(map[string]*atomic.Uint64)
+	}
+	if cache.used[key] == nil {
+		cache.used[key] = new(atomic.Uint64)
+	}
+	cache.used[key].Store(cache.tick.Add(1))
+	if len(cache.clients) <= maxProxyClients {
+		return
+	}
+	var discard string
+	oldest := cache.tick.Load()
+	for k := range cache.clients {
+		var t uint64
+		if seen := cache.used[k]; seen != nil {
+			t = seen.Load()
+		}
+		if t < oldest {
+			discard = k
+			oldest = t
+		}
+	}
+	old := cache.clients[discard]
+	delete(cache.clients, discard)
+	delete(cache.used, discard)
+	// Only idle connections are closed. In-flight streams keep their transport.
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+}
 func (cache *proxyHTTPClientCache) store(fullKey string, client *http.Client) {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
 	cache.clients[fullKey] = client
+	cache.touchLocked(fullKey)
 }
 
 func (cache *proxyHTTPClientCache) resolveProxyKey(rawProxyURL string) string {
@@ -230,8 +267,11 @@ func (cache *proxyHTTPClientCache) resolveProxyKey(rawProxyURL string) string {
 func (cache *proxyHTTPClientCache) get(rawProxyURL string, policy HTTPTransportPolicy) (*http.Client, bool) {
 	cache.mutex.RLock()
 	defer cache.mutex.RUnlock()
-	proxyKey := cache.resolveProxyKey(rawProxyURL)
-	client, ok := cache.clients[clientCacheKey(proxyKey, policy)]
+	key := clientCacheKey(cache.resolveProxyKey(rawProxyURL), policy)
+	client, ok := cache.clients[key]
+	if seen := cache.used[key]; ok && seen != nil {
+		seen.Store(cache.tick.Add(1))
+	}
 	return client, ok
 }
 
@@ -247,12 +287,16 @@ func (cache *proxyHTTPClientCache) getOrCreate(
 	proxyKey := ""
 	if config != nil {
 		proxyKey = config.cacheKey
+		if len(cache.aliases) >= maxProxyClients*2 {
+			clear(cache.aliases)
+		}
 		cache.aliases[rawProxyURL] = proxyKey
 	} else if rawProxyURL != "" {
 		proxyKey = cache.resolveProxyKey(rawProxyURL)
 	}
 	fullKey := clientCacheKey(proxyKey, policy)
 	if client, ok := cache.clients[fullKey]; ok {
+		cache.touchLocked(fullKey)
 		return client, nil
 	}
 
@@ -261,6 +305,7 @@ func (cache *proxyHTTPClientCache) getOrCreate(
 		return nil, err
 	}
 	cache.clients[fullKey] = client
+	cache.touchLocked(fullKey)
 	return client, nil
 }
 
@@ -273,6 +318,7 @@ func (cache *proxyHTTPClientCache) removeProxy(proxyCacheKey string) []*http.Cli
 		if strings.HasPrefix(key, prefix) {
 			removed = append(removed, client)
 			delete(cache.clients, key)
+			delete(cache.used, key)
 		}
 	}
 	for alias, canonicalKey := range cache.aliases {
@@ -287,6 +333,7 @@ func (cache *proxyHTTPClientCache) reset() map[string]*http.Client {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
 	oldClients := cache.clients
+	cache.used = nil
 	cache.clients = make(map[string]*http.Client)
 	cache.aliases = make(map[string]string)
 	return oldClients

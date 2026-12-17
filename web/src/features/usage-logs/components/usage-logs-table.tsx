@@ -287,7 +287,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
           isCommon && logType != null ? (logTypeRowTint[logType] ?? '') : ''
         if (isCommon && isAdmin) {
           const other = parseLogOther(
-            ((row.original as Record<string, unknown>).other as string) ?? ''
+            ((row.original as Record<string, unknown>).other as string) ?? '',
+            row.original as object
           )
           if (other?.admin_info?.quota_saturation) {
             tintClass = quotaSaturationRowTint

@@ -195,3 +195,26 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedChannelSettingsReadOnly(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&Channel{}))
+	bad := "{"
+	ch := Channel{Name: "broken", Key: "test", Setting: &bad, OtherSettings: bad, OwnerUserID: 91, BaseURL: common.GetPointer("https://example.org")}
+	require.NoError(t, DB.Create(&ch).Error)
+	t.Cleanup(func() { DB.Unscoped().Delete(&ch) })
+	original := ch
+	done := make(chan struct{})
+	read := func() {
+		assert.Equal(t, ch.BaseURL, ch.GetSetting().OwnedBaseURL)
+		ch.GetOtherSettings()
+	}
+	go func() { defer close(done); read() }()
+	read()
+	<-done
+	var saved Channel
+	require.NoError(t, DB.First(&saved, ch.Id).Error)
+	for _, got := range []*Channel{&ch, &saved} {
+		assert.Equal(t, original.Setting, got.Setting)
+		assert.Equal(t, original.OtherSettings, got.OtherSettings)
+	}
+}

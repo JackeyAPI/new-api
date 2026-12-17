@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -93,6 +95,7 @@ func TestHTTPAttemptWithoutResponse(t *testing.T) {
 		interrupt interruptedTransport
 		want      string
 	}{
+		{"cancelled before send", nil, "not_sent"},
 		{"dial failed", func(trace *httptrace.ClientTrace) { trace.GetConn("local") }, "not_sent"},
 		{"partial write", func(trace *httptrace.ClientTrace) {
 			trace.GotConn(httptrace.GotConnInfo{})
@@ -105,6 +108,12 @@ func TestHTTPAttemptWithoutResponse(t *testing.T) {
 			client.Transport = tc.interrupt
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			if tc.interrupt == nil {
+				cancelled, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(cancelled)
+				client.Transport = interruptedTransport(func(*httptrace.ClientTrace) { t.Error("sent after cancellation") })
+			}
 			state := service.RequestPolicy(c)
 			state.BeginAttempt(&model.Channel{Id: 42, Type: constant.ChannelTypeAzure}, "default")
 			req, err := http.NewRequest(http.MethodPost, "https://upstream.test/", nil)
@@ -114,6 +123,72 @@ func TestHTTPAttemptWithoutResponse(t *testing.T) {
 			event := state.Events()[0]
 			assert.Equal(t, tc.want, event.UpstreamDispatched)
 			assert.Zero(t, event.UpstreamHTTPStatus)
+		})
+	}
+}
+
+func TestRelayClientDisconnect(t *testing.T) {
+	service.InitHttpClient()
+	for _, tc := range []struct {
+		name              string
+		headers, complete bool
+	}{
+		{"during headers", false, false},
+		{"draining usage", true, true},
+		{"body stalled", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/relay", nil)
+			release := make(chan struct{})
+			closed := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(closed)
+				if tc.headers {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				} else {
+					cancel()
+				}
+				select {
+				case <-release:
+					_, _ = io.WriteString(w, `{"usage":{"total_tokens":123}}`)
+				case <-r.Context().Done():
+				}
+			}))
+			defer upstream.Close()
+			releaseBody := sync.OnceFunc(func() { close(release) })
+			defer releaseBody()
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+			deadline, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			req, err := http.NewRequestWithContext(deadline, http.MethodPost, upstream.URL, nil)
+			require.NoError(t, err)
+			resp, err := doRequest(c, req, info)
+			if tc.headers {
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				cancel()
+				if tc.complete {
+					releaseBody()
+					body, err := io.ReadAll(resp.Body)
+					require.NoError(t, err)
+					require.Contains(t, string(body), "123")
+				} else {
+					_, err := io.ReadAll(resp.Body)
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.NoError(t, deadline.Err(), "must cancel before the independent upstream deadline")
+			select {
+			case <-closed:
+			case <-deadline.Done():
+				t.Fatal("upstream not released")
+			}
 		})
 	}
 }

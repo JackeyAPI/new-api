@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -102,28 +103,22 @@ var passthroughSkipHeaderNamesLower = map[string]struct{}{
 	"sec-websocket-extensions": {},
 }
 
-var headerPassthroughRegexCache sync.Map // map[string]*regexp.Regexp
+var headerPassthroughRegexCache common2.BoundedCache[string, *regexp.Regexp]
 
 func getHeaderPassthroughRegex(pattern string) (*regexp.Regexp, error) {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return nil, errors.New("empty regex pattern")
 	}
-	if v, ok := headerPassthroughRegexCache.Load(pattern); ok {
-		if re, ok := v.(*regexp.Regexp); ok {
-			return re, nil
-		}
-		headerPassthroughRegexCache.Delete(pattern)
+	if re, ok := headerPassthroughRegexCache.Load(pattern); ok {
+		return re, nil
 	}
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
 	actual, _ := headerPassthroughRegexCache.LoadOrStore(pattern, compiled)
-	if re, ok := actual.(*regexp.Regexp); ok {
-		return re, nil
-	}
-	return compiled, nil
+	return actual, nil
 }
 
 func IsHeaderPassthroughRuleKey(key string) bool {
@@ -548,6 +543,54 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+type relayResponseBody struct {
+	io.ReadCloser
+	stop   func() bool
+	cancel context.CancelFunc
+	once   sync.Once
+	err    error
+}
+
+func (body *relayResponseBody) Close() error {
+	body.once.Do(func() {
+		body.stop()
+		body.cancel()
+		body.err = body.ReadCloser.Close()
+	})
+	return body.err
+}
+
+// Apply client cancellation to the entire HTTP exchange, including form
+// uploads. Keep any stricter deadline set by the caller (e.g. task APIs).
+func doRelayHTTP(client *http.Client, req *http.Request, downstream context.Context) (*http.Response, error) {
+	if downstream.Done() == nil {
+		return client.Do(req)
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	var headersReceived atomic.Bool
+	stop := context.AfterFunc(downstream, func() {
+		// No response yet: abort immediately. Once headers are in, let the
+		// reader finish a short usage tail. A normal Close ends this wait.
+		if headersReceived.Load() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(service.UpstreamUsageGrace):
+			}
+		}
+		cancel()
+	})
+	resp, err := client.Do(req.WithContext(ctx))
+	if err != nil || resp == nil || resp.Body == nil {
+		stop()
+		cancel()
+		return resp, err
+	}
+	headersReceived.Store(true)
+	resp.Body = &relayResponseBody{ReadCloser: resp.Body, stop: stop, cancel: cancel}
+	return resp, nil
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
@@ -602,7 +645,15 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			}
 		},
 	}
-	resp, err := relayClient.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	downstream := c.Request.Context()
+	if err := downstream.Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		service.RequestPolicy(c).RecordUpstreamHTTP(nil, "not_sent")
+		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	resp, err := doRelayHTTP(&relayClient, req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), downstream)
 	dispatched := "unknown"
 	switch steps := progress.Load(); {
 	case steps&written != 0:
@@ -612,6 +663,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	service.RequestPolicy(c).RecordUpstreamHTTP(resp, dispatched)
 	if err != nil {
+		// Preserve the downstream cancellation without exposing the wrapped
+		// upstream URL or treating this as a channel fault.
+		if cause := downstream.Err(); cause != nil && errors.Is(err, context.Canceled) {
+			return nil, types.NewError(cause, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()

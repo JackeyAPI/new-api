@@ -1081,3 +1081,46 @@ func TestNovaResponseTextBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestAwsStreamHandlerRejectsBrokenEventStream(t *testing.T) {
+	for _, afterOutput := range []bool{false, true} {
+		client := newAwsTestClient(awsHTTPClientFunc(func(req *http.Request) (*http.Response, error) {
+			var b bytes.Buffer
+			if afterOutput {
+				for _, event := range []string{
+					`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","usage":{"input_tokens":15,"output_tokens":1}}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
+				} {
+					if err := writeAwsStreamEvent(&b, event); err != nil {
+						return nil, err
+					}
+				}
+			}
+			b.WriteString("malformed-event-stream")
+			return newAwsStreamResponse(req, io.NopCloser(&b)), nil
+		}))
+		rec := httptest.NewRecorder()
+		c := newAwsTestContext(rec, context.Background())
+		info := newAwsTestRelayInfo()
+		err, usage := awsStreamHandler(c, info, &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()})
+		require.NotContains(t, rec.Body.String(), "[DONE]")
+		if afterOutput {
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			require.Equal(t, 15, usage.PromptTokens)
+			require.True(t, info.StreamStatus.ResponseFailed())
+		} else {
+			require.NotNil(t, err)
+			require.Nil(t, usage)
+			require.False(t, c.Writer.Written())
+		}
+	}
+}
+func TestAwsStreamHandlerRejectsMismatchedRequest(t *testing.T) {
+	c := newAwsTestContext(httptest.NewRecorder(), context.Background())
+	require.NotPanics(t, func() {
+		err, usage := awsStreamHandler(c, newAwsTestRelayInfo(), &Adaptor{AwsReq: newAwsInvokeModelInput()})
+		require.NotNil(t, err)
+		require.Nil(t, usage)
+	})
+}

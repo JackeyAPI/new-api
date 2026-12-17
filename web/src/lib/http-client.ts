@@ -97,7 +97,30 @@ api.interceptors.response.use(
     const status = error?.response?.status
 
     if (status === 401) {
-      if (config && !config.skipAuthRefresh && !config.authRetry) {
+      if (config?.singleUseAuthorization) {
+        // A rejected proof alone does not revoke a live session. Never replay
+        // it or clear a newer session because an old request returned late.
+        const token = useAuthStore.getState().auth.accessToken
+        if (
+          token &&
+          config.headers?.Authorization === `Bearer ${token}` &&
+          [
+            'AUTH_TOKEN_EXPIRED',
+            'AUTH_SESSION_REVOKED',
+            'AUTH_USER_DISABLED',
+            'AUTH_USER_INVALID',
+          ].includes(error.response?.data?.code)
+        ) {
+          clearAuthentication(false)
+        }
+        if (!skipErrorHandler && !useAuthStore.getState().auth.user) {
+          handleServerError({
+            message: t('Session expired!'),
+            [safeServerErrorMessage]: true,
+            cause: error,
+          })
+        }
+      } else if (config && !config.skipAuthRefresh && !config.authRetry) {
         config.authRetry = true
         const outcome = await refreshAuthentication()
         if (outcome.kind === 'authenticated') {
@@ -156,8 +179,13 @@ api.interceptors.request.use(async (config) => {
   if (config.singleUseAuthorization || config.headers.has('X-Security-Proof')) {
     // Refresh before spending a proof/flow, never by replaying its request.
     config.skipAuthRefresh = true
+    config.singleUseAuthorization = true
+    const sid = useAuthStore.getState().auth.session?.sid
     try {
       const headers = await getFreshAuthHeaders()
+      if (sid && sid !== useAuthStore.getState().auth.session?.sid) {
+        throw new Error(t('Session expired!'))
+      }
       for (const [name, value] of Object.entries(headers)) {
         config.headers.set(name, value)
       }

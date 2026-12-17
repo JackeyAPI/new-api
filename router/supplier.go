@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const supplierHost = "supplier.jackey.ai"
+const supplierHost = common.SupplierAPIHost
 
 // WithSupplierAPI dispatches before Gin routing. Neither an unknown route nor
 // a failed supplier authorization can fall through to the dashboard or relay.

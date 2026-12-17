@@ -43,16 +43,14 @@ var paymentSetting = PaymentSetting{
 	EpaySignType: EpaySignTypeMD5,
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("payment_setting", &paymentSetting)
-}
+var loadPaymentSetting = config.RegisterSnapshot("payment_setting", &paymentSetting, nil)
 
 func GetPaymentSetting() *PaymentSetting {
-	return &paymentSetting
+	return loadPaymentSetting()
 }
 
 func IsPaymentComplianceConfirmed() bool {
+	paymentSetting := loadPaymentSetting()
 	return paymentSetting.ComplianceConfirmed &&
 		paymentSetting.ComplianceTermsVersion == CurrentComplianceTermsVersion
 }
@@ -61,6 +59,7 @@ func IsPaymentComplianceConfirmed() bool {
 // the saved ones. While RSA is active, both keys must parse; under MD5 only a
 // newly entered key is checked.
 func ValidateEpaySignOption(key, value string) error {
+	paymentSetting := loadPaymentSetting()
 	if key != EpaySignTypeOptionKey && key != EpayMerchantPrivateKeyOptionKey && key != EpayPlatformPublicKeyOptionKey {
 		return nil
 	}

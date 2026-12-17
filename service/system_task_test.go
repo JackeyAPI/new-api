@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -264,4 +266,37 @@ func TestSystemTaskClaimPassLimitsExecution(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed task was not dispatched")
 	}
+}
+
+func TestRenewTaskLeaseTransientErrorsAndLoss(t *testing.T) {
+	transient := errors.New("database busy")
+	for _, tc := range []struct {
+		name     string
+		results  []error
+		want     error
+		attempts int
+	}{
+		{"temporary", []error{transient, nil}, nil, 2},
+		{"lost", []error{model.ErrSystemTaskLockLost}, model.ErrSystemTaskLockLost, 1},
+		{"lost during retry", []error{transient, model.ErrSystemTaskLockLost}, model.ErrSystemTaskLockLost, 2},
+		{"persistent", []error{transient, transient, transient}, transient, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				count := 0
+				err := renewTaskLease(t.Context(), func(ctx context.Context) error {
+					count++
+					return tc.results[count-1]
+				})
+				assert.ErrorIs(t, err, tc.want)
+				assert.Equal(t, tc.attempts, count)
+			})
+		})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		err := renewTaskLease(t.Context(), func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() })
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), systemTaskLockTTL*2/3)
+	})
 }

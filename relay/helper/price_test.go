@@ -802,3 +802,38 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestLegacyAutoGroupRetryUpdatesReservation(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error { saved[key] = value; return nil }))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"quota_setting.enable_free_model_pre_consume": "false", "quota_setting.pre_consume_multiplier": "1"}))
+	groups, prices, ratios := ratio_setting.GroupRatio2JSONString(), ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groups))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"free":0,"higher":2}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"r16-fixed":0.01}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"r16-legacy":2,"r16-free":0}`))
+	for name, want := range map[string]int{"r16-fixed": 10000, "r16-legacy": 400, "r16-free": 0} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Set("auto_group", "free")
+			info := &relaycommon.RelayInfo{OriginModelName: name, UsingGroup: "auto"}
+			_, err := ModelPriceHelper(c, info, 100, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			require.True(t, info.PriceData.FreeModel)
+			billing := &priceTestReservation{}
+			info.Billing = billing
+			c.Set("auto_group", "higher")
+			info.PriceData.GroupRatioInfo = HandleGroupRatio(c, info)
+			require.Nil(t, service.PrepareTieredBillingForSelectedGroup(c, info))
+			require.Equal(t, want, billing.held)
+			require.Equal(t, want, info.PriceData.QuotaToPreConsume)
+			require.Equal(t, want == 0, info.PriceData.FreeModel)
+		})
+	}
+}

@@ -33,12 +33,10 @@ var monitorSetting = MonitorSetting{
 	ChannelTestConcurrency: DefaultChannelTestConcurrency,
 }
 
-func init() {
-	// 注册到全局配置管理器
-	config.GlobalConfig.Register("monitor_setting", &monitorSetting)
-}
+var loadMonitorSetting = config.RegisterSnapshot("monitor_setting", &monitorSetting, nil)
 
 func GetMonitorSetting() *MonitorSetting {
+	monitorSetting := *loadMonitorSetting()
 	if os.Getenv("CHANNEL_TEST_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_TEST_FREQUENCY"))
 		if err == nil && frequency > 0 {

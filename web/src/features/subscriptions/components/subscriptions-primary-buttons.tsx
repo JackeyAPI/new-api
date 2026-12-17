@@ -20,12 +20,14 @@ import { Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { useIsRoot } from '@/hooks/use-admin'
 
 import { useSubscriptions } from './subscriptions-provider'
 
 export function SubscriptionsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, complianceConfirmed } = useSubscriptions()
+  if (!useIsRoot()) return null
   return (
     <div className='flex gap-2'>
       <Button

@@ -155,10 +155,8 @@ var channelAffinitySetting = ChannelAffinitySetting{
 	},
 }
 
-func init() {
-	config.GlobalConfig.Register("channel_affinity_setting", &channelAffinitySetting)
-}
+var loadChannelAffinitySetting = config.RegisterSnapshot("channel_affinity_setting", &channelAffinitySetting, nil)
 
 func GetChannelAffinitySetting() *ChannelAffinitySetting {
-	return &channelAffinitySetting
+	return loadChannelAffinitySetting()
 }

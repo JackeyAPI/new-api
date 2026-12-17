@@ -17,12 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient } from '@tanstack/react-query'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
 import {
   applyAuthRotation,
   bootstrapAuthentication,
+  refreshAuthentication,
   clearAuthenticatedClientState,
   createRefreshRunner,
   isAuthBundle,
@@ -323,4 +324,16 @@ describe('authentication session coordination', () => {
       undefined
     )
   })
+})
+
+test('an asynchronous Web Locks denial does not strand bootstrap in checking', async () => {
+  const request = vi.fn().mockRejectedValue(new Error('denied'))
+  vi.stubGlobal('navigator', { locks: { request } })
+  try {
+    useAuthStore.getState().auth.setBootstrapState('checking')
+    expect((await refreshAuthentication()).kind).toBe('transient_error')
+    expect(useAuthStore.getState().auth.bootstrapState).toBe('idle')
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

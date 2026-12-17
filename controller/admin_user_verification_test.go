@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -453,4 +454,94 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		require.NoError(t, model.DB.Model(&model.AuthFlow{}).Count(&flows).Error)
 		assert.Zero(t, flows)
 	})
+}
+
+func TestBillingAdminActionsDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			if dialect != "sqlite" && os.Getenv("TEST_"+strings.ToUpper(dialect)+"_DSN") == "" {
+				t.Skip("no isolated database")
+			}
+			t.Setenv("TEST_SECURITY_DIALECT", dialect)
+			actor, identity, target := setupAdminUserTest(t)
+			confirmPaymentComplianceForTest(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.TopUp{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionOrder{}))
+			require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+			payment := &model.TopUp{UserId: target.Id, Amount: 37, Money: 1.2, TradeNo: "test-order", PaymentProvider: model.PaymentProviderCreem, Status: common.TopUpStatusPending}
+			require.NoError(t, model.DB.Create(payment).Error)
+			original := target.Quota
+			const path = "/api/user/topup/complete"
+			const body = `{"trade_no":"test-order"}`
+			for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+				resp := adminUserRequest(http.MethodPost, path, body, "", identity, role, nil, AdminCompleteTopUp)
+				require.Equal(t, http.StatusForbidden, resp.Code, resp.Body.String())
+			}
+			proofFor := func(payload string) string {
+				return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: "admin.billing.mutate", Context: []byte(payload)}, service.VerificationMethodPassword)
+			}
+			complete := func(payload, proof string) *httptest.ResponseRecorder {
+				return adminUserRequest(http.MethodPost, path, payload, proof, identity, common.RoleRootUser, nil, AdminCompleteTopUp)
+			}
+			const action = `{"action":"complete_topup","trade_no":"test-order"}`
+			require.Equal(t, http.StatusForbidden, complete(`{"trade_no":"other"}`, proofFor(action)).Code)
+			proof := proofFor(action)
+			resp := complete(body, proof)
+			require.Contains(t, resp.Body.String(), `"success":true`)
+			require.Equal(t, http.StatusForbidden, complete(body, proof).Code)
+			require.Contains(t, complete(body, proofFor(action)).Body.String(), `"success":true`)
+			require.NoError(t, model.DB.First(target, target.Id).Error)
+			require.Equal(t, original+37, target.Quota)
+			self := &model.TopUp{UserId: actor.Id, Amount: 5, Money: 1, TradeNo: "self", PaymentProvider: model.PaymentProviderCreem, Status: common.TopUpStatusPending}
+			require.NoError(t, model.DB.Create(self).Error)
+			require.Equal(t, http.StatusForbidden, complete(`{"trade_no":"self"}`, proofFor(`{"action":"complete_topup","trade_no":"self"}`)).Code)
+			require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo("self").Status)
+
+			plan := &model.SubscriptionPlan{Title: "R16", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 100}
+			require.NoError(t, model.DB.Create(plan).Error)
+			bind := func(id int, proof string) *httptest.ResponseRecorder {
+				return adminUserRequest(http.MethodPost, "/api/subscription/admin/bind", fmt.Sprintf(`{"user_id":%d,"plan_id":%d}`, id, plan.Id), proof, identity, common.RoleRootUser, nil, AdminBindSubscription)
+			}
+			bindAction := func(id int) string { return fmt.Sprintf(`{"action":"bind","user_id":%d,"plan_id":%d}`, id, plan.Id) }
+			require.Equal(t, http.StatusForbidden, bind(target.Id, "").Code)
+			require.Equal(t, http.StatusForbidden, bind(actor.Id, proofFor(bindAction(actor.Id))).Code)
+			require.Equal(t, http.StatusForbidden, bind(actor.Id, proofFor(bindAction(target.Id))).Code)
+			resp = bind(target.Id, proofFor(bindAction(target.Id)))
+			require.Contains(t, resp.Body.String(), `"success":true`)
+			var sub model.UserSubscription
+			require.NoError(t, model.DB.Where("user_id=?", target.Id).First(&sub).Error)
+			require.NoError(t, model.DB.Model(&sub).Update("amount_used", 25).Error)
+			params := gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}
+			reset := func(advance bool, proof string) *httptest.ResponseRecorder {
+				return adminUserRequest(http.MethodPost, "/api/subscription/admin/users/:id/subscriptions/reset", fmt.Sprintf(`{"plan_id":%d,"advance_reset_time":%t}`, plan.Id, advance), proof, identity, common.RoleRootUser, params, AdminResetUserSubscriptionsByPlan)
+			}
+			resetAction := fmt.Sprintf(`{"action":"reset_user","plan_id":%d,"user_id":%d,"advance_reset_time":false}`, plan.Id, target.Id)
+			require.Equal(t, http.StatusForbidden, reset(true, proofFor(resetAction)).Code)
+			require.Contains(t, reset(false, proofFor(resetAction)).Body.String(), `"success":true`)
+			require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+			require.Zero(t, sub.AmountUsed)
+			// A batch reset containing the operator must roll back all members.
+			require.NoError(t, model.DB.Model(&sub).Update("amount_used", 25).Error)
+			ownSub := model.UserSubscription{UserId: actor.Id, PlanId: plan.Id, Status: "active", EndTime: common.GetTimestamp() + 3600}
+			require.NoError(t, model.DB.Create(&ownSub).Error)
+			admin := model.BillingAdmin(identity)
+			_, err := admin.AdminResetPlanSubscriptions(plan.Id, false)
+			require.ErrorIs(t, err, model.ErrBillingAdminForbidden)
+			require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+			require.EqualValues(t, 25, sub.AmountUsed)
+			_, err = admin.AdminInvalidateUserSubscription(ownSub.Id)
+			require.ErrorIs(t, err, model.ErrBillingAdminForbidden)
+			_, err = admin.AdminDeleteUserSubscription(ownSub.Id)
+			require.ErrorIs(t, err, model.ErrBillingAdminForbidden)
+			require.NoError(t, model.DB.Model(target).Update("role", common.RoleRootUser).Error)
+			_, err = admin.AdminDeleteUserSubscription(sub.Id)
+			require.ErrorIs(t, err, model.ErrBillingAdminForbidden)
+			require.NoError(t, model.DB.Model(target).Update("role", common.RoleChannelAdminUser).Error)
+			resp = adminUserRequest(http.MethodGet, "/api/subscription/admin/users/:id/subscriptions", "", "", identity, common.RoleAdminUser, params, AdminListUserSubscriptions)
+			require.Equal(t, http.StatusForbidden, resp.Code)
+			testEpaySettlement(t, target, plan)
+			require.NoError(t, model.DB.Model(actor).Update("role", common.RoleAdminUser).Error)
+			_, err = admin.AdminDeleteUserSubscription(sub.Id)
+			require.ErrorIs(t, err, model.ErrBillingAdminForbidden)
+		})
+	}
 }

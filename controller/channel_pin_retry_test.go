@@ -55,17 +55,20 @@ func TestRelaySameChannel429(t *testing.T) {
 	})
 	common.BatchUpdateEnabled, common.LogConsumeEnabled = false, true
 	constant.StreamingTimeout, common.QuotaPerUnit = 30, 500000
-	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429,502-503"))
 	for _, tc := range []struct {
 		name, mode, body                      string
 		budget, failures, wantCalls           int
 		disabled, wantFallback                bool
+		sseError                              int
 		retryAfter                            string
 		changeBeforeRetry                     map[string]any
 		quotaCode, quotaType, secondLong      bool
 		sameHost, sameKey, otherGroup, cached bool
 	}{
 		{name: "strict Responses recovers", mode: "strict", body: responses, budget: 1, failures: 1, wantCalls: 2},
+		{name: "SSE 429 then JSON Chat", mode: "prefer", body: chat, budget: 1, failures: 1, wantCalls: 2, sseError: 429},
+		{name: "SSE 503 then backup JSON Chat", mode: "off", body: chat, budget: 1, failures: 1, wantCalls: 2, sseError: 503, wantFallback: true},
 		{name: "Chat with no binding recovers", mode: "prefer", body: chat, budget: 1, failures: 1, wantCalls: 2},
 		{name: "second 429 exhausts budget", mode: "prefer", body: responses, budget: 1, failures: 2, wantCalls: 2},
 		{name: "strict only retries once", mode: "strict", body: responses, budget: 2, failures: 2, wantCalls: 2},
@@ -134,6 +137,12 @@ func TestRelaySameChannel429(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				if attempt <= tc.failures {
+					if tc.sseError != 0 {
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.WriteHeader(tc.sseError)
+						_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"busy\"}}\n\n")
+						return
+					}
 					if tc.changeBeforeRetry != nil {
 						assert.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "A").Updates(tc.changeBeforeRetry).Error)
 					}
@@ -235,7 +244,7 @@ func TestRelaySameChannel429(t *testing.T) {
 					assert.JSONEq(t, reply, resp.Body.String())
 				}
 				require.Len(t, logs, 1)
-				if !tc.disabled {
+				if !tc.disabled && tc.sseError < 500 {
 					if tc.wantFallback {
 						assert.Contains(t, logs[0].Other, service.RetryAlternateChannel429)
 					}

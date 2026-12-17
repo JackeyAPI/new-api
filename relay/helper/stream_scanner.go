@@ -33,6 +33,7 @@ const (
 	// WriteTimeout) could hang the handler forever. StreamWriteBudget adds the
 	// time a client reading at streamMinClientRate needs for the data.
 	streamWriteTimeout  = 30 * time.Second
+	streamMaxWriteDebt  = 60 * time.Second
 	streamMinClientRate = 8 << 10 // bytes per second
 )
 
@@ -90,7 +91,12 @@ func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 	if b.drainBy.Before(now) {
 		b.drainBy = now
 	}
+	// A burst must not grant an unresponsive client minutes of future debt.
+	n = min(max(n, 0), int(streamMaxWriteDebt/time.Second)*streamMinClientRate)
 	b.drainBy = b.drainBy.Add(time.Duration(n) * time.Second / streamMinClientRate)
+	if maxDrain := now.Add(streamMaxWriteDebt); b.drainBy.After(maxDrain) {
+		b.drainBy = maxDrain
+	}
 	return b.drainBy.Add(streamWriteTimeout)
 }
 
@@ -178,12 +184,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				_ = resp.Body.Close()
 			}
 
+			wg.Wait()
 			ticker.Stop()
 			if pingTicker != nil {
 				pingTicker.Stop()
 			}
-
-			wg.Wait()
 		})
 	}
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.

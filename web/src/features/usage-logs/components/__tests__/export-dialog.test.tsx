@@ -373,3 +373,15 @@ it('treats a stream that ends without the success line as a failed export', asyn
   )
   expect(createObjectURL).not.toHaveBeenCalled()
 })
+
+it('refuses a successful trailer when it disagrees with the actual rows', async () => {
+  const error = vi.spyOn(toast, 'error')
+  mockExportResponse([{ success: true, data: { count: 7 } }])
+  renderExport({ role: ROLE.SUPER_ADMIN, search: recentRange() })
+  await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+  await userEvent.click(
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+  )
+  await waitFor(() => expect(error).toHaveBeenCalled())
+  expect(createObjectURL).not.toHaveBeenCalled()
+})

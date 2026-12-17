@@ -15,10 +15,8 @@ var defaultGrokSettings = GrokSettings{
 
 var grokSettings = defaultGrokSettings
 
-func init() {
-	config.GlobalConfig.Register("grok", &grokSettings)
-}
+var loadGrokSettings = config.RegisterSnapshot("grok", &grokSettings, nil)
 
 func GetGrokSettings() *GrokSettings {
-	return &grokSettings
+	return loadGrokSettings()
 }

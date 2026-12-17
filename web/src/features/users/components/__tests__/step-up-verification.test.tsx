@@ -176,6 +176,9 @@ it('a site administrator cannot select the channel administrator role', async ()
   expect(
     screen.queryByRole('option', { name: 'Channel Admin' })
   ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('option', { name: 'Admin' })
+  ).not.toBeInTheDocument()
 })
 
 it.each([
@@ -479,4 +482,19 @@ it('does not expose supplier grants to a regular administrator', () => {
     screen.queryByRole('button', { name: 'Open menu' })
   ).not.toBeInTheDocument()
   expect(read).not.toHaveBeenCalled()
+})
+
+it('a regular administrator cannot edit or disable a peer administrator', () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: ROLE.ADMIN })
+  renderInProvider(
+    <DataTableRowActions
+      row={{ original: { ...target, role: ROLE.ADMIN } } as Row<User>}
+    />
+  )
+  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Open menu' })
+  ).not.toBeInTheDocument()
 })

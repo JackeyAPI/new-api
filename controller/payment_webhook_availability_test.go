@@ -15,6 +15,7 @@ import (
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -435,6 +436,7 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	originalPlatformPublicKey := paymentSetting.EpayPlatformPublicKey
 	t.Cleanup(func() {
 		common.OptionMap = originalOptionMap
+		paymentSetting := operation_setting.GetPaymentSetting()
 		paymentSetting.EpaySignType = originalSignType
 		paymentSetting.EpayMerchantPrivateKey = originalMerchantPrivateKey
 		paymentSetting.EpayPlatformPublicKey = originalPlatformPublicKey
@@ -483,6 +485,7 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 		require.Error(t, err, step.name)
 		assert.Equal(t, step.wantError, err.Error(), step.name)
 	}
+	paymentSetting = operation_setting.GetPaymentSetting()
 	assert.Equal(t, operation_setting.EpaySignTypeMD5, paymentSetting.EpaySignType)
 	assert.Equal(t, merchantPrivateKey, paymentSetting.EpayMerchantPrivateKey)
 	assert.Equal(t, platformPublicKey, paymentSetting.EpayPlatformPublicKey)
@@ -505,4 +508,86 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	assert.Equal(t, operation_setting.EpaySignTypeMD5, returned[signTypeKey])
 	assert.Equal(t, platformPublicKey, returned[publicKeyKey])
 	assert.NotContains(t, returned, privateKeyKey)
+}
+
+func testEpaySettlement(t *testing.T, target *model.User, plan *model.SubscriptionPlan) {
+	t.Helper()
+	db := model.DB
+	setupEpayCallbackTest(t)
+	model.DB = db
+	payment := operation_setting.GetPaymentSetting()
+	payment.EpaySignType = operation_setting.EpaySignTypeMD5
+	operation_setting.EpayKey = "epay-test"
+	require.True(t, isEpayWebhookEnabled())
+	wallet := &model.TopUp{TradeNo: "wallet", Amount: 1, Money: 10.123, PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, UserId: target.Id}
+	order := &model.SubscriptionOrder{TradeNo: "subscription", PlanId: plan.Id, Money: 10.123, PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, UserId: target.Id}
+	require.NoError(t, db.Create(wallet).Error)
+	require.NoError(t, db.Create(order).Error)
+	before := target.Quota
+	callback := func(h gin.HandlerFunc, order, money string) *httptest.ResponseRecorder {
+		params, err := GetEpayClient().SignParams(map[string]string{
+			"type": "alipay", "money": money, "name": "item", "out_trade_no": order, "trade_status": epay.StatusTradeSuccess,
+		})
+		require.NoError(t, err)
+		values := url.Values{}
+		for k, v := range params {
+			values.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/callback?"+values.Encode(), nil)
+		h(c)
+		return rec
+	}
+	payment.ComplianceConfirmed = false
+	require.Equal(t, "fail", callback(SubscriptionEpayNotify, order.TradeNo, "10.12").Body.String())
+	require.Equal(t, paymentReturnPath("/wallet?pay=fail"), callback(SubscriptionEpayReturn, order.TradeNo, "10.12").Header().Get("Location"))
+	require.Equal(t, "fail", callback(EpayNotify, wallet.TradeNo, "10.12").Body.String())
+	payment.ComplianceConfirmed = true
+	for _, amount := range []string{"0.01", "10.119", "10.13", "1e1"} {
+		require.Equal(t, "fail", callback(EpayNotify, wallet.TradeNo, amount).Body.String())
+		require.Equal(t, "fail", callback(SubscriptionEpayNotify, order.TradeNo, amount).Body.String())
+		require.Equal(t, paymentReturnPath("/wallet?pay=fail"), callback(SubscriptionEpayReturn, order.TradeNo, amount).Header().Get("Location"))
+	}
+	require.NoError(t, db.First(target, target.Id).Error)
+	require.Equal(t, before, target.Quota)
+	require.Equal(t, common.TopUpStatusPending, model.GetTopUpByTradeNo(wallet.TradeNo).Status)
+	require.NoError(t, db.First(order, order.Id).Error)
+	require.Equal(t, common.TopUpStatusPending, order.Status)
+	for range 2 {
+		require.Equal(t, "success", callback(EpayNotify, wallet.TradeNo, "10.12").Body.String())
+		require.Equal(t, "success", callback(SubscriptionEpayNotify, order.TradeNo, "10.12").Body.String())
+		require.Equal(t, paymentReturnPath("/wallet?pay=success"), callback(SubscriptionEpayReturn, order.TradeNo, "10.12").Header().Get("Location"))
+	}
+	require.NoError(t, db.First(target, target.Id).Error)
+	require.Equal(t, before+int(common.QuotaPerUnit), target.Quota)
+	var n int64
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", target.Id).Count(&n).Error)
+	require.EqualValues(t, 2, n) // one manual grant, one paid order
+}
+
+func TestWaffoPancakeNoTestPaymentAndNoQueryCredentials(t *testing.T) {
+	db := model.DB
+	t.Cleanup(func() { model.DB = db })
+	model.DB = nil // test-mode deliveries must not look up an order
+	for _, tc := range [][2]string{{"test", "test"}, {"prod", "test"}, {"test", "prod"}, {"prod", ""}} {
+		for _, order := range []string{"WAFFO_PANCAKE_SUB-test", "WAFFO_PANCAKE-test"} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/webhook", nil)
+			event := &service.WaffoPancakeWebhookEvent{EventType: "order.completed", Mode: tc[1]}
+			event.Data.OrderMerchantExternalID = order
+			handleVerifiedWaffoPancakeWebhook(c, tc[0], event, nil)
+			require.Equal(t, "OK", rec.Body.String())
+		}
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(method, "/catalog?private_key=do-not-log", strings.NewReader("{}"))
+		c.Request.Header.Set("Content-Type", gin.MIMEJSON)
+		ListWaffoPancakeCatalog(c)
+		require.Contains(t, rec.Body.String(), `"success":false`)
+		require.NotContains(t, rec.Body.String(), "do-not-log")
+	}
 }

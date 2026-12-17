@@ -56,6 +56,10 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
-	service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage.(*dto.RealtimeUsage), nil)
+	totals, ok := usage.(*dto.RealtimeUsage)
+	if !ok || totals == nil {
+		return types.NewError(fmt.Errorf("missing realtime usage"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+	}
+	service.PostWssConsumeQuota(c, info, info.GetBillingModelName(), totals, nil)
 	return nil
 }

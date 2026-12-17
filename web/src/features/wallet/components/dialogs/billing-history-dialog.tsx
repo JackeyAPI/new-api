@@ -44,9 +44,14 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  SecureVerificationDialog,
+  useSecureVerification,
+} from '@/features/auth/secure-verification'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatCurrencyFromUSD } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
 
 import { useBillingHistory } from '../../hooks/use-billing-history'
 import {
@@ -74,23 +79,33 @@ export function BillingHistoryDialog({
     loading,
     completing,
     isAdmin,
+    isRoot,
     handlePageChange,
     handlePageSizeChange,
     handleSearch,
     handleCompleteOrder,
   } = useBillingHistory()
 
+  const verification = useSecureVerification()
   const [confirmTradeNo, setConfirmTradeNo] = useState<string | null>(null)
   const { copyToClipboard, copiedText } = useCopyToClipboard({ notify: false })
 
   const totalPages = Math.ceil(total / pageSize)
 
   const handleConfirmComplete = async () => {
-    if (confirmTradeNo) {
-      const success = await handleCompleteOrder(confirmTradeNo)
-      if (success) {
-        setConfirmTradeNo(null)
-      }
+    if (!confirmTradeNo || !isRoot) return
+    const tradeNo = confirmTradeNo.trim()
+    setConfirmTradeNo(null)
+    try {
+      const proof = await verification.requestVerification({
+        scope: 'admin.billing.mutate',
+        context: { action: 'complete_topup', trade_no: tradeNo },
+        title: t('Complete Order'),
+        description: tradeNo,
+      })
+      if (proof) await handleCompleteOrder(tradeNo, proof.proof_token)
+    } catch (error) {
+      handleServerError(error)
     }
   }
 
@@ -266,7 +281,7 @@ export function BillingHistoryDialog({
                       </div>
 
                       {/* Admin Actions */}
-                      {isAdmin && record.status === 'pending' && (
+                      {isRoot && record.status === 'pending' && (
                         <div className='mt-4 flex justify-end'>
                           <Button
                             size='sm'
@@ -349,6 +364,7 @@ export function BillingHistoryDialog({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <SecureVerificationDialog {...verification.dialogProps} />
     </>
   )
 }

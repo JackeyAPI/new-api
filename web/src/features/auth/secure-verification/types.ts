@@ -40,6 +40,7 @@ export type SecurityProofScope =
   | 'account.password.set'
   | 'account.password.change'
   | 'account.delete'
+  | 'admin.billing.mutate'
   | 'admin.supplier_grant.update'
   | 'admin.channel_automation.clear'
   | 'admin.user.create'
@@ -54,6 +55,20 @@ export type SecurityProofScope =
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
+  | {
+      scope: 'admin.billing.mutate'
+      context:
+        | { action: 'complete_topup'; trade_no: string }
+        | { action: 'bind'; user_id: number; plan_id: number }
+        | {
+            action: 'reset_user'
+            user_id: number
+            plan_id: number
+            advance_reset_time: boolean
+          }
+        | { action: 'reset_plan'; plan_id: number; advance_reset_time: boolean }
+        | { action: 'invalidate' | 'delete'; subscription_id: number }
+    }
   | { scope: 'admin.supplier_grant.update'; context: SupplierGrant }
   | {
       scope: 'admin.channel_automation.clear'
@@ -106,6 +121,7 @@ export type VerificationOperation =
         | 'access_token.update'
         | 'access_token.revoke'
         | `admin.user.${string}`
+        | 'admin.billing.mutate'
         | 'admin.supplier_grant.update'
         | 'admin.channel_automation.clear'
       >

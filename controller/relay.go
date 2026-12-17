@@ -205,7 +205,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
+	clientStream := relayInfo.IsStream
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		if newAPIError != nil && c.Request.Context().Err() != nil {
+			break
+		}
+		// A prior attempt may have detected SSE on the upstream response.
+		relayInfo.IsStream = clientStream
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0

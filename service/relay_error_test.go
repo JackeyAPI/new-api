@@ -416,3 +416,14 @@ func TestDefaultOpenAI429Candidate(t *testing.T) {
 		require.False(t, p.independentChannel(candidate))
 	}
 }
+
+func TestCancelledRelayCannotRetry(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx, cancel := context.WithCancel(context.Background())
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+	cancel()
+	for _, status := range []int{429, 502, 503} {
+		e := types.NewOpenAIError(errors.New("busy"), types.ErrorCodeBadResponseStatusCode, status)
+		require.Equal(t, "stop", DecideRelayRetry(c, e, 2).Action)
+	}
+}
