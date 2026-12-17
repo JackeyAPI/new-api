@@ -201,13 +201,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
-	usage := accumulator.Finish()
-	if accumulator.Truncated() {
+	usage := accumulator.FinishWithTruncation(func() {
 		// The SSE transport is committed. Never append a success event or
 		// replay this request merely because a terminal event was missing.
 		_ = helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"},
 			`{"type":"error","code":"upstream_stream_truncated","message":"Upstream response stream was interrupted"}`)
-	}
+	})
 	if outcome := info.StreamStatus.OutcomeSnapshot(); outcome.Response == relaycommon.ResponseOutcomeFailed {
 		logger.LogWarn(c, "responses_stream_failed channel_id=%d upstream_http_status=%d end_reason=%q error_code=%q error_type=%q upstream_request_id=%q response_id=%q",
 			info.GetChannelID(), resp.StatusCode, outcome.EndReason, relaycommon.StreamDiagnosticToken(outcome.ErrorCode),

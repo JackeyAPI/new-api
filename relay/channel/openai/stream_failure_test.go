@@ -278,6 +278,18 @@ func TestNonStreamEmptyFailurePreservesPartialAndUsage(t *testing.T) {
 	}
 }
 
+// Observe the point at which the gateway has obtained the fallback
+// tokenizer and starts reconstructing the prompt.
+type checkedRecount struct {
+	dto.Request
+	check func()
+}
+
+func (r checkedRecount) GetTokenCountMeta() *types.TokenCountMeta {
+	r.check()
+	return &types.TokenCountMeta{CombineText: "hello"}
+}
+
 func TestOpenAIStreamMissingTerminalReconciliation(t *testing.T) {
 	configureStreamTestTimeout(t)
 	const (
@@ -296,6 +308,33 @@ func TestOpenAIStreamMissingTerminalReconciliation(t *testing.T) {
 		{"native Chat", OaiStreamHandler, role, chat},
 		{"Responses via Chat", OaiChatToResponsesStreamHandler, role, chat},
 	} {
+		t.Run(tc.name+"/notify before recount", func(t *testing.T) {
+			c, rec, resp, info := newResponsesChatTestContext(t, tc.start+tc.text, true)
+			info.RelayMode = relayconstant.RelayModeChatCompletions
+			info.OriginModelName = "gpt-6.2-astra"
+			info.SetEstimatePromptTokens(71)
+			checks := 0
+			info.Request = checkedRecount{Request: &dto.OpenAIResponsesRequest{}, check: func() {
+				checks++
+				assert.Contains(t, rec.Body.String(), "upstream_stream_truncated")
+				assert.True(t, rec.Flushed)
+			}}
+			info.PlanInputRecount(5, 71, 71, true)
+			usage, err := tc.handler(c, info, resp)
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			assert.Equal(t, 1, checks)
+			assert.True(t, info.PromptRecounted())
+			assert.Equal(t, 1, usage.PromptTokens)
+			if tc.name == "Responses via Chat" {
+				// The converter emits both the error and the failed terminal.
+				assert.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.failed"))
+				assert.Equal(t, 1, strings.Count(rec.Body.String(), "event: error"))
+			} else {
+				assert.Equal(t, 1, strings.Count(rec.Body.String(), `"code":"upstream_stream_truncated"`))
+			}
+			assert.NotContains(t, rec.Body.String(), "[DONE]")
+		})
 		for _, stream := range []struct {
 			name, body, reason, source string
 			frames, prompt             int

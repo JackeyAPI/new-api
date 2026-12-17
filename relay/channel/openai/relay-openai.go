@@ -233,6 +233,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	truncated, allowEstimate := progress.Finish(info, true, containStreamUsage)
 	if truncated {
 		failure = streamFailure(info)
+		// Notify before a burst of interrupted requests can queue for recount.
+		writeChatStreamFailure(c, info, failure)
 	}
 	// Do not invent prompt usage for a stream containing only an error.
 	// Text, reasoning and tool output already delivered remain billable.
@@ -252,7 +254,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if failure != nil {
-		writeChatStreamFailure(c, info, failure)
+		if !truncated {
+			writeChatStreamFailure(c, info, failure)
+		}
 		return usage, nil
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {

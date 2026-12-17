@@ -209,6 +209,13 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 func (a *ResponsesUsageAccumulator) Truncated() bool { return a.truncated }
 
 func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
+	return a.FinishWithTruncation(nil)
+}
+
+// FinishWithTruncation lets an already committed stream report its protocol
+// error before waiting for missing-input tokenization. Settlement is still
+// synchronous and calling Finish again never emits a second error.
+func (a *ResponsesUsageAccumulator) FinishWithTruncation(notify func()) *dto.Usage {
 	if a.finished {
 		return a.usage
 	}
@@ -228,6 +235,9 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	a.progress.Output = a.progress.Output || a.outputText.Len() != 0
 	var allowEstimate bool
 	a.truncated, allowEstimate = a.progress.Finish(a.info, false, ValidUsage(a.usage))
+	if a.truncated && notify != nil {
+		notify()
+	}
 	billsPrompt := a.usage.CompletionTokens != 0 || allowEstimate
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.FallbackPromptTokens()
