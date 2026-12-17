@@ -72,6 +72,7 @@
     "All public hosts that pass security checks": "Tous les hôtes publics qui passent les contrôles de sécurité",
     "Allowed upstream hosts": "Hôtes amont autorisés",
     "Authorized groups": "Groupes autorisés",
+    "Channel #{{id}} cannot be enabled without an API key.": "Impossible d’activer le canal n°{{id}} sans clé API.",
     "Channel #{{id}} will keep its current weight and status.": "Le canal n°{{id}} conservera son poids et son état.",
     "Draft": "Brouillon",
     "Needs review": "À vérifier",

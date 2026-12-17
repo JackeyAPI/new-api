@@ -72,6 +72,7 @@
     "All public hosts that pass security checks": "Tất cả máy chủ công cộng vượt qua kiểm tra bảo mật",
     "Allowed upstream hosts": "Máy chủ đầu nguồn được phép",
     "Authorized groups": "Nhóm được cấp phép",
+    "Channel #{{id}} cannot be enabled without an API key.": "Không thể bật kênh #{{id}} khi chưa có khóa API.",
     "Channel #{{id}} will keep its current weight and status.": "Kênh #{{id}} sẽ giữ nguyên trọng số và trạng thái.",
     "Draft": "Bản nháp",
     "Needs review": "Cần xem xét",

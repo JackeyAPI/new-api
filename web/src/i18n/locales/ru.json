@@ -72,6 +72,7 @@
     "All public hosts that pass security checks": "Все публичные хосты, прошедшие проверку безопасности",
     "Allowed upstream hosts": "Разрешённые хосты провайдера",
     "Authorized groups": "Разрешённые группы",
+    "Channel #{{id}} cannot be enabled without an API key.": "Невозможно включить канал №{{id}} без ключа API.",
     "Channel #{{id}} will keep its current weight and status.": "Вес и статус канала №{{id}} не изменятся.",
     "Draft": "Черновик",
     "Needs review": "Требуется проверка",

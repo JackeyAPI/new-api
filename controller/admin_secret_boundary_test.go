@@ -219,9 +219,60 @@ func TestAdminPlatformCopyRequiresCredentials(t *testing.T) {
 		require.Nil(t, copy.HeaderOverride)
 		require.Nil(t, copy.ParamOverride)
 		require.Equal(t, common.ChannelStatusManuallyDisabled, copy.Status)
+		w = adminBoundaryRequest(t, common.RoleRootUser, false, "POST", fmt.Sprintf("/api/channel/%d/status", copy.Id), `{"status":1}`, copy.Id, UpdateChannelStatus)
+		require.Contains(t, w.Body.String(), `"success":false`)
+		require.Contains(t, w.Body.String(), fmt.Sprintf("Channel #%d", copy.Id))
 		var enabled int64
 		require.NoError(t, db.Model(&model.Ability{}).Where("channel_id=? AND enabled=?", copy.Id, true).Count(&enabled).Error)
 		require.Zero(t, enabled)
+	}
+}
+
+func TestPlatformEnableRequiresStoredKey(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	channels := []model.Channel{
+		{Name: "valid", Key: "fixture"},
+		{Name: "blank", Key: " \t\n"},
+	}
+	for i := range channels {
+		ch := &channels[i]
+		ch.Type, ch.Models, ch.Group = constant.ChannelTypeAzure, "demo", "default"
+		ch.Tag, ch.Status = new("T6"), common.ChannelStatusManuallyDisabled
+		require.NoError(t, ch.Insert())
+	}
+	batch := fmt.Sprintf(`{"ids":[%d,%d],"status":1}`, channels[0].Id, channels[1].Id)
+	for _, tc := range []struct {
+		path, body string
+		handler    gin.HandlerFunc
+	}{
+		{"/api/channel/status/batch", batch, BatchUpdateChannelStatus},
+		{"/api/channel/tag/enabled", `{"tag":"T6"}`, EnableTagChannels},
+	} {
+		w := adminBoundaryRequest(t, common.RoleRootUser, false, "POST", tc.path, tc.body, 0, tc.handler)
+		require.Contains(t, w.Body.String(), `"success":false`)
+		require.Contains(t, w.Body.String(), fmt.Sprintf("Channel #%d", channels[1].Id))
+		var count int64
+		require.NoError(t, db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusManuallyDisabled).Count(&count).Error)
+		require.EqualValues(t, 2, count)
+		require.NoError(t, db.Model(&model.Ability{}).Where("enabled = ?", true).Count(&count).Error)
+		require.Zero(t, count)
+	}
+	require.NoError(t, db.Model(&channels[1]).Update("key", "replacement").Error)
+	w := adminBoundaryRequest(t, common.RoleRootUser, false, "POST", "/api/channel/status/batch", batch, 0, BatchUpdateChannelStatus)
+	require.Contains(t, w.Body.String(), `"success":true`)
+	var enabled int64
+	require.NoError(t, db.Model(&model.Ability{}).Where("enabled = ?", true).Count(&enabled).Error)
+	require.EqualValues(t, 2, enabled)
+}
+
+func TestPlatformEnableAllowsKeylessLoginPlugin(t *testing.T) {
+	setupProviderPluginControllerTest(t, "enable-login")
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
+	ch := insertPluginChannel(t, "enable-login", "https://vendor.example", "", false)
+	for _, status := range []int{common.ChannelStatusManuallyDisabled, common.ChannelStatusEnabled} {
+		ids, err := model.SetPlatformChannelStatuses([]int{ch.Id}, status, "manual operation")
+		require.NoError(t, err)
+		require.Equal(t, []int{ch.Id}, ids)
 	}
 }
 

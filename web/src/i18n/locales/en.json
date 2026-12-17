@@ -68,6 +68,7 @@
     "All public hosts that pass security checks": "All public hosts that pass security checks",
     "Allowed upstream hosts": "Allowed upstream hosts",
     "Authorized groups": "Authorized groups",
+    "Channel #{{id}} cannot be enabled without an API key.": "Channel #{{id}} cannot be enabled without an API key.",
     "Channel #{{id}} will keep its current weight and status.": "Channel #{{id}} will keep its current weight and status.",
     "Draft": "Draft",
     "Needs review": "Needs review",

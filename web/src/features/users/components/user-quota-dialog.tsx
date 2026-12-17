@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -45,13 +45,19 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   const [mode, setMode] = useState<QuotaAdjustMode>('add')
   const [amount, setAmount] = useState('')
   const [loading, setLoading] = useState(false)
+  const submitting = useRef(false)
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
 
-  const amountValue = Number.parseFloat(amount) || 0
-  const quotaValue = parseQuotaFromDollars(Math.abs(amountValue))
+  const amountValue = Number.parseFloat(amount)
+  const quotaValue = parseQuotaFromDollars(
+    mode === 'override' ? amountValue : Math.abs(amountValue)
+  )
+  const validAmount =
+    Number.isSafeInteger(quotaValue) &&
+    (quotaValue !== 0 || (mode === 'override' && amountValue === 0))
 
   const getPreviewText = () => {
     const current = props.currentQuota
@@ -61,28 +67,27 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
         return `${t('Current quota')}: ${formatQuota(current)}  +${formatQuota(val)} = ${formatQuota(current + val)}`
       case 'subtract':
         return `${t('Current quota')}: ${formatQuota(current)}  -${formatQuota(val)} = ${formatQuota(current - val)}`
-      case 'override': {
-        const overrideQuota = parseQuotaFromDollars(amountValue)
-        return `${t('Current quota')}: ${formatQuota(current)} → ${formatQuota(overrideQuota)}`
-      }
+      case 'override':
+        if (!validAmount) {
+          return `${t('Current quota')}: ${formatQuota(current)}`
+        }
+        return `${t('Current quota')}: ${formatQuota(current)} → ${formatQuota(val)}`
       default:
         return ''
     }
   }
 
   const handleConfirm = async () => {
-    if (!amount && mode !== 'override') return
-    if (quotaValue <= 0 && mode !== 'override') return
+    if (!validAmount || submitting.current) return
 
+    submitting.current = true
     setLoading(true)
     try {
-      const value =
-        mode === 'override' ? parseQuotaFromDollars(amountValue) : quotaValue
       const result = await adjustUserQuota({
         id: props.userId,
         action: 'add_quota',
         mode,
-        value: mode === 'override' ? value : Math.abs(value),
+        value: quotaValue,
       })
       if (result.success) {
         toast.success(t('Quota adjusted successfully'))
@@ -96,6 +101,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     } catch (e: unknown) {
       handleServerError(e, t('Failed to adjust quota'))
     } finally {
+      submitting.current = false
       setLoading(false)
     }
   }
@@ -123,7 +129,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
           <Button variant='outline' onClick={handleCancel}>
             {t('Cancel')}
           </Button>
-          <Button onClick={handleConfirm} disabled={loading}>
+          <Button onClick={handleConfirm} disabled={loading || !validAmount}>
             {loading ? t('Processing...') : t('Confirm')}
           </Button>
         </>

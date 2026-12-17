@@ -1174,6 +1174,9 @@ func ClearSKU429Recovery(info map[string]any) bool {
 }
 
 func setPlatformChannelStatus(tx *gorm.DB, channel *Channel, status int, reason string) (bool, error) {
+	if status == common.ChannelStatusEnabled && strings.TrimSpace(channel.Key) == "" && !channelPluginHasHook(channel, "login") {
+		return false, common.NewMessage("Channel #{{id}} cannot be enabled without an API key.", map[string]any{"id": channel.Id})
+	}
 	blocked := channel.OwnerUserID != 0 && status == common.ChannelStatusManuallyDisabled
 	info := channel.GetOtherInfo()
 	// A human can reassert the current paused status to cancel recovery.

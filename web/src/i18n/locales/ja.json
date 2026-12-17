@@ -72,6 +72,7 @@
     "All public hosts that pass security checks": "セキュリティチェックに合格したすべての公開ホスト",
     "Allowed upstream hosts": "許可する上流ホスト",
     "Authorized groups": "許可されたグループ",
+    "Channel #{{id}} cannot be enabled without an API key.": "チャネル #{{id}} に API キーがないため、有効にできません。",
     "Channel #{{id}} will keep its current weight and status.": "チャネル #{{id}} の重みと有効状態は変わりません。",
     "Draft": "下書き",
     "Needs review": "要確認",

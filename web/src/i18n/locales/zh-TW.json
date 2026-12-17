@@ -68,6 +68,7 @@
     "All public hosts that pass security checks": "所有通過安全檢查的公網主機",
     "Allowed upstream hosts": "允許的上游主機",
     "Authorized groups": "授權群組",
+    "Channel #{{id}} cannot be enabled without an API key.": "渠道 #{{id}} 未填寫金鑰，無法啟用。",
     "Channel #{{id}} will keep its current weight and status.": "渠道 #{{id}} 的權重與啟停狀態將保持不變。",
     "Draft": "草稿",
     "Needs review": "待複核",

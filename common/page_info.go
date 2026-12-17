@@ -1,6 +1,7 @@
 package common
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -39,44 +40,23 @@ func (p *PageInfo) SetItems(items any) {
 }
 
 func GetPageQuery(c *gin.Context) *PageInfo {
-	pageInfo := &PageInfo{}
-	// 手动获取并处理每个参数
-	if page, err := strconv.Atoi(c.Query("p")); err == nil {
-		pageInfo.Page = page
-	}
-	if pageSize, err := strconv.Atoi(c.Query("page_size")); err == nil {
-		pageInfo.PageSize = pageSize
-	}
-	if pageInfo.Page < 1 {
-		// 兼容
-		page, _ := strconv.Atoi(c.Query("p"))
-		if page != 0 {
-			pageInfo.Page = page
-		} else {
-			pageInfo.Page = 1
-		}
-	}
+	page, _ := ParsePageQuery(c)
+	return page
+}
 
-	if pageInfo.PageSize == 0 {
-		// 兼容
-		pageSize, _ := strconv.Atoi(c.Query("ps"))
-		if pageSize != 0 {
-			pageInfo.PageSize = pageSize
-		}
-		if pageInfo.PageSize == 0 {
-			pageSize, _ = strconv.Atoi(c.Query("size")) // token page
-			if pageSize != 0 {
-				pageInfo.PageSize = pageSize
-			}
-		}
-		if pageInfo.PageSize == 0 {
-			pageInfo.PageSize = ItemsPerPage
+// ParsePageQuery always bounds LIMIT and both page indices. The second
+// result lets endpoints that reject negative input preserve that behavior.
+func ParsePageQuery(c *gin.Context) (*PageInfo, bool) {
+	page, _ := strconv.Atoi(c.Query("p"))
+	size := ItemsPerPage
+	for _, key := range []string{"page_size", "ps", "size"} {
+		if n, _ := strconv.Atoi(c.Query(key)); n != 0 {
+			size = n
+			break
 		}
 	}
-
-	if pageInfo.PageSize > 100 {
-		pageInfo.PageSize = 100
-	}
-
-	return pageInfo
+	valid := page >= 0 && size >= 0
+	size = min(max(1, size), 100)
+	page = min(max(1, page), math.MaxInt/size)
+	return &PageInfo{Page: page, PageSize: size}, valid
 }
