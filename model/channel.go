@@ -609,6 +609,9 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 // DeleteChannelRecords executes the hook on the locked configuration before
 // deleting the channel and its abilities. A hook failure rolls back the batch.
 func DeleteChannelRecords(ctx context.Context, ids []int, beforeDelete func(*gorm.DB, *Channel) error) (int64, error) {
+	return ChannelOwnerScope{}.DeleteChannelRecords(ctx, ids, beforeDelete)
+}
+func (scope ChannelOwnerScope) DeleteChannelRecords(ctx context.Context, ids []int, beforeDelete func(*gorm.DB, *Channel) error) (int64, error) {
 	ids = slices.Clone(ids)
 	slices.Sort(ids)
 	var count int64
@@ -616,8 +619,11 @@ func DeleteChannelRecords(ctx context.Context, ids []int, beforeDelete func(*gor
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for chunk := range slices.Chunk(slices.Compact(ids), 200) {
 			var rows []Channel
-			if err := lockForUpdate(tx).Where("id IN ?", chunk).Order("id").Find(&rows).Error; err != nil {
+			if err := scope.Apply(lockForUpdate(tx)).Where("id IN ?", chunk).Order("id").Find(&rows).Error; err != nil {
 				return err
+			}
+			if scope.OwnerID != nil && len(rows) != len(chunk) {
+				return gorm.ErrRecordNotFound
 			}
 			for i := range rows {
 				supplier = supplier || rows[i].OwnerUserID != 0
@@ -627,7 +633,7 @@ func DeleteChannelRecords(ctx context.Context, ids []int, beforeDelete func(*gor
 					}
 				}
 			}
-			result := tx.Where("id IN ?", chunk).Delete(&Channel{})
+			result := scope.Apply(tx).Where("id IN ?", chunk).Delete(&Channel{})
 			if result.Error != nil {
 				return result.Error
 			}
@@ -1108,14 +1114,20 @@ func runChannelChangeHooks(tx *gorm.DB, before, after *Channel, hooks []ChannelC
 // SetPlatformChannelStatuses batches publication and reload for the entire
 // selection. Missing and unchanged channel IDs are excluded from the result.
 func SetPlatformChannelStatuses(ids []int, status int, reason string, hooks ...ChannelChangeHook) ([]int, error) {
+	return ChannelOwnerScope{}.SetPlatformChannelStatuses(ids, status, reason, hooks...)
+}
+func (scope ChannelOwnerScope) SetPlatformChannelStatuses(ids []int, status int, reason string, hooks ...ChannelChangeHook) ([]int, error) {
 	changed := make([]int, 0, len(ids))
 	if len(ids) == 0 {
 		return changed, nil
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var channels []Channel
-		if err := lockForUpdate(tx).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
+		if err := scope.Apply(lockForUpdate(tx)).Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
 			return err
+		}
+		if scope.OwnerID != nil && len(channels) != len(ids) {
+			return gorm.ErrRecordNotFound
 		}
 		for i := range channels {
 			before := channels[i]
@@ -1306,6 +1318,8 @@ func DeleteDisabledChannelRecords() ([]*Channel, error) {
 			Order("id").Find(&channels).Error; err != nil {
 			return err
 		}
+		// A temporary automation pause is not consent to remove the channel.
+		channels = slices.DeleteFunc(channels, protectChannelWeight)
 		for chunk := range slices.Chunk(channels, 200) {
 			ids := make([]int, len(chunk))
 			for i, channel := range chunk {

@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import { assessBaseUrlTrust } from '@/features/channels/lib/task-plugin-base-url'
+
 import type { OwnedChannel, SupplierResult } from '../types'
 
 export const PLATFORM_DISABLED_MESSAGE =
@@ -32,6 +34,31 @@ export function isPlatformDisabled(channel?: OwnedChannel | null) {
 
 const hostPattern =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[1-9][0-9]{0,4})?$/i
+const ipv6Authority = /^\[[a-f0-9:.]+\](?::[1-9][0-9]{0,4})?$/
+
+function validSupplierAuthority(value: string) {
+  if (
+    value.length > 260 ||
+    (!hostPattern.test(value) && !ipv6Authority.test(value))
+  ) {
+    return false
+  }
+  // Parse bracketed addresses and ports without accepting a path or credentials.
+  // The server independently checks literal addresses and every DNS answer.
+  try {
+    const url = new URL(`https://${value}`)
+    const host = url.hostname
+    if (host.length > 253 || host.endsWith('.localhost')) return false
+    if (!host.startsWith('[') && !/^[0-9.]+$/.test(host)) return true
+    if (/^(?:0\.|\[::\]|\[::ffff:|\[fe[89a-f]|\[ff|\[2002:)/.test(host)) {
+      return false
+    }
+    return assessBaseUrlTrust(url.href)?.privateHost === false
+  } catch {
+    return false
+  }
+}
+
 // Only an explicit empty list grants access to all eligible public hosts.
 export function isSupplierHostList(value: unknown): value is string[] {
   return (
@@ -80,10 +107,7 @@ export const supplierGrantForm = z
     if (
       (data.hosts.trim() !== '' && hosts.length === 0) ||
       hosts.length > 128 ||
-      hosts.some(
-        (host) =>
-          !hostPattern.test(host) || Number(host.split(':')[1] || 0) > 65535
-      )
+      hosts.some((host) => !validSupplierAuthority(host))
     ) {
       ctx.addIssue({
         code: 'custom',

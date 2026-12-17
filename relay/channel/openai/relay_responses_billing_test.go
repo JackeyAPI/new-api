@@ -131,6 +131,7 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "midstream disconnect", event: "response.output_text.delta", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
+		{name: "client cancels after creation", event: "response.created", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "midstream disconnect followed by cleanup EOF", event: "response.output_text.delta", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "cancellation before flush", event: "response.completed", responseStatus: "completed", cancel: true, cancelBeforeFlush: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "event write failure", event: "response.completed", responseStatus: "completed", failWrite: 1, wantEnd: relaycommon.StreamEndReasonHandlerStop, wantError: true},
@@ -144,7 +145,9 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := fmt.Sprintf(`{"type":%q,"response":{"status":%q,"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12},"output":[{"id":"img_1","type":"image_generation_call","status":"completed","result":"image-data"}]}}`, tc.event, tc.responseStatus)
-			if tc.responseStatus == "" {
+			if tc.event == "response.created" {
+				payload = `{"type":"response.created","response":{"id":"resp_aborted","status":"in_progress"}}`
+			} else if tc.responseStatus == "" {
 				payload = `{"type":"response.output_text.delta","delta":"hello"}`
 			}
 			sse := "data: " + payload + "\n\n"
@@ -194,6 +197,15 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			assert.Equal(t, tc.responseStatus, info.StreamStatus.ResponseOutcome())
 			log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1).Snapshot()["stream_status"].(map[string]any)
 			assert.Equal(t, tc.wantError, log["status"] == "error")
+			if tc.event == "response.created" {
+				assert.Equal(t, 7, usage.PromptTokens)
+				assert.Zero(t, usage.CompletionTokens)
+				require.NotNil(t, info.UsageEvidence.Review)
+				assert.Equal(t, "client_disconnect", info.UsageEvidence.Review.Reason)
+				assert.False(t, info.UsageEvidence.Review.OutputObserved)
+				assert.Equal(t, "estimated_input", info.UsageEvidence.Source())
+				assert.Equal(t, "resp_aborted", info.UsageEvidence.ResponseID)
+			}
 			if tc.responseStatus != "" {
 				assert.Equal(t, 7, usage.PromptTokens)
 				assert.Equal(t, 5, usage.CompletionTokens)
@@ -511,7 +523,7 @@ func TestOaiResponsesHandlersKeepCacheWriteTTLSplit(t *testing.T) {
 			case "stream":
 				usage, apiErr = OaiResponsesStreamHandler(c, info, resp)
 			default:
-				usage, apiErr = OaiResponsesCompactionHandler(c, resp)
+				usage, apiErr = OaiResponsesCompactionHandler(c, info, resp)
 			}
 			require.Nil(t, apiErr)
 			require.NotNil(t, usage)
@@ -703,6 +715,82 @@ func TestAzureHostedWebSearch(t *testing.T) {
 				}
 			}
 			assert.Equal(t, map[string]int{"bing_web_search": 5}, billed)
+		})
+	}
+}
+
+func TestNonStreamResponsesMissingUsageReconciliation(t *testing.T) {
+	const result = `"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}]`
+	for _, tc := range []struct {
+		name, fields, source, reason string
+		in, out, cache               int
+	}{
+		{"reported", result + `,"usage":{"input_tokens":19,"output_tokens":11}`, "upstream", "", 19, 11, 0},
+		{"missing", result, "estimated_both", "missing_usage", 73, 1, 0},
+		{"null", result + `,"usage":null`, "estimated_both", "missing_usage", 73, 1, 0},
+		{"only input", result + `,"usage":{"input_tokens":19,"input_tokens_details":{"cached_tokens":15}}`, "estimated_output", "partial_usage", 19, 1, 15},
+		{"only output", result + `,"usage":{"output_tokens":11}`, "estimated_input", "partial_usage", 73, 11, 0},
+		{"missing input with zero output", result + `,"usage":{"output_tokens":0}`, "estimated_input", "partial_usage", 73, 0, 0},
+		{"missing output with zero input", result + `,"usage":{"input_tokens":0}`, "estimated_output", "partial_usage", 0, 1, 0},
+		{"explicit zero", result + `,"usage":{"input_tokens":0,"output_tokens":0}`, "upstream", "explicit_zero", 0, 0, 0},
+		{"explicit zero without output", `"output":[],"usage":{"input_tokens":0,"output_tokens":0}`, "upstream", "explicit_zero", 0, 0, 0},
+		{"empty", `"output":[]`, "none", "no_output", 0, 0, 0},
+		{"metadata only", `"output":[{"type":"reasoning","encrypted_content":"unbillable"}]`, "none", "no_output", 0, 0, 0},
+		{"user echo", `"output":[{"type":"message","role":"user","content":[{"type":"output_text","text":"unbillable"}]}]`, "none", "no_output", 0, 0, 0},
+		{"queued", result + `,"status":"queued"`, "none", "no_completed_result", 0, 0, 0},
+		{"tool output", `"output":[{"type":"function_call","name":"lookup","arguments":"{}"}]`, "estimated_both", "missing_usage", 73, 2, 0},
+		{"compact opaque result", `"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"unbillable"}]`, "none", "compact_missing_usage", 0, 0, 0},
+		{"compact partial", `"object":"response.compaction","output":[],"usage":{"input_tokens":19}`, "partial", "compact_partial_usage", 19, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"resp_review",` + tc.fields + "}"
+			c, rec, resp, info := newResponsesChatTestContext(t, body, false)
+			info.OriginModelName = "gpt-6.2-astra"
+			info.UpstreamModelName = "azure-deployment"
+			info.SetEstimatePromptTokens(73)
+			handler := OaiResponsesHandler
+			if strings.Contains(tc.fields, `"response.compaction"`) {
+				handler = OaiResponsesCompactionHandler
+			}
+			u, err := handler(c, info, resp)
+			require.Nil(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, body, rec.Body.String())
+			assert.Equal(t, tc.in, u.PromptTokens)
+			assert.Equal(t, tc.out, u.CompletionTokens)
+			assert.Equal(t, tc.cache, u.PromptTokensDetails.CachedTokens)
+			if strings.HasPrefix(tc.source, "estimated_") {
+				assert.Equal(t, tc.in+tc.out, u.TotalTokens)
+				assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			}
+			log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, tc.cache, 1, 0, 1)
+			admin := log.Snapshot()["admin_info"].(map[string]any)
+			assert.Equal(t, tc.source, admin["usage_source"])
+			if tc.reason != "" {
+				require.Contains(t, admin, "usage_review")
+				assert.Equal(t, tc.reason, admin["usage_review"].(map[string]any)["reason"])
+				assert.Equal(t, "resp_review", admin["response_id"])
+			}
+			if tc.reason == "explicit_zero" {
+				review := admin["usage_review"].(map[string]any)
+				assert.Equal(t, tc.name == "explicit zero", review["output_observed"])
+				assert.Equal(t, false, review["input_estimated"])
+				assert.Equal(t, false, review["output_estimated"])
+				assert.Zero(t, u.TotalTokens)
+				assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			}
+			if tc.reason == "partial_usage" {
+				raw := admin["upstream_usage"].(map[string]any)
+				if tc.source == "estimated_output" {
+					assert.Nil(t, raw["output_tokens"])
+					assert.Equal(t, tc.in, raw["input_tokens"])
+				} else {
+					assert.Nil(t, raw["input_tokens"])
+					assert.Equal(t, tc.out, raw["output_tokens"])
+				}
+			}
+			assert.NotContains(t, log.JSONString(), "Hello")
+			assert.NotContains(t, log.JSONString(), "unbillable")
 		})
 	}
 }

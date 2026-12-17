@@ -311,6 +311,10 @@ func init() {
 
 func (op supplierOperation) Type() string { return string(op) }
 
+// Bound a single owner's hold on the shared per-type task lease. The
+// runner applies this deadline to the worker and its lease heartbeat.
+func (supplierOperation) ExecutionTimeout() time.Duration { return 30 * time.Minute }
+
 type supplierOpsPayload struct {
 	OwnerID        int    `json:"owner_id"`
 	TokenID        int    `json:"token_id,omitempty"`
@@ -403,6 +407,10 @@ func (op supplierOperation) enqueue(c *gin.Context) {
 	if err != nil {
 		writeOwnedChannelMutationError(c, err)
 		return
+	}
+	if created {
+		// Other nodes still discover committed tasks via the idle poll.
+		service.NotifySystemTaskRunner()
 	}
 	data := gin.H{"task_id": task.TaskID, "status": task.Status}
 	if op == supplierBalances {
@@ -689,6 +697,10 @@ func (op supplierOperation) Run(ctx context.Context, task *model.SystemTask, run
 			summary.recordBalance(id, err, browser)
 		}
 		report(i+1, len(ids))
+	}
+	if ctx.Err() != nil {
+		failed()
+		return
 	}
 	if op == supplierBalances && !browser {
 		result = gin.H{"queried": summary.Queried, "failed": summary.Failed, "failed_ids": summary.FailedIDs, "truncated": summary.Truncated}

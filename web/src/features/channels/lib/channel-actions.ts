@@ -385,7 +385,8 @@ export async function handleCopyChannel(
 export async function handleBatchDelete(
   ids: number[],
   queryClient?: QueryClient,
-  onSuccess?: (deletedCount: number) => void
+  onSuccess?: (deletedCount: number) => void,
+  ownerUserId?: number
 ): Promise<void> {
   if (ids.length === 0) {
     toast.error(i18next.t('No channels selected'))
@@ -393,7 +394,7 @@ export async function handleBatchDelete(
   }
 
   try {
-    const response = await batchDeleteChannels({ ids })
+    const response = await batchDeleteChannels({ ids }, ownerUserId)
     if (response.success) {
       toast.success(
         i18next.t('{{count}} channel(s) deleted', {
@@ -416,7 +417,8 @@ export async function handleBatchDelete(
 export async function handleBatchEnable(
   ids: number[],
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  ownerUserId?: number
 ): Promise<void> {
   if (ids.length === 0) {
     toast.error(i18next.t('No channels selected'))
@@ -424,7 +426,11 @@ export async function handleBatchEnable(
   }
 
   try {
-    const response = await batchUpdateChannelStatus(ids, CHANNEL_STATUS.ENABLED)
+    const response = await batchUpdateChannelStatus(
+      ids,
+      CHANNEL_STATUS.ENABLED,
+      ownerUserId
+    )
     const successCount = response.success ? response.data || 0 : 0
     const failCount = ids.length - successCount
 
@@ -454,7 +460,8 @@ export async function handleBatchEnable(
 export async function handleBatchDisable(
   ids: number[],
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  ownerUserId?: number
 ): Promise<void> {
   if (ids.length === 0) {
     toast.error(i18next.t('No channels selected'))
@@ -464,7 +471,8 @@ export async function handleBatchDisable(
   try {
     const response = await batchUpdateChannelStatus(
       ids,
-      CHANNEL_STATUS.MANUAL_DISABLED
+      CHANNEL_STATUS.MANUAL_DISABLED,
+      ownerUserId
     )
     const successCount = response.success ? response.data || 0 : 0
     const failCount = ids.length - successCount

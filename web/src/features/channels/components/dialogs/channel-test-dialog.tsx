@@ -90,6 +90,8 @@ import { useIsMobile } from '@/hooks/use-mobile'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { updateChannel } from '../../api'
 import { CHANNEL_TYPE_TASK_PLUGIN } from '../../constants'
@@ -1407,6 +1409,9 @@ function FailureResultContent({
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const feedback = result.probe && ownedProbeFeedback(result.probe, t, locale)
   const errorText = result.error?.trim()
+  const viewerIsRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
   const isModelPriceError = result.errorCode === MODEL_PRICE_ERROR_CODE
   const modelPriceSummary = t(
     'Model price is not configured. Please complete model pricing in settings.'
@@ -1433,13 +1438,17 @@ function FailureResultContent({
         </p>
       )}
       <div className='flex shrink-0 flex-wrap items-center justify-end gap-1.5'>
-        {isModelPriceError && (
+        {viewerIsRoot && isModelPriceError && (
           <Button
             variant='outline'
             size='sm'
             className='h-7 w-fit px-2 text-xs'
             onClick={() =>
-              window.open('/system-settings/billing/model-pricing', '_blank')
+              window.open(
+                '/system-settings/billing/model-pricing',
+                '_blank',
+                'noopener,noreferrer'
+              )
             }
           >
             <Settings className='mr-1 h-3 w-3 shrink-0' />

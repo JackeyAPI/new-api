@@ -133,13 +133,12 @@ func fetchOwnedModels(c *gin.Context, preview ownedModelPreview) {
 	if !middleware.AllowOwnedChannelProbe(c) {
 		return
 	}
-	select {
-	case ownedProbeBatches <- struct{}{}:
-		defer func() { <-ownedProbeBatches }()
-	default:
-		common.ApiErrorT(c, "Connectivity tests are busy; try again shortly")
+	release, ok := acquireProbeBatch(ownedProbeManual, owner)
+	if !ok {
+		common.ApiError(c, errOwnedProbeBusy)
 		return
 	}
+	defer release()
 	if service.ValidateOwnedChannelBaseURL(ctx, preview.BaseURL) != nil {
 		common.ApiErrorT(c, "Invalid base URL")
 		return
@@ -254,14 +253,12 @@ func (preview *ownedModelPreview) resolveTransport(ctx context.Context, stored *
 
 func (preview ownedModelPreview) fetch(ctx context.Context, owner int, credential ownedDiscoveryCredential) ([]string, error) {
 	failed := common.NewMessage("Failed to fetch models")
-	baseClient, err := service.GetHttpClientWithProxySettings(preview.proxy, dto.ChannelSettings{OwnedBaseURL: &preview.BaseURL})
+	baseClient, err := service.NewModelDiscoveryClient(dto.ChannelSettings{Proxy: preview.proxy, OwnedBaseURL: &preview.BaseURL})
 	if err != nil {
 		return nil, failed
 	}
+	defer baseClient.CloseIdleConnections()
 	client := *baseClient
-	// Each HTTP request consumes one unit from the connectivity request budget.
-	// Refuse redirects so credentials only go to the intended discovery endpoint.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if testing.Testing() {
 		if rt, ok := ctx.Value(OwnedProbeTransportKey{}).(http.RoundTripper); ok {
 			client.Transport = rt

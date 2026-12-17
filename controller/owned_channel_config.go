@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -334,6 +335,16 @@ func CreateOwnedChannel(c *gin.Context) {
 	respondSupplierImports(c, data)
 }
 
+// Only supplier-initiated writes carry a supplier identity. Platform edits
+// and recovery use the same storage helpers with different authorization.
+func validateSupplierMutation(c *gin.Context, tx *gorm.DB, owner int) error {
+	identity, ok := middleware.GetStepUpIdentity(c)
+	if !ok || model.ValidateSupplierWriter(tx, owner, identity) != nil {
+		return common.NewMessage("Unauthorized, insufficient privileges")
+	}
+	return nil
+}
+
 // createOwnedChannels accepts only validated supplier fields. The programmatic
 // importer checks duplicates under the same owner lock as account suspension.
 func createOwnedChannels(c *gin.Context, req ownedChannelConfig, keys []string, reuseExisting bool) ([]int, error) {
@@ -374,6 +385,9 @@ func createOwnedChannels(c *gin.Context, req ownedChannelConfig, keys []string, 
 	ids := make([]int, len(channels))
 	pending := len(channels)
 	err := model.OwnedChannelTransaction(c.Request.Context(), owner, 0, func(tx *gorm.DB, _ *model.Channel) error {
+		if err := validateSupplierMutation(c, tx, owner); err != nil {
+			return err
+		}
 		if reuseExisting {
 			var err error
 			pending, err = matchSupplierImports(tx, owner, channels, ids)
@@ -481,6 +495,17 @@ func updateSupplierConfig(c *gin.Context, stored *model.Channel, req ownedChanne
 		common.ApiErrorT(c, "Production channel configuration requires platform approval")
 		return
 	}
+	// Validate the candidate outside the transaction, then require the locked
+	// row to match that exact destination before a launch or key restoration.
+	var validated map[int]string
+	if in.Status != nil && *in.Status == common.ChannelStatusEnabled ||
+		in.Status == nil && stored.Status != common.ChannelStatusEnabled && candidate.Status == common.ChannelStatusEnabled {
+		if candidate.BaseURL == nil || service.ValidateOwnedChannelBaseURL(c.Request.Context(), *candidate.BaseURL) != nil {
+			common.ApiErrorT(c, "Invalid base URL")
+			return
+		}
+		validated = map[int]string{candidate.Id: *candidate.BaseURL}
+	}
 	result, err := mutateOwnedChannel(c, stored.Id, "channel.update", "edit", func(ch *model.Channel) error {
 		if !ownedVerificationMatches(stored, ch) {
 			return common.NewMessage("Channel destination changed; reload and retry")
@@ -490,6 +515,9 @@ func updateSupplierConfig(c *gin.Context, stored *model.Channel, req ownedChanne
 		}
 		if in.Status != nil {
 			ch.Status = *in.Status
+		}
+		if ch.Status == common.ChannelStatusEnabled && validated != nil && supplierEnableBlockReason(ch, validated) != "" {
+			return common.NewMessage("Production channel configuration requires platform approval")
 		}
 		if ch.Status == common.ChannelStatusEnabled && !hasEnabledMultiKey(ch) {
 			return common.NewMessage("Invalid parameters")
@@ -587,9 +615,15 @@ func mutateOwnedChannel(c *gin.Context, id int, action, operation string, change
 // A zero owner is reserved for a platform endpoint managing an existing supplier row.
 func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation string, change func(*model.Channel) error) (ownedMutationResult, error) {
 	result := ownedMutationResult{}
+	var retiredProxy string
 	err := model.OwnedChannelTransaction(c.Request.Context(), owner, id, func(tx *gorm.DB, channel *model.Channel) error {
 		if channel.OwnerUserID == 0 {
 			return gorm.ErrRecordNotFound
+		}
+		if owner > 0 {
+			if err := validateSupplierMutation(c, tx, owner); err != nil {
+				return err
+			}
 		}
 		var before model.AuditFields
 		prevStatus, prevModels := channel.Status, channel.Models
@@ -617,6 +651,9 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 		after := ownedAuditSnapshot(channel)
 		result.changed = supplierTargetChanged(&original, channel) || prevInfo != channel.OtherInfo || !reflect.DeepEqual(before, after)
 		if result.changed {
+			if proxy := supplierProxy(&original); proxy != supplierProxy(channel) {
+				retiredProxy = proxy
+			}
 			columns := []string{"name", "remark", "tag", "priority", "type", "base_url", "models", "key", "channel_info", "status", "other_info", "settings", "other", "auto_ban", "header_override", "param_override", "OpenAIOrganization", "status_code_mapping", "setting"}
 			if !equalStringPtr(prevMapping, channel.ModelMapping) {
 				columns = append(columns, "model_mapping")
@@ -654,6 +691,9 @@ func mutateSupplierChannel(c *gin.Context, owner, id int, action, operation stri
 		result.closeSockets = channel.Status != common.ChannelStatusEnabled && (prevStatus == common.ChannelStatusEnabled || action == "channel.status_update")
 		return writeOwnedAudit(c, tx, channel, action, operation, before, ownedAuditSnapshot(channel))
 	})
+	if err == nil && retiredProxy != "" {
+		service.InvalidateProxyClient(retiredProxy)
+	}
 	return result, err
 }
 
@@ -692,6 +732,11 @@ func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
 		}
 	}
 	routes, _ := readOwnedAdvancedCustom(channel)
+	// Capture changes without recording a platform-supplied organization verbatim.
+	orgRef := ""
+	if org := channel.OpenAIOrganization; org != nil && *org != "" {
+		orgRef = supplierProof(channel, "audit_org", *org)
+	}
 	return model.AuditFields{
 		"name": channel.Name, "remark": channel.Remark, "type": channel.Type,
 		"base_url": baseURL, "models": channel.Models, "status": channel.Status,
@@ -702,6 +747,7 @@ func ownedAuditSnapshot(channel *model.Channel) model.AuditFields {
 		"advanced_custom": routes, "cloud": ownedCloudConfig(channel),
 		"has_header_override": nonemptyOverride(channel.HeaderOverride), "has_param_override": nonemptyOverride(channel.ParamOverride),
 		"has_proxy": supplierProxy(channel) != "", "auto_ban": channel.GetAutoBan(),
+		"openai_organization_ref": orgRef,
 	}
 }
 
@@ -866,7 +912,10 @@ func platformOwnedCandidate(patch *PatchChannel, stored *model.Channel, fields m
 	applyOwnedPatchField(fields, &columns, "auto_ban", &current.AutoBan, patch.AutoBan)
 	applyOwnedPatchField(fields, &columns, "tag", &current.Tag, patch.Tag)
 	applyOwnedPatchField(fields, &columns, "test_model", &current.TestModel, patch.TestModel)
-	applyOwnedPatchField(fields, &columns, "openai_organization", &current.OpenAIOrganization, patch.OpenAIOrganization)
+	if _, ok := fields["openai_organization"]; ok {
+		current.OpenAIOrganization = patch.OpenAIOrganization
+		columns = append(columns, "OpenAIOrganization")
+	}
 	applyOwnedPatchField(fields, &columns, "header_override", &current.HeaderOverride, patch.HeaderOverride)
 	applyOwnedPatchField(fields, &columns, "param_override", &current.ParamOverride, patch.ParamOverride)
 	applyOwnedPatchField(fields, &columns, "setting", &current.Setting, patch.Setting)

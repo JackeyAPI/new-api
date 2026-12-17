@@ -659,10 +659,33 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 		visibility = logOtherVisibilityRoot
 	}
 	channelNames := make(map[int]string)
+	// A single-connection store cannot query a channel while the log cursor
+	// holds the sole connection. Load names (never credentials) before opening
+	// it. Keep the normal cache and separate log database paths unchanged.
+	prefetched := false
+	if DB == LOG_DB && !common.MemoryCacheEnabled {
+		pool, err := DB.DB()
+		if err != nil {
+			return err
+		}
+		if pool.Stats().MaxOpenConnections == 1 {
+			var names []struct {
+				ID   int
+				Name string
+			}
+			if err := DB.WithContext(ctx).Model(&Channel{}).Select("id", "name").Find(&names).Error; err != nil {
+				return err
+			}
+			for _, row := range names {
+				channelNames[row.ID] = row.Name
+			}
+			prefetched = true
+		}
+	}
 	return streamLogs(tx, "logs.created_at desc, logs.id desc", func(log *Log) error {
 		if log.ChannelId != 0 {
 			name, ok := channelNames[log.ChannelId]
-			if !ok {
+			if !ok && !prefetched {
 				if channel, err := CacheGetChannel(log.ChannelId); err == nil {
 					name = channel.Name
 				}
@@ -729,7 +752,20 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 
 // UsageStats keeps the panel's two time bases: total consumption for the
 // requested interval, and live RPM/TPM for the latest 60 seconds.
-func (f LogFilter) UsageStats() (stat Stat, err error) {
+func (f LogFilter) UsageStats() (Stat, error) {
+	return f.usageStats(LOG_DB.Table("logs"))
+}
+
+// UserUsageStats binds both aggregates to the authenticated account even if
+// the user was renamed. An empty identity must never select the admin view.
+func (f LogFilter) UserUsageStats(id int) (Stat, error) {
+	if id <= 0 || f.Channel != 0 || f.ChannelOwner.OwnerID != nil || f.UpstreamRequestId != "" || f.Username != "" {
+		return Stat{}, common.NewMessage("You do not have permission to perform this action.")
+	}
+	return f.usageStats(LOG_DB.Table("logs").Where("logs.user_id = ?", id))
+}
+
+func (f LogFilter) usageStats(logs *gorm.DB) (stat Stat, err error) {
 	start, end := f.StartTimestamp, f.EndTimestamp
 	f.StartTimestamp, f.EndTimestamp = 0, 0
 	if f.ChannelOwner.OwnerID == nil {
@@ -740,7 +776,7 @@ func (f LogFilter) UsageStats() (stat Stat, err error) {
 		return stat, nil
 	}
 	f.Type = LogTypeConsume
-	base, err := f.apply(LOG_DB.Table("logs"))
+	base, err := f.apply(logs)
 	if err != nil {
 		return stat, err
 	}

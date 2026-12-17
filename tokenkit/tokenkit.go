@@ -147,6 +147,18 @@ func Estimate(model, text string) int {
 // EstimateFamily returns the estimated token count of text for a tokenizer
 // family. Unrecognized families use the FamilyUnknown weights.
 func EstimateFamily(family Family, text string) int {
+	n, _ := estimateFamily(family, text, false)
+	return n
+}
+
+// EstimatePrompt marks pathological runs during the normal scan. Only the GPT
+// reservation path opts in. The flag is a hint for missing-input settlement.
+func EstimatePrompt(model, text string) (int, bool) {
+	family := ModelFamily(model)
+	return estimateFamily(family, text, family == FamilyOpenAI)
+}
+
+func estimateFamily(family Family, text string, guardRuns bool) (int, bool) {
 	w, ok := familyWeights[family]
 	if !ok {
 		w = familyWeights[FamilyUnknown]
@@ -160,6 +172,9 @@ func EstimateFamily(family Family, text string) int {
 		number
 	)
 	current := none
+	const threshold = 32
+	var run, ascii int
+	longRun := false
 
 	for _, r := range text {
 		if unicode.IsSpace(r) {
@@ -172,13 +187,13 @@ func EstimateFamily(family Family, text string) int {
 			continue
 		}
 
-		if isCJK(r) {
+		if r > unicode.MaxASCII && isCJK(r) {
 			current = none
 			count += w.CJK
 			continue
 		}
 
-		if isEmoji(r) {
+		if r > unicode.MaxASCII && isEmoji(r) {
 			current = none
 			count += w.Emoji
 			continue
@@ -186,12 +201,14 @@ func EstimateFamily(family Family, text string) int {
 
 		// A run of letters or digits counts once; switching between letters
 		// and digits starts a new run.
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+		digit := unicode.IsNumber(r)
+		if digit || unicode.IsLetter(r) {
 			next := latin
-			if unicode.IsNumber(r) {
+			if digit {
 				next = number
 			}
 			if current != next {
+				run, ascii = 0, 0
 				if next == number {
 					count += w.Number
 				} else {
@@ -199,12 +216,32 @@ func EstimateFamily(family Family, text string) int {
 				}
 				current = next
 			}
+			if guardRuns {
+				run++
+				if r <= unicode.MaxASCII {
+					ascii++
+				}
+				// Replace the one-word contribution once, then count one
+				// unit per 3 ASCII digits, 4 letters or non-ASCII rune.
+				if run > threshold {
+					width, weight := 4, w.Word
+					if current == number {
+						width, weight = 3, w.Number
+					}
+					if run == threshold+1 {
+						longRun = true
+						count += float64(run-ascii+(ascii+width-1)/width) - weight
+					} else if r > unicode.MaxASCII || (ascii-1)%width == 0 {
+						count++
+					}
+				}
+			}
 			continue
 		}
 
 		current = none
 		switch {
-		case isMathSymbol(r):
+		case r > unicode.MaxASCII && isMathSymbol(r):
 			count += w.MathSymbol
 		case r == '@':
 			count += w.AtSign
@@ -215,7 +252,7 @@ func EstimateFamily(family Family, text string) int {
 		}
 	}
 
-	return int(math.Ceil(count))
+	return int(math.Ceil(count)), longRun
 }
 
 func isCJK(r rune) bool {

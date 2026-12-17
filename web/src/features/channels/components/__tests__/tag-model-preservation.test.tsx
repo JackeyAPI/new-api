@@ -91,3 +91,22 @@ test('batch dialog still submits intentional model changes', async () => {
     })
   )
 })
+
+test.each([
+  ['single', EditTagDialog],
+  ['batch', TagBatchEditDialog],
+] as const)(
+  'explicitly dissolves a tag without changing models (%s)',
+  async (_name, Modal) => {
+    show(Modal)
+    const name = await screen.findByDisplayValue('existing-tag')
+    fireEvent.change(name, { target: { value: '' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(channelAPI.editTagChannels).toHaveBeenCalledWith({
+        tag: 'existing-tag',
+        new_tag: '',
+      })
+    )
+  }
+)

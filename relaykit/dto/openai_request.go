@@ -1146,27 +1146,24 @@ func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	var fileMeta = make([]*types.FileMeta, 0)
 	var texts = make([]string, 0)
 
-	if r.Input != nil {
-		inputs := r.ParseInput()
-		for _, input := range inputs {
-			if input.Type == "input_image" {
-				if input.ImageUrl != "" {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeImage,
-						Source:   types.NewFileSourceFromData(input.ImageUrl, ""),
-						Detail:   input.Detail,
-					})
-				}
-			} else if input.Type == "input_file" {
-				if input.FileUrl != "" {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeFile,
-						Source:   types.NewFileSourceFromData(input.FileUrl, ""),
-					})
-				}
-			} else {
-				texts = append(texts, input.Text)
+	for _, input := range r.ParseInput() {
+		switch input.Type {
+		case "input_image":
+			var source types.FileSource
+			if input.ImageUrl != "" {
+				source = types.NewFileSourceFromData(input.ImageUrl, "")
 			}
+			fileMeta = append(fileMeta, types.NewImageFileMeta(source, input.Detail))
+		case "input_file":
+			var source types.FileSource
+			if input.FileUrl != "" {
+				source = types.NewFileSourceFromData(input.FileUrl, "")
+			}
+			fileMeta = append(fileMeta, types.NewFileMeta(types.FileTypeFile, source))
+		case "input_audio":
+			fileMeta = append(fileMeta, types.NewFileMeta(types.FileTypeAudio, nil))
+		default:
+			texts = append(texts, input.Text)
 		}
 	}
 
@@ -1240,6 +1237,10 @@ type Input struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	ToolInput json.RawMessage `json:"input,omitempty"`
 	Output    json.RawMessage `json:"output,omitempty"`
+	Summary   json.RawMessage `json:"summary,omitempty"`
+	Code      string          `json:"code,omitempty"`
+	Action    json.RawMessage `json:"action,omitempty"`
+	Operation json.RawMessage `json:"operation,omitempty"`
 }
 
 type MediaInput struct {
@@ -1250,108 +1251,139 @@ type MediaInput struct {
 	Detail   string `json:"detail,omitempty"` // 仅 input_image 有效
 }
 
-// ParseInput parses the Responses API `input` field into a normalized slice of MediaInput.
-// Reference implementation mirrors Message.ParseContent:
-//   - input can be a string, treated as an input_text item
-//   - input can be an array of objects with a `type` field
-//     supported types: input_text, output_text, input_image, input_file
-//   - tool-call items contribute their name, arguments or input, and output as input_text
+// ParseInput reads only the visible fields used for estimation. Never attach
+// file_data, file IDs or encrypted reasoning to the text sent to a tokenizer.
 func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
-	if r.Input == nil {
+	if kitutil.GetJsonType(r.Input) == "string" {
+		return []MediaInput{{Type: "input_text", Text: kitutil.JsonRawMessageToString(r.Input)}}
+	}
+	var inputs []Input
+	if kitutil.UnmarshalNoCopy(r.Input, &inputs) != nil {
 		return nil
 	}
-
-	var mediaInputs []MediaInput
-
-	// Try string first
-	// if str, ok := kitutil.GetJsonType(r.Input); ok {
-	// 	inputs = append(inputs, MediaInput{Type: "input_text", Text: str})
-	// 	return inputs
-	// }
-	if kitutil.GetJsonType(r.Input) == "string" {
-		var str string
-		_ = kitutil.Unmarshal(r.Input, &str)
-		mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: str})
-		return mediaInputs
-	}
-
-	// Try array of parts
-	if kitutil.GetJsonType(r.Input) == "array" {
-		var inputs []Input
-		_ = kitutil.Unmarshal(r.Input, &inputs)
-		for _, input := range inputs {
-			content := input.Content
-			switch input.Type {
-			case "function_call":
-				content = input.Arguments
-			case "custom_tool_call":
-				content = input.ToolInput
-			case "function_call_output", "custom_tool_call_output", "local_shell_call_output":
-				content = input.Output
+	var parts []MediaInput
+	for _, item := range inputs {
+		if item.Name != "" {
+			parts = append(parts, MediaInput{Type: "input_text", Text: item.Name})
+		}
+		switch item.Type {
+		case "function_call", "mcp_call":
+			parts = appendResponsesContent(parts, item.Arguments)
+			if item.Type == "mcp_call" {
+				parts = appendResponsesContent(parts, item.Output)
 			}
-			if input.Name != "" {
-				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: input.Name})
+		case "custom_tool_call":
+			parts = appendResponsesContent(parts, item.ToolInput)
+		case "function_call_output", "custom_tool_call_output", "local_shell_call_output",
+			"mcp_call_output", "shell_call_output", "apply_patch_call_output", "computer_call_output":
+			parts = appendResponsesContent(parts, item.Output)
+		case "reasoning":
+			parts = appendResponsesContent(parts, item.Summary)
+			parts = appendResponsesContent(parts, item.Content)
+		case "code_interpreter_call":
+			if item.Code != "" {
+				parts = append(parts, MediaInput{Type: "input_text", Text: item.Code})
 			}
-
-			if kitutil.GetJsonType(content) == "string" {
-				var str string
-				_ = kitutil.Unmarshal(content, &str)
-				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: str})
+		case "shell_call", "local_shell_call":
+			var action struct {
+				Commands []string `json:"commands"`
+				Command  []string `json:"command"`
 			}
-
-			if kitutil.GetJsonType(content) == "array" {
-				var array []any
-				_ = kitutil.Unmarshal(content, &array)
-				for _, itemAny := range array {
-					// Already parsed MediaContent
-					if media, ok := itemAny.(MediaInput); ok {
-						mediaInputs = append(mediaInputs, media)
-						continue
-					}
-
-					// Generic map
-					item, ok := itemAny.(map[string]any)
-					if !ok {
-						continue
-					}
-
-					typeVal, ok := item["type"].(string)
-					if !ok {
-						continue
-					}
-					switch typeVal {
-					case "input_text", "output_text":
-						text, _ := item["text"].(string)
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: text})
-					case "input_image":
-						// image_url may be string or object with url field
-						var imageUrl string
-						switch v := item["image_url"].(type) {
-						case string:
-							imageUrl = v
-						case map[string]any:
-							if url, ok := v["url"].(string); ok {
-								imageUrl = url
-							}
-						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_image", ImageUrl: imageUrl})
-					case "input_file":
-						// file_url may be string or object with url field
-						var fileUrl string
-						switch v := item["file_url"].(type) {
-						case string:
-							fileUrl = v
-						case map[string]any:
-							if url, ok := v["url"].(string); ok {
-								fileUrl = url
-							}
-						}
-						mediaInputs = append(mediaInputs, MediaInput{Type: "input_file", FileUrl: fileUrl})
-					}
+			if kitutil.UnmarshalNoCopy(item.Action, &action) == nil {
+				for _, command := range append(action.Commands, action.Command...) {
+					parts = append(parts, MediaInput{Type: "input_text", Text: command})
 				}
+			}
+		case "apply_patch_call":
+			var op struct {
+				Diff string `json:"diff"`
+			}
+			if kitutil.UnmarshalNoCopy(item.Operation, &op) == nil && op.Diff != "" {
+				parts = append(parts, MediaInput{Type: "input_text", Text: op.Diff})
+			}
+		default:
+			parts = appendResponsesContent(parts, item.Content)
+		}
+	}
+	return parts
+}
+
+// Message parts and replayed tool results may be plain strings, arrays of
+// parts, or structured results. Borrow raw fields while the input is live and
+// discard opaque data without building a generic tree or decoding the bytes.
+func appendResponsesContent(parts []MediaInput, raw json.RawMessage) []MediaInput {
+	type contentPart struct {
+		Type       string          `json:"type"`
+		Text       string          `json:"text"`
+		Refusal    string          `json:"refusal"`
+		Stdout     string          `json:"stdout"`
+		Stderr     string          `json:"stderr"`
+		Detail     string          `json:"detail"`
+		ImageURL   json.RawMessage `json:"image_url"`
+		FileURL    json.RawMessage `json:"file_url"`
+		FileID     string          `json:"file_id"`
+		FileData   json.RawMessage `json:"file_data"`
+		InputAudio json.RawMessage `json:"input_audio"`
+	}
+	var items []contentPart
+	switch kitutil.GetJsonType(raw) {
+	case "string":
+		text := kitutil.JsonRawMessageToString(raw)
+		return append(parts, MediaInput{Type: "input_text", Text: text})
+	case "array":
+		if kitutil.UnmarshalNoCopy(raw, &items) != nil {
+			return parts
+		}
+	case "object":
+		items = make([]contentPart, 1)
+		if kitutil.UnmarshalNoCopy(raw, &items[0]) != nil {
+			return parts
+		}
+	default:
+		return parts
+	}
+	for _, part := range items {
+		switch part.Type {
+		case "input_text", "output_text", "text", "summary_text", "reasoning_text", "refusal", "":
+			for _, text := range []string{part.Text, part.Refusal, part.Stdout, part.Stderr} {
+				if text != "" {
+					parts = append(parts, MediaInput{Type: "input_text", Text: text})
+				}
+			}
+		case "input_image", "computer_screenshot":
+			url, detail := responsesMediaURL(part.ImageURL)
+			if part.Detail != "" {
+				detail = part.Detail
+			}
+			if url != "" || part.FileID != "" {
+				parts = append(parts, MediaInput{Type: "input_image", ImageUrl: url, Detail: detail})
+			}
+		case "input_file":
+			url, _ := responsesMediaURL(part.FileURL)
+			if url != "" || part.FileID != "" || kitutil.GetJsonType(part.FileData) == "string" && len(part.FileData) > 2 {
+				parts = append(parts, MediaInput{Type: "input_file", FileUrl: url})
+			}
+		case "input_audio":
+			if kitutil.GetJsonType(part.InputAudio) == "object" {
+				parts = append(parts, MediaInput{Type: "input_audio"})
 			}
 		}
 	}
+	return parts
+}
 
-	return mediaInputs
+func responsesMediaURL(raw json.RawMessage) (string, string) {
+	switch kitutil.GetJsonType(raw) {
+	case "string":
+		return kitutil.JsonRawMessageToString(raw), ""
+	case "object":
+		var nested struct {
+			URL    string `json:"url"`
+			Detail string `json:"detail"`
+		}
+		if kitutil.UnmarshalNoCopy(raw, &nested) == nil {
+			return nested.URL, nested.Detail
+		}
+	}
+	return "", ""
 }

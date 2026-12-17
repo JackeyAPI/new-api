@@ -158,6 +158,10 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   const handleSubmit = async () => {
     if (!currentTag) return
+    if (newTag !== currentTag && newTag !== '' && !newTag.trim()) {
+      toast.warning(t('Invalid parameters'))
+      return
+    }
     if (!validateForm()) return
 
     // Check if anything changed
@@ -176,8 +180,8 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
     try {
       const params: TagOperationParams = { tag: currentTag }
 
-      if (newTag && newTag !== currentTag) {
-        params.new_tag = newTag
+      if (newTag !== currentTag) {
+        params.new_tag = newTag.trim()
       }
 
       if (modelMapping.trim()) {
@@ -228,7 +232,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
       description={
         hint ??
         t(
-          'Batch edit all channels with this tag. Leave fields empty to keep current values.'
+          'All channels with this tag across all owners will be updated. Clear the tag to remove it.'
         )
       }
       contentClassName='max-h-[min(90dvh,var(--dialog-available-height))] max-w-2xl'

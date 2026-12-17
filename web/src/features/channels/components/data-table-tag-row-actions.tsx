@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
 import { Power, PowerOff, Pencil, Edit } from 'lucide-react'
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -35,7 +35,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { ROLE } from '@/lib/roles'
+import { hasPermission } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { useTagScope } from '../hooks/use-tag-scope'
@@ -54,20 +54,29 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const queryClient = useQueryClient()
 
   const { ownerUserId, hint } = useTagScope(tag)
-  const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
-  )
   const [pending, setPending] = useState<'enable' | 'disable'>()
+  const viewer = useAuthStore((s) => s.auth.user)
+  const canOperate = hasPermission(viewer, 'channel', 'operate')
+  const canWrite = hasPermission(viewer, 'channel', 'write')
+  const lock = useRef(false)
+  const [busy, setBusy] = useState(false)
   if (!tag) return null
 
-  const apply = (action: 'enable' | 'disable') => {
+  const apply = async (action: 'enable' | 'disable') => {
+    if (!canOperate || lock.current) return
+    lock.current = true
+    setBusy(true)
     const update =
       action === 'enable' ? handleEnableTagChannels : handleDisableTagChannels
-    void update(tag, queryClient, ownerUserId)
-    setPending(undefined)
+    try {
+      await update(tag, queryClient, ownerUserId)
+    } finally {
+      lock.current = false
+      setBusy(false)
+      setPending(undefined)
+    }
   }
-  const request = (action: 'enable' | 'disable') =>
-    isRoot ? setPending(action) : apply(action)
+  const request = (action: 'enable' | 'disable') => setPending(action)
 
   const handleBatchEdit = () => {
     setCurrentTag(tag)
@@ -87,6 +96,7 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
+              disabled={!canWrite || busy}
               onClick={handleEditTag}
               aria-label={t('Edit Tag')}
             />
@@ -99,7 +109,10 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
 
       <DataTableRowActionMenu ariaLabel={t('Open menu')}>
         {/* Batch Edit */}
-        <DropdownMenuItem onClick={handleBatchEdit}>
+        <DropdownMenuItem
+          disabled={!canWrite || busy}
+          onClick={handleBatchEdit}
+        >
           {t('Batch Edit')}
           <DropdownMenuShortcut>
             <Pencil size={16} />
@@ -109,7 +122,10 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         <DropdownMenuSeparator />
 
         {/* Enable All */}
-        <DropdownMenuItem onClick={() => request('enable')}>
+        <DropdownMenuItem
+          disabled={!canOperate || busy}
+          onClick={() => request('enable')}
+        >
           {t('Enable All')}
           <DropdownMenuShortcut>
             <Power size={16} />
@@ -117,7 +133,10 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         </DropdownMenuItem>
 
         {/* Disable All */}
-        <DropdownMenuItem onClick={() => request('disable')}>
+        <DropdownMenuItem
+          disabled={!canOperate || busy}
+          onClick={() => request('disable')}
+        >
           {t('Disable All')}
           <DropdownMenuShortcut>
             <PowerOff size={16} />
@@ -128,7 +147,7 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         <ConfirmDialog
           open
           onOpenChange={(open) => {
-            if (!open) setPending(undefined)
+            if (!open && !busy) setPending(undefined)
           }}
           title={t('Confirm Batch Update')}
           desc={
@@ -144,7 +163,8 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
           confirmText={
             pending === 'enable' ? t('Enable All') : t('Disable All')
           }
-          handleConfirm={() => apply(pending)}
+          isLoading={busy}
+          handleConfirm={() => void apply(pending)}
           destructive={pending === 'disable'}
         />
       )}

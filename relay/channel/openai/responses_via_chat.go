@@ -72,6 +72,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	defer service.CloseResponseBodyGracefully(resp)
 
 	info.UsageEvidence.Observed = true
+	var progress service.StreamProgress
 	var reportedUsageFrame string
 	var deliveredTool bool
 	responseID := helper.GetResponseID(c)
@@ -138,6 +139,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 
 		if failure := chatStreamFailure(info, data); failure != nil {
+			progress.Frames++
 			// Do not inject standalone error counters into the converted
 			// response.failed or its billing snapshot without delivered output.
 			if confirmed := chatFrameUsage(reportedUsageFrame); confirmed != nil {
@@ -169,6 +171,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		progress.Frames++
 		observeChatChunk(info, &chunk, data)
 		if chunk.Usage != nil && (reportedUsageFrame == "" || service.ValidUsage(chunk.Usage)) {
 			reportedUsageFrame = data
@@ -208,6 +211,20 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	usage := state.Usage()
 	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
+	if noUpstreamUsage && upstreamFailure == nil {
+		if reported := chatFrameUsage(reportedUsageFrame); reported != nil {
+			usage = relayconvert.UsageFromChatUsage(reported)
+			state.SetUsage(usage)
+			noUpstreamUsage = false
+		}
+	}
+	info.StreamStatus.RequireTerminal()
+	progress.Output = deliveredTool || state.UsageText() != ""
+	truncated, allowEstimate := progress.Finish(info, true, !noUpstreamUsage)
+	if truncated {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		failResponsesStream("upstream_stream_truncated", streamFailure(info))
+	}
 	if upstreamFailure != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		if noUpstreamUsage && state.UsageText() == "" {
@@ -217,10 +234,13 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 	if noUpstreamUsage {
+		if !allowEstimate {
+			return &dto.Usage{}, nil
+		}
 		usage = estimatedTextUsage(c, info, state.UsageText())
 		state.SetUsage(usage)
 	}
-	if upstreamFailure != nil || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if upstreamFailure != nil || truncated || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 

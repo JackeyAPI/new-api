@@ -89,10 +89,15 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
 }
 
-// RecordRelayErrorLog writes the error log of a failed relay request when
-// error logs are on. channelId is 0 for a request that reached no channel.
+// RecordRelayErrorLog keeps failed attempts out of consumption totals. An
+// interrupted buffered attempt can exit before settlement. With only billing
+// logs enabled, retain its structured evidence, never the raw error message.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
-	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
+	if !types.IsRecordErrorLog(err) {
+		return
+	}
+	evidenceOnly := !constant.ErrorLogEnabled
+	if evidenceOnly && (!common.LogConsumeEnabled || relayInfo == nil || relayInfo.UsageEvidence.Review == nil) {
 		return
 	}
 	userId := c.GetInt("id")
@@ -112,13 +117,17 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		other.SetAdmin("content_filter", true)
 	}
 	appendRelayLogAdminInfo(c, relayInfo, other, model.LogTypeError)
-	appendRequestPluginRecord(relayInfo, other)
-	AppendResponseModelLogInfo(relayInfo, other)
-	AppendTaskPluginContextAuditInfo(c, other)
+	content := "Interrupted upstream response"
+	if !evidenceOnly {
+		content = err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...)
+		appendRequestPluginRecord(relayInfo, other)
+		AppendResponseModelLogInfo(relayInfo, other)
+		AppendTaskPluginContextAuditInfo(c, other)
+	}
 	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
 	if startTime.IsZero() {
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, content, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 }

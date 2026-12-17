@@ -214,6 +214,10 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 	})
 }
 
+func invalidSelfServiceUsername(name string) bool {
+	return strings.IndexFunc(name, func(r rune) bool { return r == '%' || r < 32 || r == 127 }) >= 0
+}
+
 func Register(c *gin.Context) {
 	if !common.RegisterEnabled {
 		common.ApiErrorT(c, "New user registration has been disabled by administrator")
@@ -226,6 +230,10 @@ func Register(c *gin.Context) {
 	var user model.User
 	err := common.DecodeJson(c.Request.Body, &user)
 	if err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if invalidSelfServiceUsername(user.Username) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -866,6 +874,11 @@ func UpdateSelf(c *gin.Context) {
 		return
 	}
 
+	// Legacy names may be retained when changing unrelated profile fields.
+	if invalidSelfServiceUsername(user.Username) && user.Username != c.GetString("username") {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	cleanUser := model.User{
 		Id:          c.GetInt("id"),
 		Username:    user.Username,

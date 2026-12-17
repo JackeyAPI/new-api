@@ -228,6 +228,60 @@ test.each([
   }
 )
 
+test('a non-2xx response preserves the server message and releases the error stream', async () => {
+  const data = stream([{ success: false, message: 'Export limit reached' }])
+  const reader = data.getReader()
+  const cancel = vi.spyOn(reader, 'cancel')
+  vi.spyOn(data, 'getReader').mockReturnValue(reader)
+  vi.spyOn(api, 'get').mockRejectedValue({
+    isAxiosError: true,
+    response: { status: 429, data },
+  })
+  const download = vi.spyOn(csv, 'downloadCsv').mockImplementation(() => {})
+  await expect(
+    exportSupplierLogs(filters, new AbortController().signal, () => {})
+  ).rejects.toThrow('Export limit reached')
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(download).not.toHaveBeenCalled()
+})
+
+test('aborting a pending non-2xx body cancels the reader without saving a file', async () => {
+  const cancel = vi.fn()
+  const data = new ReadableStream<Uint8Array>({ cancel })
+  vi.spyOn(api, 'get').mockRejectedValue({
+    isAxiosError: true,
+    response: { status: 503, data },
+  })
+  const download = vi.spyOn(csv, 'downloadCsv').mockImplementation(() => {})
+  const controller = new AbortController()
+  const pending = exportSupplierLogs(filters, controller.signal, () => {})
+  await waitFor(() => expect(data.locked).toBe(true))
+  controller.abort()
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(data.locked).toBe(false)
+  expect(download).not.toHaveBeenCalled()
+})
+
+test('a non-2xx body exceeding 64 KiB is cancelled without waiting for EOF', async () => {
+  const cancel = vi.fn()
+  const data = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(65537))
+    },
+    cancel,
+  })
+  const error = Object.assign(new Error('Gateway unavailable'), {
+    isAxiosError: true,
+    response: { status: 503, data },
+  })
+  vi.spyOn(api, 'get').mockRejectedValue(error)
+  await expect(
+    exportSupplierLogs(filters, new AbortController().signal, () => {})
+  ).rejects.toBe(error)
+  expect(cancel).toHaveBeenCalledOnce()
+})
+
 test('closing a dialog during download releases the stream, even before the first complete row', async () => {
   const { get, download, user } = fixture()
   await user.click(screen.getByRole('button', { name: 'Channel logs' }))
@@ -241,6 +295,20 @@ test('closing a dialog during download releases the stream, even before the firs
   await user.keyboard('{Escape}')
   await waitFor(() => expect(cancel).toHaveBeenCalledOnce())
   expect(download).not.toHaveBeenCalled()
+})
+
+test('future log end times stop at the current second without accepting a future start', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(filters.end_timestamp * 1000 + 999)
+  const input = {
+    ...supplierLogDefaults(),
+    start: '2025-12-10T00:00:01',
+    end: '2025-12-10T23:59:59',
+  }
+  expect(supplierLogParams(input, 7)).toEqual({
+    start_timestamp: filters.start_timestamp,
+    end_timestamp: filters.end_timestamp,
+  })
+  expect(() => supplierLogParams({ ...input, start: input.end }, 7)).toThrow()
 })
 
 test('one-second queries accept the same endpoints and include both request identifiers', () => {

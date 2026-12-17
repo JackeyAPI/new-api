@@ -81,3 +81,37 @@ func TestCountCutsOnlyLongRuns(t *testing.T) {
 		assert.InEpsilon(t, exact, Count("gpt-5.6-sol", text), 0.005)
 	}
 }
+
+func TestEstimatePromptRunBoundary(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	var ascii strings.Builder
+	for i := 0; i < 128; i++ {
+		ascii.WriteByte(byte(i))
+	}
+	for _, text := range []string{
+		ascii.String(), "func main() { println(42) }\n你好🌐", strings.Repeat("四", 90),
+		strings.Repeat("a", 32) + strings.Repeat("1", 32),
+		strings.Repeat("0", 32) + " " + strings.Repeat("0", 30),
+	} {
+		n, guarded := EstimatePrompt(model, text)
+		require.False(t, guarded)
+		require.Equal(t, Estimate(model, text), n)
+	}
+	for _, tc := range []struct {
+		text string
+		want int
+	}{
+		{strings.Repeat("1", 33), 11},
+		{strings.Repeat("B", 33), 9},
+		{strings.Repeat("ก", 33), 33},
+		{strings.Repeat("a", 32) + "ก" + "a", 10},
+		{strings.Repeat("1", 30000), 10000},
+	} {
+		n, guarded := EstimatePrompt(model, tc.text)
+		require.True(t, guarded)
+		require.Equal(t, tc.want, n)
+		n, guarded = EstimatePrompt("claude-3-5-sonnet", tc.text)
+		require.False(t, guarded)
+		require.Equal(t, Estimate("claude-3-5-sonnet", tc.text), n)
+	}
+}

@@ -327,3 +327,13 @@ it.each([
     )
   }
 )
+
+it('rejects a stale checked ID instead of offering to multiply the page', async () => {
+  const { user, post } = setup(ROLE.SUPER_ADMIN, [1, 999])
+  await user.click(screen.getByText('Batch weights'))
+  expect(
+    await screen.findByText('Channel weights changed. Refresh and try again.')
+  ).toBeVisible()
+  expect(screen.queryByLabelText('Scope')).toBeNull()
+  expect(post).not.toHaveBeenCalled()
+})

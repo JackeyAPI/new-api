@@ -111,9 +111,9 @@ var (
 	systemTaskWakeup = make(chan struct{}, 1)
 )
 
-// notifySystemTaskRunner wakes the runner without blocking. If a wakeup is
+// NotifySystemTaskRunner wakes the runner without blocking. If a wakeup is
 // already pending it is a no-op, which is fine since one pass drains all work.
-func notifySystemTaskRunner() {
+func NotifySystemTaskRunner() {
 	select {
 	case systemTaskWakeup <- struct{}{}:
 	default:
@@ -192,7 +192,7 @@ func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
 		}
 		return nil, err
 	}
-	notifySystemTaskRunner()
+	NotifySystemTaskRunner()
 	return task, nil
 }
 
@@ -216,7 +216,7 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 		}
 		return nil, false, err
 	}
-	notifySystemTaskRunner()
+	NotifySystemTaskRunner()
 	return task, true, nil
 }
 
@@ -250,7 +250,13 @@ func runSystemTaskClaimPass(runnerID string) {
 		dispatchHandler := handler
 		dispatchTask := claimedTask
 		gopool.Go(func() {
-			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
+			ctx := context.Background()
+			if bounded, ok := dispatchHandler.(interface{ ExecutionTimeout() time.Duration }); ok {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, bounded.ExecutionTimeout())
+				defer cancel()
+			}
+			runWithLeaseHeartbeat(ctx, dispatchTask, runnerID, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
 		})
@@ -304,10 +310,9 @@ func runSystemTaskScheduler() {
 }
 
 // runWithLeaseHeartbeat renews the per-type lock on a background ticker while
-// fn runs. The TTL is a crash-detection window, not a task time limit: an
-// arbitrarily long handler stays alive as long as the heartbeat succeeds.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancel(context.Background())
+// fn runs. A handler deadline stops both execution and lease renewal.
+func runWithLeaseHeartbeat(parent context.Context, task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	interval := systemTaskLockTTL / 3
@@ -316,14 +321,15 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	done := make(chan struct{})
-
 	go func() {
 		for {
 			select {
-			case <-done:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				if err := model.RenewSystemTaskLock(task.TaskID, runnerID, systemTaskLockUntil()); err != nil {
 					cancel()
 					return
@@ -333,7 +339,6 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}()
 
 	fn(ctx)
-	close(done)
 }
 
 func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID string) {

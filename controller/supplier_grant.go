@@ -99,7 +99,7 @@ func supplierAuthority(raw string) string {
 		return ""
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		if !service.IsOwnedPublicIP(ip) {
 			return ""
 		}
 		return authority

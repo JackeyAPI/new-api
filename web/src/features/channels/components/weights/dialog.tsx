@@ -40,14 +40,26 @@ import { commitWeights, loadWeights, previewWeights } from './requests'
 import { WeightPreview } from './rows'
 import { useWeightLabels } from './use-weight-labels'
 
-export function WeightButton(props: Selection) {
+export function WeightButton(props: Selection & { disabled?: boolean }) {
   const { t } = useTranslation()
   const root = useAuthStore((s) => s.auth.user?.role === ROLE.SUPER_ADMIN)
   const [selection, setSelection] = useState<Selection>()
   if (!root) return null
   return (
     <>
-      <Button size='sm' variant='outline' onClick={() => setSelection(props)}>
+      <Button
+        size='sm'
+        variant='outline'
+        disabled={props.disabled}
+        title={
+          props.disabled
+            ? t(
+                'Some selected channels are hidden. Expand the tag or reselect visible channels.'
+              )
+            : undefined
+        }
+        onClick={() => setSelection(props)}
+      >
         <Scale aria-hidden />
         {t('Batch weights')}
       </Button>

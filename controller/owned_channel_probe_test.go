@@ -371,12 +371,12 @@ func TestAutomationLocalProbeDeferral(t *testing.T) {
 	budget := probeSupplierStream(ctx, &ch)
 	common.RedisEnabled = true
 	unavailable := probeSupplierStream(ctx, &ch)
-	for range cap(ownedProbeBatches) {
-		ownedProbeBatches <- struct{}{}
+	for range cap(platformProbeBatches) {
+		platformProbeBatches <- struct{}{}
 	}
 	busy := probeSupplierStream(ctx, &ch)
-	for range cap(ownedProbeBatches) {
-		<-ownedProbeBatches
+	for range cap(platformProbeBatches) {
+		<-platformProbeBatches
 	}
 	row := automationRow{Status: common.ChannelStatusManuallyDisabled, Phase: "isolated", Baseline: 100, NextProbeAt: 1000, Probes: 1, CooldownStep: 2}
 	info := map[string]any{"automation_transient": "1"}
@@ -429,4 +429,31 @@ func TestOwnedProbeManualBatchDeadline(t *testing.T) {
 		assert.Equal(t, 1, results[13].Skipped)
 		assert.Zero(t, results[13].Failed)
 	})
+}
+
+func TestOwnedProbeSupplierSlotsDoNotBlockPlatform(t *testing.T) {
+	previous := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	const owner = 82998
+	ch := &model.Channel{OwnerUserID: owner, Type: constant.ChannelTypeOpenAI, BaseURL: new("https://1.1.1.1"), Key: "fixture", Models: "gpt-5.2"}
+	release, ok := acquireProbeBatch(ownedProbeManual, owner)
+	require.True(t, ok)
+	defer release()
+	_, ok = acquireProbeBatch(ownedProbeBackground, owner)
+	require.False(t, ok)
+	releaseSecond, ok := acquireProbeBatch(ownedProbeBackground, owner+1)
+	require.True(t, ok)
+	defer releaseSecond()
+	_, ok = acquireProbeBatch(ownedProbeManual, owner+2)
+	require.False(t, ok)
+	ctx := context.WithValue(t.Context(), OwnedProbeTransportKey{}, probeTestTransport(probeTestSuccess))
+	results, err := runOwnedChannelProbes(ctx, ch, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "busy", results[0].SkippedReason)
+	releaseV7, ok := acquireProbeBatch(ownedProbeRecovery, owner)
+	require.True(t, ok)
+	defer releaseV7()
+	require.NoError(t, verifyOwnedChannel(ctx, ch, nil))
 }

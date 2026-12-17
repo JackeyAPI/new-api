@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { PaginationState } from '@tanstack/react-table'
+import { isAxiosError } from 'axios'
 import { t } from 'i18next'
 import { z } from 'zod'
 
@@ -93,7 +94,6 @@ function parseLocalTime(value: string) {
   if (
     !Number.isSafeInteger(seconds) ||
     seconds <= 0 ||
-    seconds > Date.now() / 1000 ||
     supplierLogTime(seconds) !== canonical
   ) {
     throw new Error(t('Invalid parameters'))
@@ -106,7 +106,7 @@ export function supplierLogParams(
   maxDays: number
 ) {
   const start = parseLocalTime(input.start)
-  const end = parseLocalTime(input.end)
+  const end = Math.min(parseLocalTime(input.end), Math.floor(Date.now() / 1000))
   if (!['0', '2', '5'].includes(input.type)) {
     throw new Error(t('Invalid parameters'))
   }
@@ -187,18 +187,65 @@ const exportColumns = [
   'upstream_request_id',
 ] as const
 
+// The fetch adapter also returns a stream for rejected HTTP responses.
+async function exportError(
+  error: unknown,
+  signal: AbortSignal
+): Promise<never> {
+  if (
+    !isAxiosError<ReadableStream<Uint8Array>>(error) ||
+    !(error.response?.data instanceof ReadableStream)
+  ) {
+    throw error
+  }
+  const reader = error.response.data.getReader()
+  const cancel = () => void reader.cancel().catch(() => undefined)
+  signal.addEventListener('abort', cancel, { once: true })
+  const bytes = new Uint8Array(64 * 1024)
+  let length = 0
+  let payload: unknown
+  try {
+    signal.throwIfAborted()
+    while (length < bytes.length) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (done) break
+      if (value.byteLength > bytes.length - length) throw error
+      bytes.set(value, length)
+      length += value.length
+    }
+    payload = JSON.parse(new TextDecoder().decode(bytes.subarray(0, length)))
+  } catch {
+    signal.throwIfAborted()
+    throw error
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    cancel()
+    reader.releaseLock()
+  }
+  throw createServerError(
+    {
+      response: { data: payload, status: error.response.status },
+      cause: error,
+    },
+    t('Failed to export logs')
+  )
+}
+
 export async function exportSupplierLogs(
   filters: SupplierLogFilters,
   signal: AbortSignal,
   onProgress: (count: number) => void
 ) {
-  const { data } = await api.get<ReadableStream<Uint8Array>>(`${path}/export`, {
-    params: filters,
-    signal,
-    disableDuplicate: true,
-    adapter: 'fetch',
-    responseType: 'stream',
-  })
+  const { data } = await api
+    .get<ReadableStream<Uint8Array>>(`${path}/export`, {
+      params: filters,
+      signal,
+      disableDuplicate: true,
+      adapter: 'fetch',
+      responseType: 'stream',
+    })
+    .catch((error: unknown) => exportError(error, signal))
   const reader = data.getReader()
   const decoder = new TextDecoder('utf-8', { fatal: true })
   const chunks = [toCsvLine(['time_utc+8', ...exportColumns])]
@@ -257,6 +304,7 @@ export async function exportSupplierLogs(
   } finally {
     signal.removeEventListener('abort', cancel)
     cancel()
+    reader.releaseLock()
   }
   signal.throwIfAborted()
   downloadCsv(

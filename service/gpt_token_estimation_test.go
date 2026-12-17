@@ -147,12 +147,16 @@ func TestAstraFastFallbackRechecksLongInputs(t *testing.T) {
 	}{
 		{"overestimate", text.String(), "standard", 203000, 812000},
 		{"exact boundary", strings.Repeat("123", 272000), "standard", 272000, 1088000},
-		{"underestimate", strings.Repeat("123", 272001), "long_context", 272001, 2176008},
+		{"above boundary", strings.Repeat("123", 272001), "long_context", 272001, 2176008},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := prepare(t, tc.prompt)
 			initial := info.GetEstimatePromptTokens()
-			require.Equal(t, tc.name == "overestimate", initial > 272000)
+			if tc.name == "overestimate" {
+				require.Greater(t, initial, 272000)
+			} else {
+				require.Equal(t, tc.tokens, initial)
+			}
 			require.False(t, info.PromptRecounted())
 			acc := NewResponsesUsageAccumulator(info)
 			acc.Observe(&dto.ResponsesStreamResponse{Type: "response.created"}, nil)
@@ -203,7 +207,9 @@ func TestAstraFastFallbackModelScope(t *testing.T) {
 	require.True(t, ok)
 	oldPrice, ok := billing_setting.GetBuiltinBillingExpr("gpt-6-astra")
 	require.True(t, ok)
-	input, err := common.Marshal(strings.Repeat("123", 90667))
+	// Use ordinary runs here so the long-run guard cannot mask tier selection.
+	prompt := strings.Repeat("1234567890123456789 ", 14000)
+	input, err := common.Marshal(prompt)
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		model, expression string
@@ -230,17 +236,59 @@ func TestAstraFastFallbackModelScope(t *testing.T) {
 			n, err := EstimateRequestToken(c, req.GetTokenCountMeta(), info, operation_setting.EstimateFast)
 			require.NoError(t, err)
 			info.SetEstimatePromptTokens(n)
-			require.Less(t, n, 90667)
+			require.Less(t, n, tokenkit.Count(tc.model, prompt))
 			// Pricing is frozen after estimation. Never infer a price from a deployment name.
 			if tc.expression != "" {
 				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression)}
 			}
 			want := n
 			if tc.want {
-				want = 90667
+				want = tokenkit.Count(tc.model, prompt)
 			}
 			require.Equal(t, want, info.FallbackPromptTokens())
 			require.Equal(t, tc.want, info.PromptRecounted())
+			require.Equal(t, n, info.GetEstimatePromptTokens())
+		})
+	}
+}
+
+func TestFastLongRunsUseEvidenceBeforeCounting(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+	for _, tt := range []struct {
+		name, unit string
+		n, want    int
+		long       bool
+	}{
+		{"normal", "a", 32, 0, false}, {"numbers", "1", 30000, 10000, true}, {"letters", "x", 30000, 7500, true}, {"thai", "ก", 30000, 30000, true}, {"ordinary code", "const year = 2026; // 你好\n", 500, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			text := strings.Repeat(tt.unit, tt.n)
+			raw, err := common.Marshal(text)
+			require.NoError(t, err)
+			req := &dto.OpenAIResponsesRequest{Model: model, Input: raw}
+			info := &relaycommon.RelayInfo{Request: req, OriginModelName: model, RelayMode: relayconstant.RelayModeResponses, RelayFormat: types.RelayFormatOpenAIResponses, StreamStatus: relaycommon.NewStreamStatus()}
+			n, err := EstimateRequestToken(c, req.GetTokenCountMeta(), info, operation_setting.EstimateFast)
+			require.NoError(t, err)
+			info.SetEstimatePromptTokens(n)
+			if tt.long {
+				require.Equal(t, tt.want, n)
+			} else {
+				require.Equal(t, tokenkit.Estimate(model, text), n)
+			}
+			acc := NewResponsesUsageAccumulator(info)
+			acc.Observe(&dto.ResponsesStreamResponse{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Usage: &dto.Usage{InputTokens: 538, OutputTokens: 11, TotalTokens: 549}}}, nil)
+			require.Equal(t, 538, acc.Finish().PromptTokens)
+			require.False(t, info.PromptRecounted())
+			expected := n
+			if tt.long {
+				expected = tokenkit.Count(model, text)
+			}
+			require.Equal(t, expected, info.FallbackPromptTokens())
+			require.Equal(t, tt.long, info.PromptRecounted())
+			req.Input = nil // the second call must use the scalar cached on the request
+			require.Equal(t, expected, info.FallbackPromptTokens())
 			require.Equal(t, n, info.GetEstimatePromptTokens())
 		})
 	}

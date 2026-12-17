@@ -13,6 +13,112 @@ import (
 	"github.com/QuantumNous/new-api/tokenkit"
 )
 
+// StreamProgress belongs to one attempt, not the whole request. The scanner's
+// raw line count includes malformed frames and may span multiple attempts.
+type StreamProgress struct {
+	Frames int
+	Output bool
+}
+
+func (p *StreamProgress) ObserveResponse(event *dto.ResponsesStreamResponse) {
+	p.Frames++
+	if p.Output {
+		return
+	}
+	switch event.Type {
+	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta",
+		"response.custom_tool_call_input.delta", "response.audio.delta", "response.output_audio.delta":
+		p.Output = event.Delta != ""
+	case "response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done":
+		p.Output = event.Text != nil && *event.Text != ""
+	case "response.function_call_arguments.done":
+		p.Output = event.Arguments != nil && *event.Arguments != ""
+	case dto.ResponsesOutputTypeItemAdded, dto.ResponsesOutputTypeItemDone:
+		if item := event.Item; item != nil {
+			switch item.Type {
+			case dto.BuildInCallFunctionCall, "custom_tool_call":
+				p.Output = item.Name != "" || len(item.Arguments) > 0 || len(item.Input) > 0
+			case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall, "mcp_call", "code_interpreter_call", "computer_call":
+				p.Output = event.Type == dto.ResponsesOutputTypeItemDone && item.Status != "failed"
+			case dto.ResponsesOutputTypeImageGenerationCall:
+				p.Output = item.Status == "completed" && item.Result != ""
+			case "message", "reasoning":
+				for _, part := range item.Content {
+					p.Output = p.Output || part.Text != ""
+				}
+				for _, part := range item.Summary {
+					p.Output = p.Output || part.Text != ""
+				}
+			}
+		}
+	}
+}
+
+// A completed stream can still be missing its usage. Keep this separate from
+// both transport truncation and an explicitly reported zero.
+func (p StreamProgress) reviewTerminal(info *relaycommon.RelayInfo) {
+	e := &info.UsageEvidence
+	if e.Review != nil || !e.Observed {
+		return
+	}
+	var reason string
+	switch {
+	case !e.HasUsage:
+		reason = "missing_usage"
+	case e.Input < 0 || e.Output < 0:
+		reason = "partial_usage"
+	case e.Input == 0 && e.Output == 0:
+		reason = "explicit_zero"
+	default:
+		return
+	}
+	e.Review = &relaycommon.UsageReview{Reason: reason, Frames: p.Frames, OutputObserved: p.Output}
+}
+
+// Finish separates an interrupted upstream from a client leaving after
+// generation started. It never treats a transport EOF as a protocol success.
+// Chat also accepts [DONE] after actual output or a usage snapshot.
+func (p StreamProgress) Finish(info *relaycommon.RelayInfo, chat, reported bool) (truncated, allowEstimate bool) {
+	s := info.StreamStatus
+	outcome := s.OutcomeSnapshot()
+	allowEstimate = p.Output || p.Frames > 0
+	var reason string
+	switch {
+	case outcome.Response == relaycommon.ResponseOutcomeFailed:
+		reason = "upstream_failed"
+		allowEstimate = p.Output
+	case outcome.Response == relaycommon.ResponseOutcomeCancelled:
+		reason = "response_cancelled"
+	case outcome.Response != relaycommon.ResponseOutcomeUnknown:
+		p.reviewTerminal(info)
+		return false, allowEstimate
+	case outcome.EndReason == relaycommon.StreamEndReasonNone:
+		// No transport result yet (e.g. standalone accumulator).
+		return false, allowEstimate
+	case outcome.EndReason == relaycommon.StreamEndReasonClientGone:
+		reason = "client_disconnect"
+	case outcome.EndReason == relaycommon.StreamEndReasonPingFail || outcome.EndReason == relaycommon.StreamEndReasonHandlerStop:
+		reason = "downstream_interrupted"
+		allowEstimate = p.Output
+	case chat && outcome.EndReason == relaycommon.StreamEndReasonDone && (p.Output || reported):
+		s.MarkCompleted()
+		p.reviewTerminal(info)
+		return false, allowEstimate
+	default:
+		truncated, allowEstimate = true, p.Output
+		reason = "upstream_truncated"
+		if !p.Output && !reported {
+			reason = "upstream_empty"
+		}
+		s.MarkFailed("upstream_stream_truncated", "upstream_error", 0)
+	}
+	if outcome.EndReason != relaycommon.StreamEndReasonNone {
+		info.UsageEvidence.Review = &relaycommon.UsageReview{Reason: reason, Frames: p.Frames, OutputObserved: p.Output}
+	}
+	return truncated, allowEstimate
+}
+
 // ResponsesUsageAccumulator owns the accounting facts for one Responses stream.
 // HTTP SSE and WebSocket transports feed the same events into it, then settle
 // Finish's usage through the normal text billing path, including interrupted
@@ -23,7 +129,8 @@ type ResponsesUsageAccumulator struct {
 	outputText     strings.Builder
 	imageCounter   relaycommon.ImageGenerationCallCounter
 	imageCommitted bool
-	started        bool
+	progress       StreamProgress
+	truncated      bool
 	finished       bool
 }
 
@@ -44,7 +151,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 			a.info.UsageEvidence.ResponseID = relaycommon.UpstreamLogID(event.Response.ID)
 		}
 	}
-	a.started = true
+	a.progress.ObserveResponse(event)
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
@@ -72,7 +179,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		}
 		a.imageCounter.Commit(a.info)
 		a.imageCommitted = true
-	case "response.output_text.delta", "response.function_call_arguments.delta",
+	case "response.output_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.refusal.delta":
 		// Every delta kind here is generated output that upstream bills as
 		// output tokens, so all of them feed the missing-usage estimate.
@@ -99,6 +206,8 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 }
 
+func (a *ResponsesUsageAccumulator) Truncated() bool { return a.truncated }
+
 func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	if a.finished {
 		return a.usage
@@ -116,10 +225,10 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 			a.info.UsageEvidence.EstimatedOutput = a.usage.CompletionTokens > 0
 		}
 	}
-	// Upstream bills the prompt as soon as it starts generating, so a stream
-	// that produced any event but no usage still owes its input tokens unless
-	// upstream reported an explicit failure.
-	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
+	a.progress.Output = a.progress.Output || a.outputText.Len() != 0
+	var allowEstimate bool
+	a.truncated, allowEstimate = a.progress.Finish(a.info, false, ValidUsage(a.usage))
+	billsPrompt := a.usage.CompletionTokens != 0 || allowEstimate
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.FallbackPromptTokens()
 		a.info.UsageEvidence.EstimatedInput = a.usage.PromptTokens > 0

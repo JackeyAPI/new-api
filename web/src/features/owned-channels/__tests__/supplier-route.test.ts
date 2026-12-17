@@ -42,6 +42,18 @@ it.each(['', ' \n\t'])(
 it.each([
   ',',
   ' ， , ',
+  'api.localhost:443',
+  '127.0.0.1',
+  '10.10.1.2:443',
+  '172.23.4.5',
+  '192.168.2.10',
+  '169.254.169.254',
+  '100.64.0.1',
+  '[::1]:443',
+  '[fc01::1]',
+  '[fe80::1]',
+  '[2606:4700::1111]:65536',
+  '[2001:::1]',
   'api.vendor.example:99999',
   '*.vendor.example',
   'https://api.vendor.example',
@@ -54,6 +66,14 @@ it.each([
   expect(parsed.error?.issues[0].message).toBe(
     'Enter up to 128 exact hostnames without schemes, paths or wildcards.'
   )
+})
+it.each([
+  '[2606:4700:4700::1111]',
+  '[2001:4860:4860::8888]:8443',
+  '8.8.8.8:443',
+  '172.32.0.1',
+])('allows public literal upstreams %s', (hosts) => {
+  expect(supplierGrantForm.safeParse({ ...grant, hosts }).success).toBe(true)
 })
 it('allows 128 distinct hosts and rejects any extra host', () => {
   const hosts = Array.from({ length: 128 }, (_, i) => `h${i}.example`).join(

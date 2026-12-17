@@ -98,21 +98,21 @@ function buildSearchSourceKey(values: {
   upstreamRequestId?: unknown
   type?: unknown
 }) {
-  return [
-    values.startTime,
-    values.endTime,
-    values.channel,
-    values.owner_user_id,
-    values.model,
-    values.token,
-    values.group,
-    values.username,
-    values.requestId,
-    values.upstreamRequestId,
-    Array.isArray(values.type) ? values.type.join(',') : values.type,
-  ]
-    .map((value) => String(value ?? ''))
-    .join('\u001f')
+  return JSON.stringify(
+    [
+      values.startTime,
+      values.endTime,
+      values.channel,
+      values.owner_user_id,
+      values.model,
+      values.token,
+      values.group,
+      values.username,
+      values.requestId,
+      values.upstreamRequestId,
+      Array.isArray(values.type) ? values.type.join(',') : values.type,
+    ].map((value) => String(value ?? ''))
+  )
 }
 
 interface CommonLogsFilterBarProps<TData> {
@@ -214,6 +214,18 @@ export function CommonLogsFilterBar<TData>(
     [isAdmin, isRootView, activeDraft.filters]
   )
   const logType = activeDraft.logType
+  const exportPending =
+    logType !== searchState.logType ||
+    buildSearchSourceKey({
+      ...activeDraft.filters,
+      startTime: activeDraft.filters.startTime?.getTime(),
+      endTime: activeDraft.filters.endTime?.getTime(),
+    }) !==
+      buildSearchSourceKey({
+        ...searchState.filters,
+        startTime: searchState.filters.startTime?.getTime(),
+        endTime: searchState.filters.endTime?.getTime(),
+      })
 
   const handleChange = useCallback(
     (
@@ -534,9 +546,7 @@ export function CommonLogsFilterBar<TData>(
       compactMobile
       stats={statsBar}
       actionStart={sensitiveToggle}
-      actionEnd={
-        <ExportLogsDialog ownerPending={filters.owner_user_id !== ownerId} />
-      }
+      actionEnd={<ExportLogsDialog filtersPending={exportPending} />}
       primaryFilters={
         <>
           {dateRangeFilter}

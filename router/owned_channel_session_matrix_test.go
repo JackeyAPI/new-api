@@ -406,6 +406,23 @@ func (m sessionMatrix) verifyBatchWeightAccess(root, admin, supplier *matrixSess
 	legacy := &matrixSession{name: "root-legacy", token: suffix[:32]}
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", rootID).Update("access_token", legacy.token).Error)
 	m.call(delegated, "GET", "/api/channel/priority/order", "", "", 200, true)
+	// Check the actual scoped access-token route; no fleet coverage means
+	// incomplete minutes even when there are no CloudWatch events.
+	t.Setenv("JACKEY_V7_COUNTER_REPLICAS", "0")
+	countsPath := fmt.Sprintf("/api/channel/sku-5648/automation/counts?end=%d", time.Now().Unix()/60*60)
+	rawCounts := m.call(delegated, "GET", countsPath, "", "", 200, true)
+	var window struct {
+		Minutes []struct {
+			Complete bool `json:"complete"`
+		} `json:"minutes"`
+	}
+	require.NoError(t, common.Unmarshal(rawCounts, &window))
+	require.Len(t, window.Minutes, 5)
+	for _, minute := range window.Minutes {
+		require.False(t, minute.Complete)
+	}
+	m.call(supplier, "GET", countsPath, "", "", 403, false)
+
 	m.call(legacy, "GET", "/api/channel/priority/order", "", "", 200, true)
 	for _, s := range []*matrixSession{admin, supplier, legacy} {
 		m.call(s, "GET", path, "", "", 403, false)

@@ -39,6 +39,7 @@ import {
   useDataTable,
   useDataTableViewMode,
 } from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -262,30 +263,34 @@ export function ChannelsTable() {
     p: pagination.pageIndex + 1,
     page_size: pagination.pageSize,
   }
-  const { data, isLoading, isFetching, refetch } = useQuery({
-    queryKey: channelsQueryKeys.list({ ...listParams, isRoot }),
-    queryFn: async () => {
-      const response = requireServerSuccess(
-        await (shouldSearch
-          ? searchChannels(listParams)
-          : getChannels(listParams))
-      )
-      // Never present selectable cross-owner rows if an older node ignores the filter.
-      if (
-        ownerUserId !== undefined &&
-        response.data?.items?.some(
-          (channel) => channel.owner_user_id !== ownerUserId
+  const { data, isLoading, isFetching, isPlaceholderData, isError, refetch } =
+    useQuery({
+      queryKey: channelsQueryKeys.list({ ...listParams, isRoot }),
+      queryFn: async () => {
+        const response = requireServerSuccess(
+          await (shouldSearch
+            ? searchChannels(listParams)
+            : getChannels(listParams))
         )
-      ) {
-        throw createServerError(
-          undefined,
-          t('Failed to fetch channels. Please try again later')
-        )
-      }
-      return response
-    },
-    placeholderData: (previousData) => previousData,
-  })
+        // Never present selectable cross-owner rows if an older node ignores the filter.
+        if (
+          ownerUserId !== undefined &&
+          response.data?.items?.some(
+            (channel) => channel.owner_user_id !== ownerUserId
+          )
+        ) {
+          throw createServerError(
+            undefined,
+            t('Failed to fetch channels. Please try again later')
+          )
+        }
+        return response
+      },
+      placeholderData:
+        batchMode || ownerUserId !== undefined
+          ? undefined
+          : (previousData) => previousData,
+    })
 
   // Apply tag aggregation if tag mode is enabled
   const channels = useMemo(() => {
@@ -417,11 +422,32 @@ export function ChannelsTable() {
     ensurePageInRange,
   })
 
+  const selectionScope = JSON.stringify([
+    listParams,
+    batchMode,
+    sorting,
+    columnFilters,
+    globalFilter,
+    modelFilter,
+    enableTagMode,
+  ])
   useEffect(() => {
-    if (!batchMode) {
-      table.resetRowSelection()
-    }
-  }, [batchMode, table])
+    table.resetRowSelection()
+  }, [selectionScope, table])
+  const selectedIds = table
+    .getRowModel()
+    .rows.filter(
+      (row) => row.getIsSelected() && !isTagAggregateRow(row.original)
+    )
+    .map((row) => row.original.id)
+  const selectedTotal = Object.values(table.getState().rowSelection).filter(
+    Boolean
+  ).length
+  const selectionInvalid =
+    selectedIds.length !== selectedTotal ||
+    isPlaceholderData ||
+    isLoading ||
+    isError
 
   // Prepare filter options from existing channel types only.
   const typeFilterOptions = useMemo(() => {
@@ -482,17 +508,38 @@ export function ChannelsTable() {
     })),
   ]
 
+  if (isError) {
+    return (
+      <ErrorState
+        action={
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => {
+              resetModelFilterInput()
+              void navigate({ search: (prev) => ({ pageSize: prev.pageSize }) })
+            }}
+          >
+            {t('Reset')}
+          </Button>
+        }
+        onRetry={() => void refetch()}
+        description={t('Failed to fetch channels. Please try again later')}
+      />
+    )
+  }
   return (
     <ChannelPriorityContext.Provider value={dragControls}>
       {priorityActionContainer &&
         createPortal(
           <div className='flex flex-wrap items-center gap-2'>
             <WeightButton
-              checked={Object.entries(table.getState().rowSelection)
-                .filter(
-                  ([key, checked]) => checked && /^channel:\d+$/.test(key)
-                )
-                .map(([key]) => Number(key.slice(8)))}
+              key={
+                selectionScope + JSON.stringify([selectedIds, selectionInvalid])
+              }
+              selectionCount={selectedTotal}
+              disabled={selectionInvalid}
+              checked={selectedIds}
               page={(data?.data?.items ?? []).map((c) => c.id)}
               initial={{
                 owner: ownerUserId?.toString() ?? '',
@@ -670,7 +717,13 @@ export function ChannelsTable() {
             return DISABLED_ROW_DESKTOP
           }}
           bulkActions={
-            batchMode ? <DataTableBulkActions table={table} /> : null
+            batchMode && !selectionInvalid ? (
+              <DataTableBulkActions
+                key={selectedIds.join(',')}
+                table={table}
+                selectedIds={selectedIds}
+              />
+            ) : null
           }
         />
       </div>

@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Delete disabled platform channels across all filters. Supplier channels and channels protected by recovery are kept. This cannot be undone.": "将删除平台所有已禁用的渠道，不受当前筛选条件限制。渠道商的渠道和受恢复机制保护的渠道会保留。此操作无法撤销。",
+    "All channels with this tag across all owners will be updated. Clear the tag to remove it.": "将更新所有归属方下带有此标签的渠道。清空标签即可将其移除。",
     "Channel supplier filter is unavailable. Refresh and try again.": "渠道商筛选暂不可用，请刷新后重试。",
     "Channel supplier": "渠道商",
     "All channel suppliers": "全部渠道商",
@@ -157,6 +159,7 @@
     "Skipped": "已跳过",
     "Subtract points": "减少固定值",
     "Type ID": "渠道类型 ID",
+    "Some selected channels are hidden. Expand the tag or reselect visible channels.": "部分已选渠道已隐藏，请展开标签或重新选择可见渠道。",
     "Channel weights changed. Refresh and try again.": "渠道权重已变化，请刷新后重试。",
     "Channel weight is outside the allowed range.": "渠道权重超出允许范围。",
     "GPT input token estimation": "GPT 输入 Token 预估",
@@ -1643,6 +1646,7 @@
     "Codex credential must be a JSON object with access_token and account_id": "Codex 凭据必须是包含 access_token 和 account_id 的 JSON 对象",
     "Cohere": "Cohere",
     "Collapse": "收起",
+    "Expand all": "全部展开",
     "Collapse all": "全部折叠",
     "Collapse All": "全部收起",
     "Collapse panel": "折叠面板",

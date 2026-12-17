@@ -118,6 +118,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var systemFingerprint string
 	var containStreamUsage bool
 	var failure *types.NewAPIError
+	var progress service.StreamProgress
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var usage = &dto.Usage{}
@@ -141,16 +142,21 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 			lastStreamData = data
 			if failure = chatStreamFailure(info, data); failure != nil {
+				progress.Frames++
 				sr.Stop(nil)
 				return
 			}
 			chunkUsage := observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			if !progress.Output && strings.Contains(data, `"refusal"`) {
+				progress.Output = hasChatRefusal(common.StringToByteSlice(data), "delta.refusal")
+			}
 			if chunkUsage != nil && (reportedUsageFrame == "" || service.ValidUsage(chunkUsage)) {
 				reportedUsageFrame = data
 			}
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
+			} else {
+				progress.Frames++
 			}
 		}
 	})
@@ -173,9 +179,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if billable != nil {
 			usage, containStreamUsage = billable, true
 		}
-	} else if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-		&containStreamUsage, info, &shouldSendLastResp); err != nil {
-		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	} else if lastStreamData != "" {
+		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			shouldSendLastResp = false
+		}
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
@@ -214,9 +222,21 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if reportedUsageFrame != "" && !info.UsageEvidence.ErrorFrame {
 		info.UsageEvidence.ObserveChat(common.StringToByteSlice(reportedUsageFrame))
 	}
+	// A valid independent snapshot can precede the last two frames when
+	// the connection ends without a final usage event.
+	if !containStreamUsage && failure == nil && info.StreamStatus.ResponseOutcome() == "" {
+		if reported := chatFrameUsage(reportedUsageFrame); reported != nil {
+			usage, containStreamUsage, usageFrame = reported, true, reportedUsageFrame
+		}
+	}
+	progress.Output = progress.Output || responseTextBuilder.Len() > 0 || toolCount > 0
+	truncated, allowEstimate := progress.Finish(info, true, containStreamUsage)
+	if truncated {
+		failure = streamFailure(info)
+	}
 	// Do not invent prompt usage for a stream containing only an error.
 	// Text, reasoning and tool output already delivered remain billable.
-	if !containStreamUsage && (failure == nil || responseTextBuilder.Len() > 0 || toolCount > 0) {
+	if !containStreamUsage && allowEstimate {
 		usage = estimatedTextUsage(c, info, responseTextBuilder.String())
 		if toolCount > 0 {
 			usage.CompletionTokens += toolCount * 7
@@ -233,6 +253,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	if failure != nil {
 		writeChatStreamFailure(c, info, failure)
+		return usage, nil
+	}
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
@@ -294,7 +317,8 @@ func observeChatChunk(info *relaycommon.RelayInfo, chunk *dto.ChatCompletionsStr
 			apiErr.Get("type").Str == constant.FinishReasonContentFilter
 	}
 	for _, choice := range chunk.Choices {
-		if choice.FinishReason != nil {
+		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			info.StreamStatus.MarkCompleted()
 			observeChatFinish(info, *choice.FinishReason)
 		}
 	}
@@ -323,7 +347,6 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
 				info.PerformanceBusinessRejection = true
 			}
-			info.StreamStatus.MarkCompleted()
 		}
 		for i, tc := range choice.Delta.ToolCalls {
 			name := strings.TrimSpace(tc.Function.Name)

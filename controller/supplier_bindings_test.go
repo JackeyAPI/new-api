@@ -128,3 +128,36 @@ func TestSupplierProxyWriteIsolation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "secret-proxy")
 }
+
+type supplierRevocationDNS struct{ revoke func() }
+
+func (d supplierRevocationDNS) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	d.revoke()
+	return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
+}
+
+func TestSupplierPATRevokedDuringValidation(t *testing.T) {
+	db := supplierWriteDB(t)
+	tok := model.UserAccessToken{UserId: 1720, Name: "fixture", TokenHash: model.AccessTokenFingerprint("nap_validation_fixture"), ExpiresAt: common.GetTimestamp() + 3600}
+	require.NoError(t, tok.SetScopes([]string{model.SupplierWriteScope}))
+	require.NoError(t, db.Create(&tok).Error)
+	actor := service.AuthIdentity{UserID: 1720, UserAuthVersion: 1, SessionID: model.AccessTokenSessionID(tok.Id), SessionVersion: model.AccessTokenSessionVersion}
+	create := func(ctx context.Context) string {
+		const body = `{"name":"upstream","base_url":"https://upstream.example","keys":"fixture","models":"alpha"}`
+		return supplierSessionCall(ctx, actor, common.RoleChannelAdminUser, CreateOwnedChannel, http.MethodPost, 0, body, "").Body.String()
+	}
+	resolver := supplierRevocationDNS{revoke: func() {}}
+	require.Contains(t, create(service.WithOwnedChannelTestDNS(t.Context(), resolver)), `"success":true`)
+	revoked := false
+	resolver.revoke = func() {
+		if !revoked {
+			require.NoError(t, db.Delete(&tok).Error)
+			revoked = true
+		}
+	}
+	require.Contains(t, create(service.WithOwnedChannelTestDNS(t.Context(), resolver)), `"success":false`)
+	require.True(t, revoked)
+	var count int64
+	require.NoError(t, db.Model(&model.Channel{}).Where("owner_user_id = ?", actor.UserID).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}

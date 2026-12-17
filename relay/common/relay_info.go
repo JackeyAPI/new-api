@@ -87,6 +87,7 @@ type TokenCountMeta struct {
 // Only request-local scalars are retained. Never keep a second copy of the
 // combined prompt or touch remote media again during settlement.
 type astraRecount struct {
+	longRun  bool
 	overhead int
 	tokens   int
 	done     bool
@@ -99,10 +100,21 @@ const astraBoundary = 272000
 // chat framing, tools and media in both bounds. Fast estimates can themselves
 // exceed the byte bound on punctuation-heavy inputs.
 func (info *RelayInfo) PlanAstraRecount(textBytes, fastText, total int) {
+	info.PlanInputRecount(textBytes, fastText, total, false)
+}
+
+// PlanInputRecount does not retain the input or tokenize it during reservation.
+func (info *RelayInfo) PlanInputRecount(textBytes, fastText, total int, longRun bool) {
 	info.recount = nil
 	overhead := total - fastText
-	if info.Request == nil || textBytes <= 0 || total <= astraBoundary && textBytes <= astraBoundary-overhead ||
-		(info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayMode != relayconstant.RelayModeResponses) {
+	if info.Request == nil || textBytes <= 0 || overhead < 0 || (info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayMode != relayconstant.RelayModeResponses) {
+		return
+	}
+	if longRun && tokenkit.ModelFamily(info.OriginModelName) == tokenkit.FamilyOpenAI {
+		info.recount = &astraRecount{overhead: overhead, longRun: true}
+		return
+	}
+	if total <= astraBoundary && textBytes <= astraBoundary-overhead {
 		return
 	}
 	name := strings.TrimPrefix(strings.ToLower(info.OriginModelName), "openai/")
@@ -175,7 +187,7 @@ func (info *RelayInfo) FallbackPromptTokens() int {
 	if !r.done {
 		// The two built-in names also support direct adapter calls without a
 		// billing snapshot. Prefixed names and snapshots require tier pricing.
-		if !strings.EqualFold(info.OriginModelName, "gpt-6.2-astra") && !strings.EqualFold(info.OriginModelName, "gpt-6-astra") && !astraLengthTier(info.TieredBillingSnapshot) {
+		if !r.longRun && !strings.EqualFold(info.OriginModelName, "gpt-6.2-astra") && !strings.EqualFold(info.OriginModelName, "gpt-6-astra") && !astraLengthTier(info.TieredBillingSnapshot) {
 			return info.GetEstimatePromptTokens()
 		}
 		astraFallbackTokenizer.Lock()

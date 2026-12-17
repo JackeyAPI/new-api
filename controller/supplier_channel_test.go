@@ -38,11 +38,27 @@ type supplierWriteReply struct {
 	} `json:"data"`
 }
 
+func seedSupplierSession(t *testing.T, db *gorm.DB, id int) {
+	t.Helper()
+	require.NoError(t, db.Create(&model.UserSession{
+		SID: fmt.Sprintf("fixture-supplier-%d", id), UserID: id, UserAuthVersion: 1, Version: 1,
+		Status: model.UserSessionStatusActive, RefreshHash: fmt.Sprintf("fixture-%d", id),
+		LoginMethod: "password", ExpiresAt: common.GetTimestamp() + 3600,
+	}).Error)
+}
+
+func setSupplierSession(c *gin.Context, id int) {
+	c.Set("session_id", fmt.Sprintf("fixture-supplier-%d", id))
+	c.Set("auth_version", int64(1))
+	c.Set("session_version", int64(1))
+}
+
 func supplierWriteDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := setupManageUserTestDB(t)
 	for _, id := range []int{1720, 1721} {
 		require.NoError(t, db.Create(&model.User{Id: id, AffCode: strconv.Itoa(id), Username: "provider" + strconv.Itoa(id), Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+		seedSupplierSession(t, db, id)
 	}
 	t.Setenv("OWNED_CHANNEL_PROBES_PER_MINUTE", "500")
 	return db
@@ -52,6 +68,7 @@ func supplierRequest(ctx context.Context, owner int, method, body string) *httpt
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Set("id", owner)
+	setSupplierSession(c, owner)
 	c.Set("role", common.RoleChannelAdminUser)
 	c.Set("use_access_token", true)
 	c.Request = httptest.NewRequestWithContext(ctx, method, "/api/channel/", strings.NewReader(body))
@@ -271,6 +288,7 @@ func TestSupplierManagementIsolation(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Set("id", 1720)
+		setSupplierSession(c, 1720)
 		c.Set("role", common.RoleChannelAdminUser)
 		c.Set("use_access_token", true)
 		if id != 0 {
@@ -483,6 +501,7 @@ func TestSupplierMultiKey(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Set("id", owner)
+		setSupplierSession(c, owner)
 		c.Set("role", common.RoleChannelAdminUser)
 		req.ChannelId = ch.Id
 		body, err := common.Marshal(req)

@@ -30,6 +30,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { readSupplierGrant } from '../../api'
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
+import { SupplierGrantDialog } from '../dialogs/supplier-grant-dialog'
 import { UsersDeleteDialog } from '../users-delete-dialog'
 import { UsersMutateDrawer } from '../users-mutate-drawer'
 import { UsersProvider, useUsers } from '../users-provider'
@@ -313,7 +314,23 @@ it.each([
   }
 )
 
-it.each(['keep hosts', 'clear hosts', 'keep empty list', 'revoke'])(
+it('shows a grant load error without a simultaneous loading state for groups', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    if (path === '/api/group/') return new Promise<never>(() => {})
+    throw new Error('unavailable')
+  })
+  renderInProvider(<SupplierGrantDialog owner={target} close={vi.fn()} />)
+  expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible()
+  expect(screen.queryByText('Loading...')).toBeNull()
+})
+
+it.each([
+  'keep hosts',
+  'clear hosts',
+  'keep empty list',
+  'revoke',
+  'revision conflict',
+])(
   'binds supplier permissions to the exact owner, hosts, cap and revision on %s',
   async (action) => {
     const user = userEvent.setup()
@@ -362,6 +379,9 @@ it.each(['keep hosts', 'clear hosts', 'keep empty list', 'revoke'])(
     const put = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
+    if (action === 'revision conflict') {
+      put.mockRejectedValueOnce({ response: { status: 409 } })
+    }
     renderInProvider(
       <DataTableRowActions
         row={{ original: { ...target, role: ROLE.CHANNEL_ADMIN } } as Row<User>}
@@ -423,6 +443,25 @@ it.each(['keep hosts', 'clear hosts', 'keep empty list', 'revoke'])(
       expect.objectContaining({ scope, context: value }),
       expect.anything()
     )
+    if (action === 'revision conflict') {
+      const reload = await screen.findByRole('button', { name: 'Reload' })
+      expect(
+        screen.getByRole('button', { name: 'Save permissions' })
+      ).toBeDisabled()
+      vi.mocked(api.get).mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { ...grant, revision: 8, max_weight: 250 },
+        },
+      })
+      await user.click(reload)
+      await waitFor(() =>
+        expect(screen.getByRole('spinbutton')).toHaveValue(250)
+      )
+      expect(screen.queryByRole('button', { name: 'Reload' })).toBeNull()
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(verify).toHaveBeenCalledTimes(1)
+    }
   }
 )
 

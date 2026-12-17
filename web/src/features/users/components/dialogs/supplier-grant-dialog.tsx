@@ -28,6 +28,7 @@ import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { MultiSelect } from '@/components/multi-select'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Field,
@@ -45,7 +46,10 @@ import {
 } from '@/features/owned-channels/lib/supplier-route'
 import type { SupplierGrant } from '@/features/owned-channels/types'
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  getServerErrorStatus,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import { readSupplierGrant, getGroups, updateSupplierGrant } from '../../api'
 import type { User } from '../../types'
@@ -91,6 +95,11 @@ export function SupplierGrantDialog(props: Props) {
     },
     onError: (error) => handleServerError(error),
   })
+  const conflict = getServerErrorStatus(save.error) === 409
+  async function reload() {
+    const snapshot = await lookup.refetch()
+    if (snapshot.isSuccess) save.reset()
+  }
   if (lookup.isSuccess && groups.isSuccess) {
     return (
       <GrantEditor
@@ -99,7 +108,8 @@ export function SupplierGrantDialog(props: Props) {
         grant={lookup.data}
         groups={groups.data.data ?? []}
         close={props.close}
-        busy={save.isPending}
+        busy={save.isPending || (conflict && lookup.isFetching)}
+        reload={conflict ? reload : undefined}
         save={save.mutate}
         verificationActive={verificationActive}
       />
@@ -114,15 +124,16 @@ export function SupplierGrantDialog(props: Props) {
       title={t('Supplier permissions')}
       description={`#${props.owner.id} · ${props.owner.username}`}
     >
-      {(lookup.isError || groups.isError) && (
+      {lookup.isError || groups.isError ? (
         <ErrorState
           onRetry={() => {
-            void lookup.refetch()
+            void reload()
             void groups.refetch()
           }}
         />
+      ) : (
+        <LoadingState />
       )}
-      {(lookup.isPending || groups.isPending) && <LoadingState />}
     </Dialog>
   )
 }
@@ -133,6 +144,7 @@ function GrantEditor(
     grant: SupplierGrant
     groups: string[]
     busy: boolean
+    reload?: () => void
     save: (value: SupplierGrant) => void
   }
 ) {
@@ -150,7 +162,8 @@ function GrantEditor(
   })
   const enabled = form.watch('enabled')
   const errors = form.formState.errors
-  const submit = form.handleSubmit((data) =>
+  const submit = form.handleSubmit((data) => {
+    if (props.reload || props.busy) return
     props.save({
       revision: grant.revision,
       owner_user_id: grant.owner_user_id,
@@ -159,7 +172,7 @@ function GrantEditor(
       groups: data.enabled ? data.groups : [],
       hosts: data.enabled ? parseHosts(data.hosts) : [],
     })
-  )
+  })
   return (
     <Dialog
       open={!props.verificationActive}
@@ -173,6 +186,23 @@ function GrantEditor(
     >
       <form noValidate onSubmit={submit}>
         <FieldGroup className='gap-4'>
+          {props.reload && (
+            <Alert className='gap-2'>
+              <AlertDescription>
+                {t('Settings changed. Refresh and try again.')}
+              </AlertDescription>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='justify-self-start'
+                disabled={props.busy}
+                onClick={props.reload}
+              >
+                {t('Reload')}
+              </Button>
+            </Alert>
+          )}
           <Field orientation='horizontal'>
             <FieldLabel htmlFor={`${id}-enabled`}>
               {t('Allow self-service launch and weight changes')}
@@ -282,7 +312,7 @@ function GrantEditor(
             </Button>
             <Button
               type='submit'
-              disabled={props.busy || !form.formState.isDirty}
+              disabled={props.busy || !!props.reload || !form.formState.isDirty}
             >
               {t('Save permissions')}
             </Button>

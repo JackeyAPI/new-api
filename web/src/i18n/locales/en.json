@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Delete disabled platform channels across all filters. Supplier channels and channels protected by recovery are kept. This cannot be undone.": "Delete disabled platform channels across all filters. Supplier channels and channels protected by recovery are kept. This cannot be undone.",
+    "All channels with this tag across all owners will be updated. Clear the tag to remove it.": "All channels with this tag across all owners will be updated. Clear the tag to remove it.",
     "Channel supplier filter is unavailable. Refresh and try again.": "Channel supplier filter is unavailable. Refresh and try again.",
     "Channel supplier": "Channel supplier",
     "All channel suppliers": "All channel suppliers",
@@ -157,6 +159,7 @@
     "Skipped": "Skipped",
     "Subtract points": "Subtract points",
     "Type ID": "Type ID",
+    "Some selected channels are hidden. Expand the tag or reselect visible channels.": "Some selected channels are hidden. Expand the tag or reselect visible channels.",
     "Channel weights changed. Refresh and try again.": "Channel weights changed. Refresh and try again.",
     "Channel weight is outside the allowed range.": "Channel weight is outside the allowed range.",
     "GPT input token estimation": "GPT input token estimation",
@@ -1643,6 +1646,7 @@
     "Codex credential must be a JSON object with access_token and account_id": "Codex credential must be a JSON object with access_token and account_id",
     "Cohere": "Cohere",
     "Collapse": "Collapse",
+    "Expand all": "Expand all",
     "Collapse all": "Collapse all",
     "Collapse All": "Collapse All",
     "Collapse panel": "Collapse panel",

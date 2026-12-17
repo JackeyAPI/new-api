@@ -94,6 +94,7 @@ func TestSupplierGrantBoundToRootSessionAndRevision(t *testing.T) {
 		require.Empty(t, supplierAuthority(host), host)
 	}
 	require.Equal(t, "api.example.org:443", supplierAuthority("API.example.org"))
+	require.Empty(t, supplierAuthority("100.64.1.1"))
 }
 
 func TestSupplierGrantClearedHostsRoundTripAndLaunch(t *testing.T) {

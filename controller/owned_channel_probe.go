@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,8 +45,12 @@ const (
 )
 
 var (
-	ownedProbeBatches = make(chan struct{}, 4)
-	errOwnedProbeBusy = common.NewMessage("Connectivity tests are busy; try again shortly")
+	// Preserve the previous four simultaneous batches. A single supplier
+	// can hold only one self-service slot, including model discovery.
+	platformProbeBatches = make(chan struct{}, 2)
+	supplierProbeOwners  = make(map[int]bool)
+	supplierProbeMu      sync.Mutex
+	errOwnedProbeBusy    = common.NewMessage("Connectivity tests are busy; try again shortly")
 )
 
 type ownedProbeMode uint8
@@ -56,6 +61,30 @@ const (
 	ownedProbeManual
 	ownedProbeBackground
 )
+
+// Classify by the operation, not by the owner of the target. A platform
+// verification or a V7 probe may run against a supplier-owned channel.
+func acquireProbeBatch(mode ownedProbeMode, owner int) (release func(), ok bool) {
+	if mode == ownedProbeVerification || mode == ownedProbeRecovery {
+		select {
+		case platformProbeBatches <- struct{}{}:
+			return func() { <-platformProbeBatches }, true
+		default:
+			return nil, false
+		}
+	}
+	supplierProbeMu.Lock()
+	defer supplierProbeMu.Unlock()
+	if owner <= 0 || len(supplierProbeOwners) >= 2 || supplierProbeOwners[owner] {
+		return nil, false
+	}
+	supplierProbeOwners[owner] = true
+	return func() {
+		supplierProbeMu.Lock()
+		delete(supplierProbeOwners, owner)
+		supplierProbeMu.Unlock()
+	}, true
+}
 
 type ownedProbeCounts struct {
 	Total     int `json:"total"`
@@ -156,6 +185,27 @@ func runOwnedChannelProbes(ctx context.Context, ch *model.Channel, keys, selecte
 	return probeOwnedChannelEndpoints(ctx, ch, keys, selectedModels, "", false, ownedProbeManual)
 }
 
+// This check also runs while building a locked automation snapshot. Keep it
+// independent of DNS, client creation, budgets and upstream calls.
+func ownedProbeSettings(ch *model.Channel) (settings dto.ChannelSettings, other dto.ChannelOtherSettings, issue string) {
+	baseURL := ch.GetBaseURL()
+	settings.OwnedBaseURL = &baseURL
+	if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &settings) != nil ||
+		ch.OtherSettings != "" && common.UnmarshalJsonStr(ch.OtherSettings, &other) != nil {
+		return settings, other, "settings"
+	}
+	// A fixed smoke request cannot attest to an arbitrary change of credentials,
+	// request model, prompt or token budget.
+	if nonemptyOverride(ch.HeaderOverride) && !supplierProvided(ch, supplierHeaderProof, ch.HeaderOverride) ||
+		nonemptyOverride(ch.ParamOverride) && !supplierProvided(ch, supplierParamProof, ch.ParamOverride) {
+		return settings, other, "override"
+	}
+	if len(settings.RequestPlugins) != 0 || len(settings.TaskPluginBindings()) != 0 || settings.SystemPrompt != "" || settings.ForceFormat {
+		return settings, other, "request_transform"
+	}
+	return settings, other, ""
+}
+
 func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, selectedModels []string, requested constant.EndpointType, stream bool, mode ownedProbeMode) ([]ownedConnectivityResult, error) {
 	strict := mode == ownedProbeRecovery
 	collect := mode == ownedProbeManual || mode == ownedProbeBackground
@@ -202,20 +252,12 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 	if err := validateOwnedCloudChannel(ch, keys, false); err != nil {
 		return nil, err
 	}
-	baseURL := ch.GetBaseURL()
-	settings := dto.ChannelSettings{OwnedBaseURL: &baseURL}
-	if ch.Setting != nil && *ch.Setting != "" && common.UnmarshalJsonStr(*ch.Setting, &settings) != nil {
+	settings, other, issue := ownedProbeSettings(ch)
+	if issue == "settings" {
 		return nil, common.NewMessage("Invalid parameters")
 	}
-	// An override or plugin can replace the candidate credential, model, request
-	// or token budget. A fixed smoke request cannot attest to that configuration.
-	if nonemptyOverride(ch.HeaderOverride) && !supplierProvided(ch, supplierHeaderProof, ch.HeaderOverride) ||
-		nonemptyOverride(ch.ParamOverride) && !supplierProvided(ch, supplierParamProof, ch.ParamOverride) || len(settings.RequestPlugins) != 0 || len(settings.TaskPluginBindings()) != 0 || settings.SystemPrompt != "" || settings.ForceFormat {
+	if issue != "" {
 		return nil, common.NewMessage("Connectivity testing requires a channel without custom headers, parameter overrides, prompts, or request plugins")
-	}
-	var other dto.ChannelOtherSettings
-	if ch.OtherSettings != "" && common.UnmarshalJsonStr(ch.OtherSettings, &other) != nil {
-		return nil, common.NewMessage("Invalid parameters")
 	}
 	targets := make([]ownedProbeTarget, 0, len(models))
 	if ch.Type == constant.ChannelTypeAdvancedCustom {
@@ -265,7 +307,7 @@ func probeOwnedChannelEndpoints(ctx context.Context, ch *model.Channel, keys, se
 		}
 	}
 	plan := ownedProbePlan{ch: ch, keys: keys, positions: savedPositions, targets: targets, stream: stream,
-		client: client, settings: settings, other: other, strict: strict}
+		client: client, settings: settings, other: other, strict: strict, mode: mode}
 	var results []ownedConnectivityResult
 	if collect {
 		results = make([]ownedConnectivityResult, len(models))
@@ -314,6 +356,7 @@ type ownedProbePlan struct {
 	settings       dto.ChannelSettings
 	other          dto.ChannelOtherSettings
 	stream, strict bool
+	mode           ownedProbeMode
 }
 
 // A failed local reservation did not test the upstream. A request's own
@@ -338,12 +381,11 @@ func (p *ownedProbePlan) runBatch(ctx context.Context, start, count int, results
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	select {
-	case ownedProbeBatches <- struct{}{}:
-		defer func() { <-ownedProbeBatches }()
-	default:
+	release, ok := acquireProbeBatch(p.mode, p.ch.OwnerUserID)
+	if !ok {
 		return 0, errOwnedProbeBusy
 	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, ownedProbeBatchTimeout)
 	defer cancel()
 	if start == 0 && service.ValidateOwnedChannelBaseURL(ctx, p.ch.GetBaseURL()) != nil {

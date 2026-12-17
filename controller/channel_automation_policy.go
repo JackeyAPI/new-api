@@ -25,7 +25,7 @@ func (r *automationRow) expireProbes(now int64) {
 }
 
 func (r automationRow) canProbe(now int64) bool {
-	return r.Status == common.ChannelStatusManuallyDisabled && r.Phase == "isolated" && r.Baseline > 0 && r.NextProbeAt > 0 && r.NextProbeAt <= now && r.Probes < 2
+	return r.Probeable && r.Status == common.ChannelStatusManuallyDisabled && r.Phase == "isolated" && r.Baseline > 0 && r.NextProbeAt > 0 && r.NextProbeAt <= now && r.Probes < 2
 }
 
 func (r *automationRow) isolate(now int64, repeat bool) {
@@ -39,8 +39,12 @@ func (r *automationRow) isolate(now int64, repeat bool) {
 	r.Reason = "rate_limit"
 	r.Probes = 0
 	r.PreviousWeight = 0
-	if r.Baseline <= 0 {
+	if r.Baseline <= 0 || !r.Probeable {
 		r.Phase = "manual"
+		r.Reason = "missing_baseline"
+		if !r.Probeable {
+			r.Reason = "unprobeable"
+		}
 		r.NextProbeAt = 0
 	}
 }
@@ -232,7 +236,12 @@ func (q automationRequest) transition(tx *gorm.DB, ch *model.Channel, r automati
 	if r.Phase == "manual" || r.Phase == "paused" {
 		return errSKURecoveryConflict
 	}
-	if r.Phase == "" && q.Baseline > 0 && q.Baseline == r.Weight {
+	if r.Phase == "" {
+		// Zero means there were no two healthy windows. Still allow a
+		// withdrawal, but never infer a recovery ceiling from a new weight.
+		if q.Baseline != 0 && q.Baseline != r.Weight {
+			return errSKURecoveryConflict
+		}
 		r.Baseline = q.Baseline
 	}
 	switch q.Action {
@@ -284,6 +293,9 @@ func (q automationRequest) transition(tx *gorm.DB, ch *model.Channel, r automati
 		r.Phase = "reduced"
 		r.PreviousWeight = 0
 		r.Reason = "rate_limit"
+		if r.Baseline == 0 {
+			r.Reason = "missing_baseline"
+		}
 	case "isolate":
 		if guard || q.Target != 0 || !fast && !(trial && q.Requests >= 35 && q.Limited*20 >= q.Requests ||
 			!trial && q.Minutes >= 5 && (q.Requests >= 35 && q.Limited*10 >= q.Requests || q.Requests >= 10 && q.Limited*2 >= q.Requests)) {
@@ -308,13 +320,18 @@ func (q automationRequest) transition(tx *gorm.DB, ch *model.Channel, r automati
 		r.Probes = 0
 		r.Retry = true
 		r.Reason = "insufficient_samples"
+		if !r.Probeable {
+			r.Phase = "manual"
+			r.Reason = "unprobeable"
+			r.NextProbeAt = 0
+		}
 	case "probe":
 		if !r.canProbe(now) || q.Target != 0 {
 			return errSKURecoveryConflict
 		}
 		r.probe(now, info, probeErr)
 	case "trial":
-		if r.Status != common.ChannelStatusManuallyDisabled || r.Phase != "isolated" || r.Probes != 2 || r.NextProbeAt > now ||
+		if !r.Probeable || r.Status != common.ChannelStatusManuallyDisabled || r.Phase != "isolated" || r.Probes != 2 || r.NextProbeAt > now ||
 			q.Target < 1 || q.Target > min(r.Baseline, r.Cap) || !r.CanStop {
 			return errSKURecoveryConflict
 		}

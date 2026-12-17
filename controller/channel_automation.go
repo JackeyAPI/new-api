@@ -17,38 +17,40 @@ import (
 )
 
 type automationRow struct {
-	RegularAfter      int64  `json:"regular_after"`
-	RegularEnd        int64  `json:"regular_end"`
-	IneligibleReason  string `json:"ineligible_reason"`
-	CanExecute        bool   `json:"can_execute"`
-	ID                int    `json:"id"`
-	Owner             int    `json:"owner"`
-	Status            int    `json:"status"`
-	Weight            int    `json:"weight"`
-	Priority          int64  `json:"priority"`
-	Approved          int64  `json:"approved"`
-	GuardUntil        int64  `json:"guard_until"`
-	Eligible          bool   `json:"eligible"`
-	CanStop           bool   `json:"can_stop"`
-	SyncReady         bool   `json:"sync_ready"`
-	Version           string `json:"version"`
-	CredentialVersion string `json:"credential_version"`
-	QuotaPool         string `json:"quota_pool"`
-	KeyPool           string `json:"key_pool"`
-	Cap               int    `json:"cap"`
-	Phase             string `json:"phase"`
-	Reason            string `json:"reason"`
-	Baseline          int    `json:"baseline"`
-	PreviousWeight    int    `json:"previous_weight"`
-	ChangedAt         int64  `json:"changed_at"`
-	NextProbeAt       int64  `json:"next_probe_at"`
-	Probes            int    `json:"probes"`
-	lastProbeAt       int64
-	CooldownStep      int    `json:"cooldown_step"`
-	Retry             bool   `json:"retry"`
-	ExtendedTrial     bool   `json:"extended_trial"`
-	OperationID       string `json:"operation_id"`
-	ShareAlertAt      int64  `json:"share_alert_at"`
+	RegularAfter          int64  `json:"regular_after"`
+	RegularEnd            int64  `json:"regular_end"`
+	IneligibleReason      string `json:"ineligible_reason"`
+	CanExecute            bool   `json:"can_execute"`
+	ID                    int    `json:"id"`
+	Owner                 int    `json:"owner"`
+	Status                int    `json:"status"`
+	Weight                int    `json:"weight"`
+	Priority              int64  `json:"priority"`
+	Approved              int64  `json:"approved"`
+	GuardUntil            int64  `json:"guard_until"`
+	Eligible              bool   `json:"eligible"`
+	Probeable             bool   `json:"probeable"`
+	ProbeIneligibleReason string `json:"probe_ineligible_reason"`
+	CanStop               bool   `json:"can_stop"`
+	SyncReady             bool   `json:"sync_ready"`
+	Version               string `json:"version"`
+	CredentialVersion     string `json:"credential_version"`
+	QuotaPool             string `json:"quota_pool"`
+	KeyPool               string `json:"key_pool"`
+	Cap                   int    `json:"cap"`
+	Phase                 string `json:"phase"`
+	Reason                string `json:"reason"`
+	Baseline              int    `json:"baseline"`
+	PreviousWeight        int    `json:"previous_weight"`
+	ChangedAt             int64  `json:"changed_at"`
+	NextProbeAt           int64  `json:"next_probe_at"`
+	Probes                int    `json:"probes"`
+	lastProbeAt           int64
+	CooldownStep          int    `json:"cooldown_step"`
+	Retry                 bool   `json:"retry"`
+	ExtendedTrial         bool   `json:"extended_trial"`
+	OperationID           string `json:"operation_id"`
+	ShareAlertAt          int64  `json:"share_alert_at"`
 }
 
 type automationRequest struct {
@@ -148,6 +150,10 @@ func automationSnapshot(ch *model.Channel, g model.SupplierGrant, synced, maySto
 		r.IneligibleReason = "changed"
 	}
 	r.Eligible = r.IneligibleReason == ""
+	// A restriction on future probes does not invalidate a healthy peer's
+	// current weight or make it impossible to withdraw traffic from the pool.
+	r.ProbeIneligibleReason = supplierStreamProbeIssue(ch)
+	r.Probeable = r.ProbeIneligibleReason == ""
 	r.CanStop = r.Eligible && mayStop
 	return r
 }
@@ -290,7 +296,15 @@ func ApplyChannelAutomation(c *gin.Context) {
 	}
 	id, err := strconv.Atoi(c.Param("id"))
 	var q automationRequest
-	if err != nil || id < 1 || c.ContentType() != gin.MIMEJSON || common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10), &q) != nil || !q.valid(time.Now().Unix()) {
+	if err != nil || id < 1 || c.ContentType() != gin.MIMEJSON || common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10), &q) != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if q.Baseline < 0 {
+		writeSKURecoveryError(c, errSKURecoveryConflict)
+		return
+	}
+	if !q.valid(time.Now().Unix()) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
@@ -304,6 +318,7 @@ func ApplyChannelAutomation(c *gin.Context) {
 		probeErr = probeSupplierStream(c.Request.Context(), target)
 	}
 	var result automationRow
+	var disabled bool
 	// Lock the actor and the owner's grant authority first, then the pool in
 	// ID order. Locking different targets before the pool can deadlock two
 	// emergency withdrawals running on different dashboard instances.
@@ -340,6 +355,7 @@ func ApplyChannelAutomation(c *gin.Context) {
 		if err := q.transition(tx, ch, row, rows, now, probeErr); err != nil {
 			return err
 		}
+		disabled = before.Status == common.ChannelStatusEnabled && ch.Status != common.ChannelStatusEnabled
 		if err := saveAutomation(c, tx, &before, ch, q.Action, q); err != nil {
 			return err
 		}
@@ -359,6 +375,9 @@ func ApplyChannelAutomation(c *gin.Context) {
 	}
 	if q.Action != "probe" && q.Action != "finish" {
 		model.InitChannelCache()
+	}
+	if disabled {
+		closeActiveChannelWebSockets([]int{id})
 	}
 	markAuditLogged(c)
 	common.ApiSuccess(c, result)

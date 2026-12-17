@@ -1134,6 +1134,32 @@ test('supplier batch tests distinguish skipped and incomplete models from upstre
   expect(warning).toHaveBeenCalledWith('1 succeeded, 1 failed, 2 incomplete')
 })
 
+test.each([
+  [' preferred ', 'preferred'],
+  ['removed', 'first'],
+])(
+  'a quick test uses the configured model %s only if it is still listed',
+  async (testModel, expected) => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      page([{ ...channel, models: 'first, preferred ', test_model: testModel }])
+    )
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    renderChannels()
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Test Connection' })
+    )
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/api/owned-channel/27/test',
+        { models: [expected] },
+        expect.anything()
+      )
+    )
+  }
+)
+
 test('a partially checked quick test warns with the remaining count and budget reason', async () => {
   vi.spyOn(api, 'get').mockResolvedValue(page([channel]))
   vi.spyOn(api, 'post').mockResolvedValue({

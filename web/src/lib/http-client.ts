@@ -59,7 +59,7 @@ const inFlightGet = new Map<string, Promise<unknown>>()
 const originalGet = api.get.bind(api)
 
 api.get = ((url: string, config: ApiRequestConfig = {}) => {
-  if (config.disableDuplicate) return originalGet(url, config)
+  if (config.signal || config.disableDuplicate) return originalGet(url, config)
 
   const params = config.params ? JSON.stringify(config.params) : '{}'
   const sessionSID = useAuthStore.getState().auth.session?.sid || 'anonymous'
@@ -101,6 +101,14 @@ api.interceptors.response.use(
         config.authRetry = true
         const outcome = await refreshAuthentication()
         if (outcome.kind === 'authenticated') {
+          // A successful refresh hides the original 401 from stream consumers.
+          const discarded: unknown = error.response?.data
+          if (
+            config.responseType === 'stream' &&
+            discarded instanceof ReadableStream
+          ) {
+            void discarded.cancel().catch(() => undefined)
+          }
           const token = useAuthStore.getState().auth.accessToken
           if (token) {
             config.headers = {

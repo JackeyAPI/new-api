@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"strings"
 	"testing"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -8,6 +9,42 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestResponsesTokenMetaSeparatesOpaqueInputsAndVisibleReplay(t *testing.T) {
+	opaque := strings.Repeat("QUJD", 80000)
+	raw := `[
+		{"type":"message","role":"user","content":[
+			{"type":"input_image","image_url":"https://example.test/a.png","detail":"high"},
+			{"type":"input_image","image_url":{"url":"https://example.test/b.png","detail":"low"}},
+			{"type":"input_image","file_id":"file_opaque","detail":"low"},
+			{"type":"input_file","filename":"secret.pdf","file_data":"data:application/pdf;base64,` + opaque + `"},
+			{"type":"input_file","file_id":"file_opaque"},
+			{"type":"input_file","file_url":{"url":"https://example.test/f.pdf"}},
+			{"type":"input_audio","input_audio":{"format":"wav","data":"QUJD"}}
+		]},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"` + opaque + `"},
+		{"type":"mcp_call","name":"find","arguments":"{\"q\":3}","output":"result"},
+		{"type":"function_call_output","output":{"text":"visible","encrypted_content":"secret"}},
+		{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"declined"}]},
+		{"type":"code_interpreter_call","code":"print(3)"},
+		{"type":"shell_call","action":{"commands":["pwd"]}},
+		{"type":"shell_call_output","output":[{"stdout":"home","stderr":"warning"}]},
+		{"type":"apply_patch_call","operation":{"diff":"change"}}
+	]`
+	request := &OpenAIResponsesRequest{Input: []byte(raw)}
+	meta := request.GetTokenCountMeta()
+	assert.Equal(t, raw, string(request.Input))
+	assert.Equal(t, "summary\nfind\n{\"q\":3}\nresult\nvisible\ndeclined\nprint(3)\npwd\nhome\nwarning\nchange", meta.CombineText)
+	assert.Equal(t, []*types.FileMeta{
+		types.NewImageFileMeta(types.NewURLFileSource("https://example.test/a.png"), "high"),
+		types.NewImageFileMeta(types.NewURLFileSource("https://example.test/b.png"), "low"),
+		types.NewImageFileMeta(nil, "low"),
+		types.NewFileMeta(types.FileTypeFile, nil),
+		types.NewFileMeta(types.FileTypeFile, nil),
+		types.NewFileMeta(types.FileTypeFile, types.NewURLFileSource("https://example.test/f.pdf")),
+		types.NewFileMeta(types.FileTypeAudio, nil),
+	}, meta.Files)
+}
 
 // Agent loops replay tool definitions, tool calls, and tool output on every
 // turn; the prompt estimate must see all of them as the model reads them.

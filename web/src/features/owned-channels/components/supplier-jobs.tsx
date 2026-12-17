@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { toIntlLocale } from '@/i18n/languages'
@@ -109,20 +110,29 @@ function JobCard(props: { job: ReturnType<typeof useSupplierJob> }) {
         </p>
       )}
       {!job.missing && job.progress.isError && (
-        <div
-          role='alert'
-          className='text-warning flex items-center justify-between gap-3'
-        >
-          {t('Progress unavailable. Retry to check the same task.')}
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={job.progress.isFetching}
-            onClick={() => void job.progress.refetch()}
-          >
-            {t('Retry')}
-          </Button>
-        </div>
+        <Alert className='gap-2'>
+          <AlertDescription>
+            {t('Progress unavailable. Retry to check the same task.')}
+          </AlertDescription>
+          <div className='flex flex-wrap justify-end gap-2'>
+            <Button
+              size='sm'
+              variant='ghost'
+              disabled={job.progress.isFetching}
+              onClick={job.ignore}
+            >
+              {t('Ignore')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={job.progress.isFetching}
+              onClick={() => void job.progress.refetch()}
+            >
+              {t('Retry')}
+            </Button>
+          </div>
+        </Alert>
       )}
       {!job.progress.isError && status && (
         <>

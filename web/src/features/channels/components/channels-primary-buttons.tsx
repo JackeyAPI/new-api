@@ -77,6 +77,7 @@ export function ChannelsPrimaryButtons() {
   const navigate = route.useNavigate()
   const {
     setOpen,
+    ownerUserId,
     setCurrentRow,
     enableTagMode,
     setEnableTagMode,
@@ -88,6 +89,8 @@ export function ChannelsPrimaryButtons() {
     upstream,
   } = useChannels()
   const queryClient = useQueryClient()
+  const platformAllowed = ownerUserId === undefined || ownerUserId === 0
+  const [deleting, setDeleting] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
@@ -270,41 +273,45 @@ export function ChannelsPrimaryButtons() {
               </DropdownMenuShortcut>
             </DropdownMenuItem>
 
-            <DropdownMenuSeparator />
+            {platformAllowed && (
+              <>
+                <DropdownMenuSeparator />
 
-            <DropdownMenuItem
-              onSelect={(e) => {
-                e.preventDefault()
-                if (!canEditSensitive) return
-                setShowDeleteDialog(true)
-              }}
-              disabled={!canEditSensitive}
-              className='text-destructive focus:text-destructive'
-            >
-              {t('Delete All Disabled')}
-              <DropdownMenuShortcut>
-                <Trash2 className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={(e) => {
+                    e.preventDefault()
+                    if (!canEditSensitive || deleting) return
+                    setShowDeleteDialog(true)
+                  }}
+                  disabled={!canEditSensitive}
+                  className='text-destructive focus:text-destructive'
+                >
+                  {t('Delete All Disabled')}
+                  <DropdownMenuShortcut>
+                    <Trash2 className='h-4 w-4' />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
 
       <ConfirmDialog
-        open={showDeleteDialog}
+        isLoading={deleting}
+        open={showDeleteDialog && platformAllowed}
         onOpenChange={setShowDeleteDialog}
         title={t('Delete All Disabled Channels?')}
         desc={t(
-          'This will permanently delete all manually and automatically disabled channels. This action cannot be undone.'
+          'Delete disabled platform channels across all filters. Supplier channels and channels protected by recovery are kept. This cannot be undone.'
         )}
         destructive
         handleConfirm={() => {
-          if (!canEditSensitive) return
-          handleDeleteAllDisabled(queryClient, (_count) => {
-            // eslint-disable-next-line no-console
-            console.log(`Deleted ${_count} channels`)
-          })
-          setShowDeleteDialog(false)
+          if (!canEditSensitive || !platformAllowed || deleting) return
+          setDeleting(true)
+          void handleDeleteAllDisabled(queryClient, () =>
+            setShowDeleteDialog(false)
+          ).finally(() => setDeleting(false))
         }}
       />
 

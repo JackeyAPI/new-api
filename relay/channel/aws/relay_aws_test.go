@@ -1056,3 +1056,28 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 		})
 	}
 }
+
+func TestNovaResponseTextBlocks(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"empty", "[]", ""},
+		{"mixed blocks", `[{"text":"Hello "},{"toolUse":{}},{"text":"world!"}]`, "Hello world!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+				body := `{"output":{"message":{"content":` + tc.content + `}},"usage":{"inputTokens":20,"outputTokens":4,"totalTokens":24}}`
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}))
+			rec := httptest.NewRecorder()
+			ctx := newAwsTestContext(rec, t.Context())
+			apiErr, usage := handleNovaRequest(ctx, newAwsTestRelayInfo(), &Adaptor{AwsClient: client, AwsReq: newAwsInvokeModelInput()})
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 24, usage.TotalTokens)
+			var got dto.OpenAITextResponse
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &got))
+			require.Len(t, got.Choices, 1)
+			assert.Equal(t, tc.want, got.Choices[0].Message.StringContent())
+			assert.Equal(t, *usage, got.Usage)
+		})
+	}
+}

@@ -48,7 +48,7 @@ const DEFAULT_MAX_RANGE_DAYS = 365
  * downloads the logs of the current view with the page's other filters as a
  * CSV file. Administrators in the all-users view export every user's logs.
  */
-export function ExportLogsDialog(props: { ownerPending?: boolean }) {
+export function ExportLogsDialog(props: { filtersPending?: boolean }) {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
   const { canManageScope, isAdminView, isRootView } = useLogsViewScope()
@@ -81,7 +81,11 @@ export function ExportLogsDialog(props: { ownerPending?: boolean }) {
   }
   const exporting = exportedCount !== null
   const canExport =
-    startMs !== undefined && endMs !== undefined && !rangeError && !exporting
+    startMs !== undefined &&
+    endMs !== undefined &&
+    !rangeError &&
+    !exporting &&
+    !props.filtersPending
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
@@ -152,9 +156,9 @@ export function ExportLogsDialog(props: { ownerPending?: boolean }) {
         <Button
           type='button'
           variant='outline'
-          disabled={props.ownerPending}
+          disabled={props.filtersPending}
           title={
-            props.ownerPending
+            props.filtersPending
               ? t('Adjust filters, then search to refresh the logs.')
               : undefined
           }

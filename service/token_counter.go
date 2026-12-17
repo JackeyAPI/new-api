@@ -112,11 +112,12 @@ func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	tkm := 0
+	longRun := false
 
 	if meta.TokenType == types.TokenTypeTextNumber {
 		tkm += utf8.RuneCountInString(meta.CombineText)
 	} else if mode == operation_setting.EstimateFast {
-		tkm += tokenkit.Estimate(model, meta.CombineText)
+		tkm, longRun = tokenkit.EstimatePrompt(model, meta.CombineText)
 	} else {
 		tkm += tokenkit.Count(model, meta.CombineText)
 	}
@@ -170,6 +171,12 @@ func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	for i, file := range meta.Files {
 		switch file.FileType {
 		case types.FileTypeImage:
+			// An upstream Responses file_id has no local URL or bytes to
+			// inspect. Use the model's existing unknown-size estimate.
+			if file.Source == nil && info.RelayFormat == types.RelayFormatOpenAIResponses {
+				tkm += tokenkit.ImageTokens(model, tokenkit.Image{Detail: file.Detail})
+				continue
+			}
 			token, err := getImageToken(c, file, model, info.IsStream)
 			if err != nil {
 				return 0, fmt.Errorf("error counting image token, media index[%d], identifier[%s], err: %v", i, file.GetIdentifier(), err)
@@ -187,7 +194,7 @@ func countRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	}
 
 	if mode == operation_setting.EstimateFast && meta.TokenType != types.TokenTypeTextNumber {
-		info.PlanAstraRecount(len(meta.CombineText), textTokens, tkm)
+		info.PlanInputRecount(len(meta.CombineText), textTokens, tkm, longRun)
 	}
 	common.SetContextKey(c, constant.ContextKeyPromptTokens, tkm)
 	return tkm, nil

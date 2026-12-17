@@ -724,3 +724,12 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 		})
 	}
 }
+
+func TestSelfServiceUsernameValidation(t *testing.T) {
+	for _, name := range []string{"ro%", "%", "\x00abc", "abc\n", "a\tb", "a\x7f"} {
+		require.True(t, invalidSelfServiceUsername(name))
+	}
+	for _, name := range []string{"legacy_name", "张三", "new-user.1"} {
+		require.False(t, invalidSelfServiceUsername(name))
+	}
+}

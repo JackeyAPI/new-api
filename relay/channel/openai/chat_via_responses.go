@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -102,6 +101,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	accumulator := relayconvert.NewResponsesBufferedAccumulator()
+	var progress service.StreamProgress
 	var finalResponse *dto.OpenAIResponsesResponse
 	var streamErr *types.NewAPIError
 
@@ -123,10 +123,10 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 
 		var streamResp dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
-			logger.LogError(c, common.LogText("failed to unmarshal buffered responses stream event: %s", err.Error()))
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			info.StreamStatus.RecordError("invalid upstream event")
 			break
 		}
+		progress.ObserveResponse(&streamResp)
 		if streamErr = observeConvertedResponse(info, &streamResp, data); streamErr != nil {
 			break
 		}
@@ -148,19 +148,28 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		}
 	}
 	if streamErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, nil)
+		progress.Finish(info, false, false)
 		return nil, streamErr
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-	}
 	if finalResponse == nil {
-		finalResponse = &dto.OpenAIResponsesResponse{
-			ID:        helper.GetResponseID(c),
-			CreatedAt: dto.IntValue(time.Now().Unix()),
-			Model:     info.UpstreamModelName,
-			Status:    []byte(`"completed"`),
+		end := relaycommon.StreamEndReasonEOF
+		if c.Request.Context().Err() != nil {
+			end = relaycommon.StreamEndReasonClientGone
+		} else if scanner.Err() != nil || info.StreamStatus.HasErrors() {
+			end = relaycommon.StreamEndReasonScannerErr
 		}
+		info.StreamStatus.SetEndReason(end, nil)
+		progress.Finish(info, false, false)
+		err := fmt.Errorf("upstream response stream ended without a final response")
+		if end == relaycommon.StreamEndReasonClientGone || c.Writer.Written() ||
+			info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		// Retry only if the current request policy allows a 502.
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	accumulator.SupplementResponseOutput(finalResponse)
 
 	responseValue, usage, err := convertResponsesResponseForClient(c, info, finalResponse)
@@ -217,6 +226,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
+	var progress service.StreamProgress
 	// upstreamFailed records a response.failed / response.error event and
 	// failedUsage the usage it reported, if any.
 	upstreamFailed := false
@@ -302,10 +312,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 		var streamResp dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
-			logger.LogError(c, common.LogText("failed to unmarshal responses stream event: %s", err.Error()))
 			sr.Error(err)
 			return
 		}
+		progress.ObserveResponse(&streamResp)
 
 		if streamErr = observeConvertedResponse(info, &streamResp, data); streamErr != nil {
 			upstreamFailed = true
@@ -333,6 +343,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
+	info.StreamStatus.RequireTerminal()
+	progress.Output = progress.Output || state.UsageText() != ""
+	truncated, allowEstimate := progress.Finish(info, false, service.ValidUsage(state.Usage()))
 	if streamErr != nil {
 		if !upstreamFailed || state.UsageText() == "" && !c.Writer.Written() {
 			return nil, streamErr
@@ -380,11 +393,17 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	usage := state.Usage()
+	if truncated {
+		writeChatStreamFailure(c, info, streamFailure(info))
+	}
 	if usage == nil || usage.TotalTokens == 0 {
+		if !allowEstimate {
+			return &dto.Usage{}, nil
+		}
 		usage = estimatedTextUsage(c, info, state.UsageText())
 		state.SetUsage(usage)
 	}
-	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+	if truncated || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 

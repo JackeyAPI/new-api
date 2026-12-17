@@ -338,7 +338,12 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 }
 
 func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	response, err := sendFetchModelsRequest(method, requestURL, channel, headers)
+	client, err := service.NewModelDiscoveryClient(channel.GetSetting())
+	if err != nil {
+		return nil, err
+	}
+	defer client.CloseIdleConnections()
+	response, err := sendFetchModelsRequest(method, requestURL, client, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +363,7 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 
 // sendFetchModelsRequest sends a model list request through the channel's
 // proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
+func sendFetchModelsRequest(method string, requestURL string, client *http.Client, headers http.Header) (*http.Response, error) {
 	request, err := http.NewRequest(method, requestURL, nil)
 	if err != nil {
 		return nil, err
@@ -370,11 +375,6 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 		if strings.EqualFold(name, "Host") {
 			request.Host = headers.Get(name)
 		}
-	}
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
 	}
 	return client.Do(request)
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -126,7 +127,7 @@ func disableMultiKeyChannelIfUnavailable(channel *model.Channel) bool {
 }
 
 func restoreMultiKeyChannelIfAvailable(channel *model.Channel) {
-	if channel.PlatformBlocked {
+	if channel.PlatformBlocked || (channel.OwnerUserID != 0 && (channel.OwnedApprovedAt <= 0 || !channel.HasOwnedRouteAssignment())) {
 		return
 	}
 	// Manual key disables and request-driven key failures both record the
@@ -407,7 +408,7 @@ func SearchChannels(c *gin.Context) {
 	if !ok {
 		return
 	}
-	scope := model.ChannelOwnerScope{OwnerID: owner}
+	scope := model.ChannelOwnerScope{OwnerID: owner, AllowKeyLookup: c.GetInt("role") == common.RoleRootUser}
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
@@ -1005,9 +1006,11 @@ func AddChannel(c *gin.Context) {
 
 // deleteManagedChannels captures the committed configuration for plugin cleanup
 // and records a final canonical event for every supplier in either delete path.
-func deleteManagedChannels(c *gin.Context, ids []int, operation string) (int64, []*model.Channel, error) {
+func deleteManagedChannels(c *gin.Context, scope model.ChannelOwnerScope, ids []int, operation string) (int64, []*model.Channel, []int, error) {
 	var cleanup []*model.Channel
-	count, err := model.DeleteChannelRecords(c.Request.Context(), ids, func(tx *gorm.DB, current *model.Channel) error {
+	var removed []int
+	count, err := scope.DeleteChannelRecords(c.Request.Context(), ids, func(tx *gorm.DB, current *model.Channel) error {
+		removed = append(removed, current.Id)
 		if len(ids) == 1 || (current.OwnerUserID == 0 && current.Type == constant.ChannelTypeTaskPlugin) {
 			cleanup = append(cleanup, current)
 		}
@@ -1016,7 +1019,7 @@ func deleteManagedChannels(c *gin.Context, ids []int, operation string) (int64, 
 		}
 		return nil
 	})
-	return count, cleanup, err
+	return count, cleanup, removed, err
 }
 
 func DeleteChannel(c *gin.Context) {
@@ -1025,7 +1028,7 @@ func DeleteChannel(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	_, deleted, err := deleteManagedChannels(c, []int{id}, "delete")
+	_, deleted, _, err := deleteManagedChannels(c, model.ChannelOwnerScope{}, []int{id}, "delete")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1051,6 +1054,14 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
+	owner, ok := rootChannelOwnerFilter(c)
+	if !ok {
+		return
+	}
+	if owner != nil && *owner != 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
 	deleted, err := model.DeleteDisabledChannelRecords()
 	if err != nil {
 		common.ApiError(c, err)
@@ -1216,18 +1227,35 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
+	var notices []model.Channel
 	audit := recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit")
 	err := scope.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
+		if before.Group != after.Group || before.GetWeight() != after.GetWeight() || before.GetPriority() != after.GetPriority() || ownedTargetChanged(before, after) {
+			info := before.GetOtherInfo()
+			if model.HasActiveChannelAutomation(info) || info[model.SKU429RecoveryLeaseKey] != nil || info[model.SKU429RecoveryPhaseKey] != nil {
+				return model.ErrChannelWeightConflict
+			}
+			if before.OwnerUserID > 0 && before.OwnedApprovedAt > 0 {
+				notices = append(notices, model.Channel{Id: before.Id, Group: before.Group, Models: before.Models})
+			}
+		}
 		if after.OwnerUserID != 0 && needsOwnedAdmission(before, after) {
 			return common.NewMessage("Verify and save production changes in the individual channel editor")
 		}
 		return audit(tx, before, after)
 	})
+	if errors.Is(err, model.ErrChannelWeightConflict) {
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Channel weights changed. Refresh and try again."))
+		return
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
+	for _, ch := range notices {
+		service.NotifyOwnedRoutingChange(ch.Id, "platform_edit", ch.Group, ch.Models)
+	}
 	recordChannelTagAudit(c, scope, "channel.tag_edit", map[string]any{
 		"tag": channelTag.Tag,
 	})
@@ -1244,13 +1272,11 @@ type ChannelBatch struct {
 }
 
 func DeleteChannelBatch(c *gin.Context) {
-	channelBatch := ChannelBatch{}
-	err := c.ShouldBindJSON(&channelBatch)
-	if err != nil || len(channelBatch.Ids) == 0 {
-		common.ApiErrorT(c, "Invalid parameters")
+	req, scope, ok := readPlatformIDBatch(c)
+	if !ok {
 		return
 	}
-	deletedCount, revoked, err := deleteManagedChannels(c, channelBatch.Ids, "batch_delete")
+	deletedCount, revoked, removed, err := deleteManagedChannels(c, scope, req.Ids, "batch_delete")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1260,10 +1286,10 @@ func DeleteChannelBatch(c *gin.Context) {
 	if deletedCount > 0 {
 		service.ResetProxyClientCache()
 	}
-	recordManageAudit(c, "channel.delete_batch", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.delete_batch", map[string]any{
 		"count": deletedCount,
 	})
-	closeActiveChannelWebSockets(channelBatch.Ids)
+	closeActiveChannelWebSockets(removed)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1668,17 +1694,20 @@ func UpdateChannelStatus(c *gin.Context) {
 }
 
 func BatchUpdateChannelStatus(c *gin.Context) {
-	req := ChannelStatusBatchRequest{}
-	if err := c.ShouldBindJSON(&req); err != nil || len(req.Ids) == 0 || !isManageableChannelStatus(req.Status) {
+	req, scope, ok := readPlatformIDBatch(c)
+	if !ok {
+		return
+	}
+	if !isManageableChannelStatus(req.Status) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	hook, err := platformStatusHook(c, model.DB.Where("id IN ?", req.Ids), req.Status, "channel.status_update_batch", "platform_status_batch")
+	hook, err := platformStatusHook(c, scope.Apply(model.DB).Where("id IN ?", req.Ids), req.Status, "channel.status_update_batch", "platform_status_batch")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	changed, err := model.SetPlatformChannelStatuses(req.Ids, req.Status, "manual batch operation", hook)
+	changed, err := scope.SetPlatformChannelStatuses(req.Ids, req.Status, "manual batch operation", hook)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1687,7 +1716,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	if changedCount > 0 && req.Status != common.ChannelStatusEnabled {
 		closeActiveChannelWebSockets(changed)
 	}
-	recordManageAudit(c, "channel.status_update_batch", map[string]any{
+	recordChannelTagAudit(c, scope, "channel.status_update_batch", map[string]any{
 		"count":  changedCount,
 		"total":  len(req.Ids),
 		"status": req.Status,
@@ -1725,8 +1754,15 @@ type fetchModelsRequest struct {
 	Proxy          *string `json:"proxy"`
 }
 
+var errSavedModelPreviewTarget = common.NewMessage("Changing upstream requires new credentials")
+
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
 	var channel *model.Channel
+	var settings dto.ChannelOtherSettings
+	var transport dto.ChannelSettings
+	key, _, _ := strings.Cut(strings.TrimSpace(req.Key), "\n")
+	key = strings.TrimSpace(key)
+	changed := false
 	if req.ChannelID > 0 {
 		savedChannel, err := model.GetChannelById(req.ChannelID, true)
 		if err != nil {
@@ -1735,12 +1771,13 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 		if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
 			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
 		}
+		// Do not use the repairing settings getters on an unvalidated preview.
+		if savedChannel.OtherSettings != "" && common.UnmarshalJsonStr(savedChannel.OtherSettings, &settings) != nil ||
+			savedChannel.Setting != nil && *savedChannel.Setting != "" && common.UnmarshalJsonStr(*savedChannel.Setting, &transport) != nil {
+			return nil, common.NewMessage("Invalid parameters")
+		}
 		channel = savedChannel
 	} else {
-		key := strings.TrimSpace(req.Key)
-		if key != "" {
-			key = strings.Split(key, "\n")[0]
-		}
 		channel = &model.Channel{
 			Type: req.Type,
 			Key:  key,
@@ -1752,10 +1789,10 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 	}
 	if req.BaseURL != nil {
 		baseURL := strings.TrimSpace(*req.BaseURL)
+		changed = baseURL != channel.GetBaseURL()
 		channel.BaseURL = &baseURL
 	}
 
-	settings := channel.GetOtherSettings()
 	if req.AdvancedCustom != nil {
 		rawConfig := strings.TrimSpace(*req.AdvancedCustom)
 		if rawConfig == "" {
@@ -1765,6 +1802,7 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 		if err := common.UnmarshalJsonStr(rawConfig, &config); err != nil {
 			return nil, err
 		}
+		changed = changed || !reflect.DeepEqual(settings.AdvancedCustom, &config)
 		settings.AdvancedCustom = &config
 	} else if req.ChannelID <= 0 {
 		return nil, fmt.Errorf("advanced_custom is required")
@@ -1779,12 +1817,35 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 				return nil, fmt.Errorf("header_override must be a JSON object: %w", err)
 			}
 		}
+		saved := ""
+		if channel.HeaderOverride != nil {
+			saved = strings.TrimSpace(*channel.HeaderOverride)
+		}
+		changed = changed || saved != rawHeaderOverride
 		channel.HeaderOverride = &rawHeaderOverride
 	}
 	if req.Proxy != nil {
-		channelSettings := channel.GetSetting()
-		channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
-		channel.SetSetting(channelSettings)
+		proxy := strings.TrimSpace(*req.Proxy)
+		changed = changed || proxy != transport.Proxy
+		transport.Proxy = proxy
+		channel.SetSetting(transport)
+	}
+	if req.ChannelID > 0 && changed {
+		// Treat every explicit credential alike. Comparing it with the
+		// stored keys would reveal a match through the validation result.
+		if channel.OwnerUserID != 0 || key == "" {
+			return nil, errSavedModelPreviewTarget
+		}
+		// Never carry saved headers or a proxy into an edited target by
+		// omission. Require an explicit choice when either was configured.
+		if req.HeaderOverride == nil && nonemptyOverride(channel.HeaderOverride) || req.Proxy == nil && transport.Proxy != "" {
+			return nil, common.NewMessage("Remove platform overrides before changing upstream")
+		}
+	}
+	if req.ChannelID > 0 && channel.OwnerUserID == 0 && key != "" {
+		// A typed replacement is a single, ephemeral credential. Do not
+		// consult the saved multi-key rotation state for this preview.
+		channel.Key, channel.Keys, channel.ChannelInfo = key, nil, model.ChannelInfo{}
 	}
 
 	if err := validateChannel(channel, false); err != nil {
@@ -1854,6 +1915,10 @@ func FetchModels(c *gin.Context) {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
+			if errors.Is(err, errSavedModelPreviewTarget) {
+				common.ApiErrorStatus(c, http.StatusBadRequest, err)
+				return
+			}
 			common.ApiError(c, err)
 			return
 		}
@@ -1910,6 +1975,8 @@ func BatchSetChannelTag(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	slices.Sort(channelBatch.Ids)
+	channelBatch.Ids = slices.Compact(channelBatch.Ids)
 	err = scope.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag, recordOwnedPlatformChange(c, "channel.tag_batch_set", "platform_tag_set"))
 	if err != nil {
 		common.ApiError(c, err)

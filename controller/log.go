@@ -113,6 +113,12 @@ func rejectPersonalLogFilters(c *gin.Context) bool {
 	if rejectPersonalLogOwner(c) {
 		return true
 	}
+	for name := range c.Request.URL.Query() {
+		if name == "channel" || name == "channel_id" || strings.HasPrefix(name, "channel[") {
+			common.ApiErrorT(c, "You do not have permission to perform this action.")
+			return true
+		}
+	}
 	for _, id := range c.QueryArray("upstream_request_id") {
 		if id != "" {
 			common.ApiErrorT(c, "You do not have permission to perform this action.")
@@ -282,30 +288,22 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	if rejectPersonalLogFilters(c) {
+	filter, ok := logFilterFromQuery(c, false)
+	if !ok {
 		return
 	}
-	username := c.GetString("username")
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	if c.GetInt("role") < common.RoleAdminUser {
 		var err error
-		if startTimestamp, err = limitLogTimeRange(startTimestamp, endTimestamp); err != nil {
+		if filter.StartTimestamp, err = limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp); err != nil {
 			common.ApiError(c, err)
 			return
 		}
 	}
-	tokenName := c.Query("token_name")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	quotaNum, err := filter.UserUsageStats(c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, tokenName)
 	c.JSON(200, gin.H{
 		"success": true,
 		"message": "",
@@ -313,7 +311,6 @@ func GetLogsSelfStat(c *gin.Context) {
 			"quota": quotaNum.Quota,
 			"rpm":   quotaNum.Rpm,
 			"tpm":   quotaNum.Tpm,
-			//"token": tokenNum,
 		},
 	})
 	return

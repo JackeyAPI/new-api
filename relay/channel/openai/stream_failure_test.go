@@ -277,3 +277,95 @@ func TestNonStreamEmptyFailurePreservesPartialAndUsage(t *testing.T) {
 		require.Nil(t, responsesReplyError(info, &r, http.StatusOK))
 	}
 }
+
+func TestOpenAIStreamMissingTerminalReconciliation(t *testing.T) {
+	configureStreamTestTimeout(t)
+	const (
+		created = "data: " + `{"type":"response.created","response":{"id":"resp_review","status":"in_progress"}}` + "\n\n"
+		delta   = "data: " + `{"type":"response.output_text.delta","delta":"sensitive response"}` + "\n\n"
+		role    = "data: " + `{"id":"resp_review","choices":[{"delta":{"role":"assistant"}}]}` + "\n\n"
+		chat    = "data: " + `{"choices":[{"delta":{"content":"sensitive response"}}]}` + "\n\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		handler     failureHandler
+		start, text string
+	}{
+		{"native Responses", OaiResponsesStreamHandler, created, delta},
+		{"Chat via Responses", OaiResponsesToChatStreamHandler, created, delta},
+		{"native Chat", OaiStreamHandler, role, chat},
+		{"Responses via Chat", OaiChatToResponsesStreamHandler, role, chat},
+	} {
+		for _, stream := range []struct {
+			name, body, reason, source string
+			frames, prompt             int
+		}{
+			{"zero frames", "", "upstream_empty", "none", 0, 0},
+			{"metadata only", tc.start, "upstream_empty", "none", 1, 0},
+			{"partial output", tc.start + tc.text, "upstream_truncated", "estimated_both", 2, 47},
+		} {
+			t.Run(tc.name+"/"+stream.name, func(t *testing.T) {
+				c, rec, resp, info := newResponsesChatTestContext(t, stream.body, true)
+				info.RelayMode = relayconstant.RelayModeChatCompletions
+				info.SetEstimatePromptTokens(47)
+				info.ReceivedResponseCount = 23 // a previous attempt cannot prove output
+				usage, err := tc.handler(c, info, resp)
+				require.Nil(t, err)
+				require.NotNil(t, usage)
+				assert.Equal(t, stream.prompt, usage.PromptTokens)
+				assert.Equal(t, stream.prompt > 0, usage.CompletionTokens > 0)
+				assert.Equal(t, stream.prompt+usage.CompletionTokens, usage.TotalTokens)
+				assert.Contains(t, rec.Body.String(), "upstream_stream_truncated")
+				assert.NotContains(t, rec.Body.String(), "response.completed")
+				assert.NotContains(t, rec.Body.String(), `"finish_reason":"stop"`)
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
+				other := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1)
+				metadata := other.Snapshot()
+				admin := metadata["admin_info"].(map[string]any)
+				assert.Equal(t, stream.source, admin["usage_source"])
+				assert.Contains(t, admin, "upstream_usage")
+				assert.Nil(t, admin["upstream_usage"])
+				if stream.frames > 0 {
+					assert.Equal(t, "resp_review", admin["response_id"])
+				}
+				assert.Equal(t, map[string]any{
+					"reason": stream.reason, "frames": stream.frames, "prompt_estimate": 47, "output_observed": stream.prompt > 0,
+					"input_estimated": stream.prompt > 0, "output_estimated": stream.prompt > 0,
+					"end_reason": "eof", "response_status": "failed",
+				}, admin["usage_review"])
+				assert.NotContains(t, metadata, "usage_review")
+				assert.False(t, service.RequestPolicy(c).Successful)
+				assert.NotContains(t, other.JSONString(), "sensitive response")
+			})
+		}
+	}
+}
+
+func TestBufferedResponsesTruncationNeverSynthesizesSuccess(t *testing.T) {
+	const start = "data: " + `{"type":"response.created","response":{"id":"resp_review"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, body string
+		output     bool
+	}{
+		{"missing terminal", start, false},
+		{"broken frame", start + "data: sensitive response\n\n", false},
+		{"partial output", start + "data: " + `{"type":"response.output_text.delta","delta":"sensitive response"}` + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec, resp, info := newResponsesChatTestContext(t, tc.body, false)
+			info.SetEstimatePromptTokens(12345)
+			usage, err := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+			require.NotNil(t, err)
+			assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+			assert.False(t, types.IsSkipRetryError(err))
+			assert.Nil(t, usage)
+			assert.False(t, c.Writer.Written())
+			assert.Empty(t, rec.Body.String())
+			assert.NotContains(t, err.Error(), "sensitive response")
+			require.NotNil(t, info.UsageEvidence.Review)
+			assert.Equal(t, tc.output, info.UsageEvidence.Review.OutputObserved)
+			assert.Equal(t, "resp_review", info.UsageEvidence.ResponseID)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+		})
+	}
+}

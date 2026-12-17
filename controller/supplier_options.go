@@ -166,6 +166,10 @@ func (o supplierOptions) applyOptions(ch *model.Channel) error {
 		if item.input == nil {
 			continue
 		}
+		// Even re-submitting a platform value verbatim must not mint a supplier proof.
+		if item.field != "" && nonemptyOverride(*item.target) && !supplierProvided(ch, item.field, *item.target) {
+			return common.NewMessage("Remove platform overrides before changing upstream")
+		}
 		clean, err := cleanSupplierOption(item.input, item.limit, item.valid)
 		if err != nil {
 			return err
@@ -176,6 +180,9 @@ func (o supplierOptions) applyOptions(ch *model.Channel) error {
 		}
 	}
 	if o.OpenAIOrganization != nil {
+		if ch.OpenAIOrganization != nil && *ch.OpenAIOrganization != "" && !supplierProvided(ch, supplierOrgProof, ch.OpenAIOrganization) {
+			return common.NewMessage("Remove platform overrides before changing upstream")
+		}
 		s := strings.TrimSpace(*o.OpenAIOrganization)
 		if len(s) > 255 || !httpguts.ValidHeaderFieldValue(*o.OpenAIOrganization) {
 			return common.NewMessage("Invalid parameters")

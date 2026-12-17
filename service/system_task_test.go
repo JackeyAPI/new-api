@@ -232,3 +232,36 @@ func TestEnqueueSystemTaskReportsCreatedAndExistingActive(t *testing.T) {
 	require.NotNil(t, second)
 	assert.NotEqual(t, first.TaskID, second.TaskID)
 }
+
+type timedTaskStub struct{ stubScheduledHandler }
+
+func (*timedTaskStub) ExecutionTimeout() time.Duration { return time.Millisecond }
+
+func TestSystemTaskClaimPassLimitsExecution(t *testing.T) {
+	truncate(t)
+	result := make(chan error, 1)
+	h := &timedTaskStub{stubScheduledHandler{
+		taskType: "test_timed_task",
+		onRun: func(ctx context.Context, task *model.SystemTask, runnerID string) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+			if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, nil, "timeout"); err != nil {
+				result <- err
+				return
+			}
+			result <- ctx.Err()
+		},
+	}}
+	withSystemTaskRegistry(t, h)
+	_, err := model.CreateSystemTask(h.taskType, nil, nil)
+	require.NoError(t, err)
+	runSystemTaskClaimPass("timed-runner")
+	select {
+	case got := <-result:
+		require.ErrorIs(t, got, context.DeadlineExceeded)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed task was not dispatched")
+	}
+}

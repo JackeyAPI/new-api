@@ -15,10 +15,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -207,11 +209,18 @@ func TestAutomationRootScopedAccess(t *testing.T) {
 }
 
 func TestAutomationHTTPAndPlanner(t *testing.T) {
-	for _, kind := range []string{"reduce", "brake"} {
+	for _, kind := range []string{"reduce", "brake", "isolate"} {
 		t.Run(kind, func(t *testing.T) {
 			ch, peer := setupAutomation(t)
 			db := model.DB
 			end := time.Now().Unix() / 60 * 60
+			if kind == "isolate" || kind == "reduce" {
+				restricted := peer
+				if kind == "isolate" {
+					restricted = ch
+				}
+				require.NoError(t, db.Model(restricted).Update("header_override", `{"x-region":"private-fixture"}`).Error)
+			}
 			if kind == "brake" {
 				ch.OwnerUserID = 15
 				ch.OwnedApprovedAt = end - 120
@@ -250,6 +259,7 @@ func TestAutomationHTTPAndPlanner(t *testing.T) {
 			require.Equal(t, 200, snapshot.Code)
 			require.NotContains(t, snapshot.Body.String(), "local-fixture")
 			require.NotContains(t, snapshot.Body.String(), "openai.azure.com")
+			require.NotContains(t, snapshot.Body.String(), "private-fixture")
 			var data struct {
 				Data []automationRow `json:"data"`
 			}
@@ -257,6 +267,9 @@ func TestAutomationHTTPAndPlanner(t *testing.T) {
 			require.Len(t, data.Data, 2)
 			row := data.Data[0]
 			require.True(t, row.Eligible)
+			assert.Equal(t, kind != "isolate", row.Probeable)
+			assert.Equal(t, kind != "reduce", data.Data[1].Probeable)
+			assert.True(t, data.Data[1].Eligible)
 			require.Empty(t, row.IneligibleReason)
 			t.Setenv("JACKEY_AUTOMATION_V7_ENABLED", "true")
 			require.Contains(t, call(nil, scopes[:1]).Body.String(), `"can_execute":false`)
@@ -268,7 +281,26 @@ func TestAutomationHTTPAndPlanner(t *testing.T) {
 				q.Minutes = 1
 				q.Target = 10
 				q.Failed = 120
+			} else if kind == "isolate" {
+				q.Target, q.Minutes, q.Requests, q.Failed, q.Limited = 0, 1, 20, 15, 15
 			}
+			closed := 0
+			t.Cleanup(wsmanager.Register(ch.Id, wsmanager.KindResponses, func(reason string) {
+				closed++
+				assert.Equal(t, service.ChannelDisabledCloseReason, reason)
+				var committed model.Channel
+				require.NoError(t, db.First(&committed, ch.Id).Error)
+				assert.Equal(t, common.ChannelStatusManuallyDisabled, committed.Status)
+			}))
+			bad := q
+			bad.Baseline++
+			invalid, err := common.Marshal(bad)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusConflict, call(invalid, scopes).Code)
+			bad.Baseline = -1
+			invalid, err = common.Marshal(bad)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusConflict, call(invalid, scopes).Code)
 			payload, err := common.Marshal(q)
 			require.NoError(t, err)
 			if dir := os.Getenv("TEST_V7_MONITOR_DIR"); dir != "" {
@@ -294,15 +326,27 @@ func TestAutomationHTTPAndPlanner(t *testing.T) {
 			require.Equal(t, http.StatusConflict, call(payload, scopes).Code)
 			require.NoError(t, token.SetScopes(scopes))
 			require.NoError(t, db.Model(&token).Update("scopes", token.Scopes).Error)
+			assert.Zero(t, closed)
 			res := call(payload, scopes)
 			require.Equal(t, http.StatusOK, res.Code, res.Body.String())
 			require.Equal(t, http.StatusConflict, call(payload, scopes).Code)
 			var saved model.Channel
 			require.NoError(t, db.First(&saved, ch.Id).Error)
-			require.Equal(t, q.Target, saved.GetWeight())
+			wantWeight := q.Target
+			if kind == "isolate" {
+				wantWeight = q.Weight
+				assert.Equal(t, 1, closed)
+				assert.Equal(t, "manual", saved.GetOtherInfo()["automation_state"])
+				assert.Equal(t, "unprobeable", saved.GetOtherInfo()["automation_reason"])
+				assert.Equal(t, "0", saved.GetOtherInfo()["cooldown_until"])
+			} else {
+				assert.Zero(t, closed)
+			}
+			require.Equal(t, wantWeight, saved.GetWeight())
 			var ability model.Ability
 			require.NoError(t, db.Where("channel_id = ?", ch.Id).Take(&ability).Error)
-			require.Equal(t, uint(q.Target), ability.Weight)
+			require.Equal(t, uint(wantWeight), ability.Weight)
+			assert.Equal(t, kind != "isolate", ability.Enabled)
 			var count int64
 			require.NoError(t, db.Model(&model.AutomationTransfer{}).Count(&count).Error)
 			require.Equal(t, int64(1), count)
@@ -501,9 +545,49 @@ func TestAutomationTransferGuard(t *testing.T) {
 	require.Error(t, check(5))
 }
 
+func TestAutomationRecoveryEligibilityAndZeroBaseline(t *testing.T) {
+	ch, peer := setupAutomation(t)
+	for _, tc := range []struct {
+		reason string
+		mutate func(*model.Channel)
+	}{
+		{"endpoint", func(c *model.Channel) { c.BaseURL = new("https://127.0.0.1") }},
+		{"proxy", func(c *model.Channel) { c.Setting = new(`{"proxy":"http://[::1]"}`) }},
+		{"request_transform", func(c *model.Channel) { c.Setting = new(`{"force_format":true}`) }},
+		{"request_transform", func(c *model.Channel) { c.Setting = new(`{"request_plugins":["test"]}`) }},
+		{"override", func(c *model.Channel) { c.ParamOverride = new(`{"temperature":1}`) }},
+		{"model_mapping", func(c *model.Channel) { c.ModelMapping = new(`{"gpt-6.2-astra":"x","x":"gpt-6.2-astra"}`) }},
+	} {
+		c := *ch
+		tc.mutate(&c)
+		r := automationSnapshot(&c, model.SupplierGrant{}, true, true)
+		assert.True(t, r.Eligible)
+		assert.False(t, r.Probeable)
+		assert.Equal(t, tc.reason, r.ProbeIneligibleReason)
+		r.Status, r.Phase, r.NextProbeAt, r.Baseline = common.ChannelStatusManuallyDisabled, "isolated", 1000, 100
+		assert.False(t, r.canProbe(1000))
+		r.Probes = 2
+		q := automationRequest{Action: "trial", Target: 1}
+		require.ErrorIs(t, q.transition(model.DB, &c, r, nil, 1000, nil), errSKURecoveryConflict)
+	}
+	rows, err := automationRows(model.DB, []model.Channel{*ch, *peer})
+	require.NoError(t, err)
+	now := time.Now().Unix()
+	q := automationRequest{Action: "reduce", Target: 30, Minutes: 1, Requests: 20, Limited: 10, Failed: 10,
+		End: now, HealthyIDs: []int{peer.Id}, HealthyVersions: map[int]string{peer.Id: rows[1].Version}, OperationID: strings.Repeat("a", 32)}
+	require.NoError(t, q.transition(model.DB, ch, rows[0], rows, now, nil))
+	assert.Equal(t, "reduced", ch.GetOtherInfo()["automation_state"])
+	assert.Equal(t, "missing_baseline", ch.GetOtherInfo()["automation_reason"])
+	rows[0] = automationSnapshot(ch, model.SupplierGrant{}, true, true)
+	q.Action, q.Target, q.End, q.OperationID = "isolate", 0, now+60, strings.Repeat("b", 32)
+	require.NoError(t, q.transition(model.DB, ch, rows[0], rows, now+60, nil))
+	assert.Equal(t, "manual", ch.GetOtherInfo()["automation_state"])
+	assert.Equal(t, "missing_baseline", ch.GetOtherInfo()["automation_reason"])
+}
+
 func TestAutomationProbesCannotRemainValidIndefinitely(t *testing.T) {
 	for _, hits := range []int{1, 2} {
-		row := automationRow{Status: common.ChannelStatusManuallyDisabled, Phase: "isolated", Baseline: 100, NextProbeAt: 1000, Probes: hits}
+		row := automationRow{Status: common.ChannelStatusManuallyDisabled, Phase: "isolated", Probeable: true, Baseline: 100, NextProbeAt: 1000, Probes: hits}
 		if hits == 1 {
 			row.NextProbeAt += 60
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -308,6 +309,9 @@ func (p *supplierRoutePlan) commit(c *gin.Context) {
 		return
 	}
 	if changed {
+		if old := supplierProxy(&p.original); old != "" && old != supplierProxy(&p.candidate) {
+			service.InvalidateProxyClient(old)
+		}
 		notice := ""
 		if p.candidate.Status != common.ChannelStatusEnabled {
 			notice = "paused"
@@ -446,13 +450,10 @@ func guardSupplierMutation(c *gin.Context, tx *gorm.DB, before, after *model.Cha
 		if err != nil {
 			return err
 		}
-		// A pause can remove a lock but can never erase a grant restriction.
-		if supplierGrantRequired(g, info) {
-			identity, ok := middleware.GetStepUpIdentity(c)
-			if !ok || model.ValidateSupplierWriter(tx, before.OwnerUserID, identity) != nil ||
-				validateSupplierRoute(c.Request.Context(), g, after) != nil {
-				return common.NewMessage("Production channel configuration requires platform approval")
-			}
+		// Both mutation entry points lock and validate the writer once
+		// per transaction, including draft edits, pauses and deletes.
+		if supplierGrantRequired(g, info) && validateSupplierRoute(c.Request.Context(), g, after) != nil {
+			return common.NewMessage("Production channel configuration requires platform approval")
 		}
 	}
 	return recordSupplierMutation(tx, before, after, info, launchSync)

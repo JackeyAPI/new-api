@@ -1452,8 +1452,7 @@ function ChannelMutateDrawerContent({
     [currentModelsArray, form]
   )
 
-  // Ordinary edits use the saved channel. Advanced Custom retains its existing
-  // preview path, which reuses the saved credential on the server.
+  // Ordinary edits use the saved channel. Advanced Custom can preview drafts.
   const previewModels =
     isOwned ||
     !isEditing ||
@@ -1465,7 +1464,22 @@ function ChannelMutateDrawerContent({
     MODEL_FETCHABLE_TYPES.has(currentType) ||
     (isOwned && currentType === 3) ||
     (boundTaskPlugin?.provider === true && (isEditing || !pluginLogin))
-  const previewKey = isEditing ? undefined : currentKey
+  // The edit field starts empty. A revealed key is separate and must never
+  // populate a preview. Only an explicit replacement goes to the draft target.
+  const canPreviewReplacement =
+    !isOwned &&
+    canEditPlatformSensitive &&
+    currentType === CHANNEL_TYPE_ADVANCED_CUSTOM &&
+    channelData?.data?.type === CHANNEL_TYPE_ADVANCED_CUSTOM &&
+    !channelData.data.owner_user_id &&
+    !currentRow?.owner_user_id &&
+    form.formState.dirtyFields.key
+  let previewKey: string | undefined = currentKey
+  if (isEditing) {
+    previewKey = canPreviewReplacement
+      ? currentKey.trim().split('\n', 1)[0]?.trim() || undefined
+      : undefined
+  }
   const previewRequest = useMemo<ChannelModelDiscoveryRequest>(
     () => ({
       kind: 'preview',

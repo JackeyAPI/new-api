@@ -277,12 +277,13 @@ export async function updateChannelStatus(
  */
 export async function batchUpdateChannelStatus(
   ids: number[],
-  status: number
+  status: number,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string; data?: number }> {
   const res = await api.post(
     '/api/channel/status/batch',
-    { ids, status },
-    channelActionConfig()
+    ownerUserId === undefined ? { ids, status } : { scoped_ids: ids, status },
+    tagConfig(ownerUserId)
   )
   return res.data
 }
@@ -301,9 +302,14 @@ export async function deleteChannel(
  * Batch delete channels
  */
 export async function batchDeleteChannels(
-  data: BatchDeleteParams
+  data: BatchDeleteParams,
+  ownerUserId?: number
 ): Promise<{ success: boolean; message?: string; data?: number }> {
-  const res = await api.post('/api/channel/batch', data, channelActionConfig())
+  const res = await api.post(
+    '/api/channel/batch',
+    ownerUserId === undefined ? data : { scoped_ids: data.ids },
+    tagConfig(ownerUserId)
+  )
   return res.data
 }
 

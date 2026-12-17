@@ -11,6 +11,8 @@ import (
 // Conservatively refuse automatic withdrawal if any eligible HTTP client
 // could be forced onto an unavailable channel. No affinity records are read.
 func AutomationMayWithdraw(modelName string) bool {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
 	cfg := operation_setting.GetChannelAffinitySetting()
 	if cfg == nil || !cfg.Enabled {
 		return true

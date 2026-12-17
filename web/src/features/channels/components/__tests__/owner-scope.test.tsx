@@ -285,7 +285,11 @@ it('never renders rows if a legacy node ignores the requested owner', async () =
     ROLE.SUPER_ADMIN,
     true
   )
-  await screen.findByText('No Channels Found')
+  expect(
+    await screen.findByText('Failed to fetch channels. Please try again later')
+  ).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled()
+  expect(screen.queryByText('No Channels Found')).toBeNull()
   expect(screen.queryByText('channel-13')).toBeNull()
   expect(screen.queryByText('channel-12')).toBeNull()
   await user.click(screen.getByRole('button', { name: 'Reset' }))
@@ -359,3 +363,52 @@ it.each([
     )
   }
 )
+
+it('binds selected status changes to the displayed supplier', async () => {
+  const { user, post } = await mount('/channels/?owner_user_id=13')
+  await screen.findByText('channel-13')
+  await user.click(screen.getByRole('switch', { name: 'Batch Operations' }))
+  await user.click(screen.getByRole('checkbox', { name: 'Select row' }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Disable selected channels' })
+  )
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/channel/status/batch',
+      { scoped_ids: [113], status: 2 },
+      expect.objectContaining({ params: { owner_user_id: 13 } })
+    )
+  )
+})
+
+it('only edits the selected expanded tag child and locks weights while it is hidden', async () => {
+  localStorage.setItem('enable-tag-mode', 'true')
+  localStorage.setItem('channels:view-mode', 'table')
+  const { user, post } = await mount('/channels/')
+  await screen.findByText(/Tag：T6/)
+  await user.click(screen.getByRole('switch', { name: 'Batch Operations' }))
+  const expand = () => {
+    const cell = screen.getByText(/Tag：T6/).closest('td')
+    if (!cell) throw new Error('Missing tag cell')
+    return within(cell).getByRole('button')
+  }
+  await user.click(expand())
+  const child = await screen.findByText('channel-13')
+  const row = child.closest('tr')
+  if (!row) throw new Error('Missing channel row')
+  await user.click(within(row).getByRole('checkbox', { name: 'Select row' }))
+  expect(screen.getByRole('button', { name: 'Batch weights' })).toBeEnabled()
+  await user.click(expand())
+  expect(screen.getByRole('button', { name: 'Batch weights' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Batch weights' })).toHaveAttribute(
+    'title',
+    'Some selected channels are hidden. Expand the tag or reselect visible channels.'
+  )
+  await user.click(expand())
+  await user.click(
+    screen.getByRole('button', { name: 'Disable selected channels' })
+  )
+  await waitFor(() =>
+    expect(post.mock.calls[0]?.[1]).toEqual({ ids: [113], status: 2 })
+  )
+})

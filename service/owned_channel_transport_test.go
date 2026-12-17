@@ -1,12 +1,14 @@
 package service
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -151,4 +153,37 @@ func TestOwnedProxyHTTPAndWebSocketRejectPrivateHop(t *testing.T) {
 		_, err = ws.NetDialContext(t.Context(), "tcp", "8.8.8.8:443")
 		require.ErrorContains(t, err, "public IP address")
 	}
+}
+
+func TestOwnedClientCacheBoundsAndDiscovery(t *testing.T) {
+	cache := ownedClientCache{entries: make(map[string]*list.Element)}
+	client := func() *http.Client { return &http.Client{Transport: &closeCountingRoundTripper{}} }
+	first, second := client(), client()
+	cache.store("first", first)
+	cache.store("second", second)
+	for i := 2; i < maxOwnedClientPools; i++ {
+		cache.store(strconv.Itoa(i), client())
+	}
+	require.Same(t, first, cache.get("first"))
+	cache.store("extra", client())
+	require.Len(t, cache.entries, maxOwnedClientPools)
+	require.Nil(t, cache.get("second"))
+	require.Same(t, first, cache.get("first"))
+	assert.EqualValues(t, 1, second.Transport.(*closeCountingRoundTripper).closes.Load())
+	assert.Zero(t, first.Transport.(*closeCountingRoundTripper).closes.Load())
+
+	settings := dto.ChannelSettings{OwnedBaseURL: new("https://8.8.8.8"), Proxy: "http://1.1.1.1:8989"}
+	defer InvalidateProxyClient(settings.Proxy)
+	key := clientCacheKey(settings.Proxy, NormalizeHTTPTransportPolicy(settings))
+	require.Nil(t, ownedChannelClients.get(key))
+	preview, err := NewModelDiscoveryClient(settings)
+	require.NoError(t, err)
+	defer preview.CloseIdleConnections()
+	require.Nil(t, ownedChannelClients.get(key))
+	regular, err := ownedChannelHTTPClient(settings.Proxy, settings)
+	require.NoError(t, err)
+	require.NotNil(t, ownedChannelClients.get(key))
+	require.NotSame(t, preview.Transport.(ownedOriginTransport).transport, regular.Transport.(ownedOriginTransport).transport)
+	InvalidateProxyClient(settings.Proxy)
+	require.Nil(t, ownedChannelClients.get(key))
 }

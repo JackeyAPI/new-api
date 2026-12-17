@@ -188,6 +188,14 @@ func TestSupplierTagEditRejectedAndAtomic(t *testing.T) {
 		return supplierSessionCall(t.Context(), user, common.RoleChannelAdminUser, SupplierEditTagChannels, http.MethodPut, 0, body, "")
 	}
 	require.Equal(t, 404, put(`{"tag":"foreign","weight":10}`).Code)
+	require.NoError(t, db.Model(b).Update("header_override", `{"X-Protected":"secret-platform"}`).Error)
+	rejected := put(`{"tag":"old","new_tag":"new","header_override":""}`)
+	require.Contains(t, rejected.Body.String(), `"success":false`)
+	assert.NotContains(t, rejected.Body.String(), "secret-platform")
+	var unchanged model.Channel
+	require.NoError(t, db.Take(&unchanged, a.Id).Error)
+	require.Equal(t, "old", unchanged.GetTag())
+	require.NoError(t, db.Model(b).Update("header_override", nil).Error)
 	for _, body := range []string{
 		`{"tag":"old"}`, `{"tag":" ","weight":10}`, `{"tag":"old","weight":10} {}`,
 		`{"tag":"old","tag":"old","weight":10}`, `{"tag":"old","new_tag":"bad\nname"}`,

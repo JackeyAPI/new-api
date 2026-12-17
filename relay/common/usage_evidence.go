@@ -23,6 +23,15 @@ type UsageEvidence struct {
 	LimitKnown                                   bool
 	Limit, ClientLimit                           *uint
 	ShadowCancelled, ShadowFailed, ShadowPending bool
+	// Review is populated only when settlement needs reconciliation. Never
+	// retain messages, payloads, or upstream-provided reason strings here.
+	Review *UsageReview
+}
+
+type UsageReview struct {
+	Reason         string
+	Frames         int
+	OutputObserved bool
 }
 
 // UpstreamLogID accepts bounded diagnostic IDs only, never free-form text.
@@ -88,6 +97,21 @@ func (e *UsageEvidence) observeUsage(usage ojson.Result, input, output, details 
 
 func (e *UsageEvidence) ObserveChat(raw []byte) {
 	e.observeUsage(ojson.GetBytesNoCopy(raw, "usage"), "prompt_tokens", "completion_tokens", "prompt_tokens_details")
+}
+
+func (e *UsageEvidence) ObserveCompaction(raw []byte, id string) {
+	e.ResponseID = UpstreamLogID(id)
+	e.observeUsage(ojson.GetBytesNoCopy(raw, "usage"), "input_tokens", "output_tokens", "input_tokens_details")
+	switch e.Source() {
+	case "none":
+		e.Review = &UsageReview{Reason: "compact_missing_usage"}
+	case "partial":
+		e.Review = &UsageReview{Reason: "compact_partial_usage"}
+	case "upstream":
+		if e.Input == 0 && e.Output == 0 {
+			e.Review = &UsageReview{Reason: "explicit_zero"}
+		}
+	}
 }
 
 // ObserveResponses is called on the terminal frame only. Reuse decoded values

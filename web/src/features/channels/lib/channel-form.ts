@@ -1383,7 +1383,7 @@ export function supplierChannelPatch(
   }
   if (patch.key) {
     // Bind a newly pasted credential to the destination shown in this form.
-    patch.base_url = values.base_url
+    patch.base_url = normalizeBaseUrl(values.base_url)
     patch.type = values.type
   }
   return patch

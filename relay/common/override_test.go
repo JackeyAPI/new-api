@@ -2814,3 +2814,20 @@ func TestApplyPluginParamOverrideReturnsOnlyItsHeaderChanges(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "Blocked", returned.Code)
 }
+
+func TestOverrideRegexCacheBounded(t *testing.T) {
+	for i := 0; i < maxOverridePatterns+10; i++ {
+		p := fmt.Sprintf("^model-%d$", i)
+		re, err := getParamOverrideRegex(p)
+		require.NoError(t, err)
+		cached, err := getParamOverrideRegex(p)
+		require.NoError(t, err)
+		require.Same(t, re, cached)
+	}
+	_, err := getParamOverrideRegex("[")
+	require.Error(t, err)
+	paramOverrideRegexCache.RLock()
+	defer paramOverrideRegexCache.RUnlock()
+	require.Len(t, paramOverrideRegexCache.entries, maxOverridePatterns)
+	require.NotContains(t, paramOverrideRegexCache.entries, "^model-0$")
+}

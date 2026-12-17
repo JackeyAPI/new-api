@@ -50,6 +50,7 @@ func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gi
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.AuditLog{}, &model.SystemTask{}))
 	for _, owner := range []int{21, 22} {
 		require.NoError(t, db.Create(&model.User{Id: owner, AffCode: strconv.Itoa(owner), Username: fmt.Sprintf("channel-owner-%d", owner), Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+		seedSupplierSession(t, db, owner)
 	}
 	router := gin.New()
 	var upstream http.RoundTripper = admissionTestTransport(func(request *http.Request) (*http.Response, error) {
@@ -63,6 +64,7 @@ func ownedConfigFixture(t *testing.T, probe ...http.RoundTripper) (*gorm.DB, *gi
 		c.Request = c.Request.WithContext(service.WithOwnedChannelTestDNS(ctx, ownedFixtureDNS{}))
 		id, _ := strconv.Atoi(c.GetHeader("test-owner"))
 		c.Set("id", id)
+		setSupplierSession(c, id)
 		c.Set("role", common.RoleChannelAdminUser)
 		c.Set("username", fmt.Sprintf("channel-owner-%d", id))
 		c.Next()
@@ -278,6 +280,25 @@ func TestOwnedPlatformCredentialAndRoutingCommitTogether(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(snapshot), `"weight":0`)
 	assert.Contains(t, string(snapshot), `"weight":8`)
+	for _, org := range []string{"org-platform", "org-updated", ""} {
+		payload := fmt.Sprintf(`{"id":%d,"openai_organization":%q}`, channel.Id, org)
+		reply := ownedConfigRequest(router, "PUT", "/platform", 21, payload)
+		require.Contains(t, reply.Body.String(), `"success":true`)
+		var got model.Channel
+		require.NoError(t, db.Take(&got, channel.Id).Error)
+		require.NotNil(t, got.OpenAIOrganization)
+		assert.Equal(t, org, *got.OpenAIOrganization)
+		history, _, err := model.GetAuditLogs(model.AuditLogFilter{ChannelID: channel.Id}, 0, 1, common.RoleRootUser)
+		require.NoError(t, err)
+		require.Len(t, history, 1)
+		raw, err := common.Marshal(history[0].Other.RootInfo)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), "openai_organization_ref")
+		if org != "" {
+			assert.Contains(t, string(raw), supplierProof(&got, "audit_org", org))
+			assert.NotContains(t, string(raw), org)
+		}
+	}
 }
 
 func TestOwnedRootKeyReadIsFailClosed(t *testing.T) {
@@ -589,6 +610,7 @@ func TestOwnedCloudProviderConnectivity(t *testing.T) {
 	db, router := ownedConfigFixture(t, upstream)
 	const ownerID = 9239
 	require.NoError(t, db.Create(&model.User{Id: ownerID, AffCode: "cloud-fixture", Username: "cloud-fixture-owner", Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+	seedSupplierSession(t, db, ownerID)
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	encodedKey, err := x509.MarshalPKCS8PrivateKey(privateKey)
@@ -644,5 +666,69 @@ func TestOwnedCloudProviderConnectivity(t *testing.T) {
 				assert.Contains(t, ownedConfigRequest(router, "PATCH", dest+"/keys", ownerID, body).Body.String(), `"success":false`)
 			}
 		})
+	}
+}
+
+func TestOwnedSupplierRevokedWrites(t *testing.T) {
+	db, router := ownedConfigFixture(t)
+	const payload = `{"name":"fixture","keys":"test-key","models":"alpha","base_url":"https://1.1.1.1"}`
+	require.Contains(t, ownedConfigRequest(router, "POST", "/", 21, payload).Body.String(), `"success":true`)
+	var ch model.Channel
+	require.NoError(t, db.Take(&ch).Error)
+	path := "/" + strconv.Itoa(ch.Id)
+	router.DELETE("/:id", SupplierDeleteChannel)
+	require.NoError(t, db.Model(&model.UserSession{}).Where("user_id = ?", 21).Update("status", model.UserSessionStatusRevoked).Error)
+	for _, req := range []struct{ method, path, body string }{
+		{"POST", "/", payload}, {"PATCH", path, `{"name":"changed"}`}, {"DELETE", path, ""},
+	} {
+		response := ownedConfigRequest(router, req.method, req.path, 21, req.body)
+		require.Contains(t, response.Body.String(), `"success":false`)
+	}
+	var remaining []model.Channel
+	require.NoError(t, db.Find(&remaining).Error)
+	require.Len(t, remaining, 1)
+	assert.Equal(t, "fixture", remaining[0].Name)
+}
+
+func TestOwnedDraftCannotStartFromStatusOrKey(t *testing.T) {
+	db, router := ownedConfigFixture(t)
+	ch := model.Channel{
+		OwnerUserID: 21, Name: "legacy", Type: constant.ChannelTypeOpenAI, Key: "fixture",
+		Status: common.ChannelStatusManuallyDisabled, Group: "default", Weight: new(uint(10)),
+		Models: "alpha", BaseURL: new("https://1.1.1.1"),
+	}
+	require.True(t, ch.HasOwnedRouteAssignment())
+	require.NoError(t, db.Create(&ch).Error)
+	for _, row := range []map[string]any{
+		{"owned_approved_at": 0},
+		{"owned_approved_at": 1, "base_url": "https://127.0.0.1"},
+		{"base_url": "https://1.1.1.1", "platform_blocked": true},
+	} {
+		require.NoError(t, db.Model(&ch).Updates(row).Error)
+		result := ownedConfigRequest(router, "PATCH", "/"+strconv.Itoa(ch.Id), 21, `{"status":1}`)
+		require.Contains(t, result.Body.String(), `"success":false`)
+		var saved model.Channel
+		require.NoError(t, db.Take(&saved, ch.Id).Error)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, saved.Status)
+	}
+
+	ch.ChannelInfo.IsMultiKey = true
+	ch.SetOtherInfo(map[string]any{"status_reason": model.ChannelStatusReasonAllKeysDisabled})
+	for _, tc := range []struct {
+		approved int64
+		weight   uint
+		blocked  bool
+		want     int
+	}{
+		{0, 10, false, common.ChannelStatusManuallyDisabled},
+		{1, 0, false, common.ChannelStatusManuallyDisabled},
+		{1, 10, true, common.ChannelStatusManuallyDisabled},
+		{1, 10, false, common.ChannelStatusEnabled},
+	} {
+		ch.OwnedApprovedAt = tc.approved
+		ch.Weight = &tc.weight
+		ch.PlatformBlocked = tc.blocked
+		restoreMultiKeyChannelIfAvailable(&ch)
+		require.Equal(t, tc.want, ch.Status)
 	}
 }

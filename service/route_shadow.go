@@ -198,6 +198,9 @@ func (s *RouteShadow) Flush(c *gin.Context, result *types.NewAPIError) {
 				row.Outcome = "unknown"
 			}
 		}
+		if counts := activeRouteCounter.Load(); counts != nil {
+			counts.record(row)
+		}
 		if data, err := common.Marshal(row); err == nil {
 			logger.LogInfo(c, common.LogText("jackey_route_v22 %s", data))
 		}

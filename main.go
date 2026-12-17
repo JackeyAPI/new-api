@@ -64,6 +64,8 @@ func main() {
 		return
 	}
 
+	stopRouteCounts := service.StartRouteCounters()
+	defer stopRouteCounts()
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)

@@ -192,11 +192,8 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 	var blocked []gin.H
 	var blockedTotal int
 	err := model.OwnedChannelBatchTransaction(ctx, owner, req.Ids, func(tx *gorm.DB, rows []model.Channel) error {
-		if tag != "" || isDashboardBatch {
-			identity, ok := middleware.GetStepUpIdentity(c)
-			if !ok || model.ValidateSupplierWriter(tx, owner, identity) != nil {
-				return common.NewMessage("Unauthorized, insufficient privileges")
-			}
+		if err := validateSupplierMutation(c, tx, owner); err != nil {
+			return err
 		}
 		if tag != "" {
 			// Under the same owner lock, also reject channels newly added
@@ -338,6 +335,13 @@ func applySupplierChannels(c *gin.Context, req ChannelStatusBatchRequest, remove
 		markAuditLogged(c)
 		if remove {
 			service.RevokeDeletedChannelCredentials(changed)
+			retired := make(map[string]bool)
+			for _, ch := range changed {
+				if proxy := supplierProxy(ch); proxy != "" && !retired[proxy] {
+					retired[proxy] = true
+					service.InvalidateProxyClient(proxy)
+				}
+			}
 		} else {
 			notice := "paused"
 			if req.Status == common.ChannelStatusEnabled {

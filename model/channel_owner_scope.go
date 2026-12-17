@@ -1,6 +1,8 @@
 package model
 
 import (
+	"strings"
+
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
@@ -9,7 +11,8 @@ import (
 // The zero value is the legacy all-channel selection. A pointer to 0 means
 // platform-managed channels only, including historical unassigned rows.
 type ChannelOwnerScope struct {
-	OwnerID *int
+	OwnerID        *int
+	AllowKeyLookup bool
 }
 
 func (s ChannelOwnerScope) Apply(query *gorm.DB) *gorm.DB {
@@ -23,7 +26,14 @@ func (s ChannelOwnerScope) Apply(query *gorm.DB) *gorm.DB {
 func (s ChannelOwnerScope) channelSearch(keyword, group, model string) *gorm.DB {
 	q := s.Apply(DB.Model(&Channel{}).Omit("key"))
 	quote := q.Statement.Quote
-	match := "(id = ? OR name LIKE ? OR " + quote("key") + " = ? OR " + quote("base_url") + " LIKE ?) AND " + quote("models") + " LIKE ?"
-	pattern := "%" + keyword + "%"
-	return ApplyChannelGroupFilter(q.Where(match, common.String2Int(keyword), pattern, keyword, pattern, "%"+model+"%"), group)
+	escape := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	pattern := "%" + escape.Replace(keyword) + "%"
+	match := "(id = ? OR name LIKE ? ESCAPE '!' OR " + quote("base_url") + " LIKE ? ESCAPE '!'"
+	args := []any{common.String2Int(keyword), pattern, pattern}
+	if s.AllowKeyLookup && keyword != "" {
+		match += " OR " + quote("key") + " = ?"
+		args = append(args, keyword)
+	}
+	q = q.Where(match+")", args...).Where(quote("models")+" LIKE ? ESCAPE '!'", "%"+escape.Replace(model)+"%")
+	return ApplyChannelGroupFilter(q, group)
 }

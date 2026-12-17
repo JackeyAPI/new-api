@@ -82,7 +82,11 @@ describe('New API channel', () => {
       supplierChannelPatch({ ...draft, remark: 'revised' }, draft, record.id)
     ).toEqual({ id: record.id, remark: 'revised' })
     expect(
-      supplierChannelPatch({ ...draft, key: 'rotated' }, draft, record.id)
+      supplierChannelPatch(
+        { ...draft, base_url: ' https://example.com/// ', key: 'rotated' },
+        draft,
+        record.id
+      )
     ).toEqual({
       id: record.id,
       key: 'rotated',

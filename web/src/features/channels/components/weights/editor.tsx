@@ -43,6 +43,7 @@ import { useWeightLabels } from './use-weight-labels'
 
 export interface Selection {
   checked: number[]
+  selectionCount?: number
   page: number[]
   initial: Partial<WeightFilters>
 }
@@ -57,9 +58,8 @@ export function WeightEditor(
 ) {
   const { t } = useTranslation()
   const labels = useWeightLabels()
-  const [scope, setScope] = useState<Scope>(
-    props.checked.length ? 'checked' : 'page'
-  )
+  const intended = props.selectionCount ?? props.checked.length
+  const [scope, setScope] = useState<Scope>(intended ? 'checked' : 'page')
   const [filters, setFilters] = useState<WeightFilters>({
     ...defaultFilters,
     ...props.initial,
@@ -94,6 +94,24 @@ export function WeightEditor(
   )
   const invalid = custom && editsInScope.some((c) => !validWeight(edits[c.id]))
   const count = custom ? editsInScope.length : targets.length
+
+  // Never reinterpret a stale selection as permission to edit the page.
+  if (intended) {
+    const ids = new Set(props.checked)
+    const current = props.source.items.filter(
+      (row) =>
+        ids.has(row.id) &&
+        (!props.initial.owner ||
+          String(row.owner_user_id ?? 0) === props.initial.owner)
+    )
+    if (ids.size !== intended || current.length !== intended) {
+      return (
+        <p role='alert'>
+          {t('Channel weights changed. Refresh and try again.')}
+        </p>
+      )
+    }
+  }
 
   function submit(fields: WeightForm) {
     if (props.busy || !count || invalid) return

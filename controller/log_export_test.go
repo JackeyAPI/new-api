@@ -130,6 +130,17 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			seedExportLogs(t, mainDB, model.LOG_DB, now)
 			query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-2*24*3600, now+3600)
 
+			// The current name may be missing, renamed, or contain a legacy wildcard.
+			stats := callLogHandler(t, func(c *gin.Context) {
+				c.Set("username", "%")
+				GetLogsSelfStat(c)
+			}, 1, common.RoleCommonUser, query)[0]
+			require.Equal(t, true, stats["success"])
+			assert.EqualValues(t, 10, stats["data"].(map[string]any)["quota"])
+			for _, handler := range []gin.HandlerFunc{GetUserLogs, GetLogsSelfStat, ExportUserLogs} {
+				rejected := callLogHandler(t, handler, 1, common.RoleCommonUser, query+"&channel=9")
+				require.Equal(t, false, rejected[0]["success"])
+			}
 			listed := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query)[0]
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
@@ -184,6 +195,22 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, true, all[3]["success"])
 
 			t.Run("root_channel_owner", verifyRootLogOwnerScope)
+
+			// Live aggregates use a separate, rolling window. They must keep
+			// the same account predicate even when the requested window is older.
+			for _, entry := range []model.Log{
+				{UserId: 9009, Username: "former-name", Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), PromptTokens: 3, CompletionTokens: 7},
+				{UserId: 9010, Username: "other", Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), PromptTokens: 100},
+			} {
+				require.NoError(t, model.LOG_DB.Create(&entry).Error)
+			}
+			live := callLogHandler(t, func(c *gin.Context) {
+				c.Set("username", "%")
+				GetLogsSelfStat(c)
+			}, 9009, common.RoleCommonUser, fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-7200, now-3600))[0]
+			require.Equal(t, true, live["success"])
+			require.EqualValues(t, 1, live["data"].(map[string]any)["rpm"])
+			require.EqualValues(t, 10, live["data"].(map[string]any)["tpm"])
 		})
 	}
 }

@@ -104,5 +104,5 @@ func checkSupplierRebind(before, after *model.Channel, keys []string) error {
 	if len(keys) == 0 && !supplierProvided(before, supplierKeyProof, &before.Key) {
 		return common.NewMessage("Changing upstream requires new credentials")
 	}
-	return supplierRebindOverrides(after)
+	return supplierRebindOverrides(before)
 }

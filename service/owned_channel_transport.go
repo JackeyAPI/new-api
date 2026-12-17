@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -10,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +26,79 @@ import (
 // are loaded as a whole even when the upstream omits a content length.
 const OwnedChannelInventoryLimit int64 = 4 << 20
 
-var ownedChannelClients = proxyHTTPClientCache{
-	clients: make(map[string]*http.Client), aliases: make(map[string]string),
+// Only canonical proxy/policy pairs are retained, never aliases from request
+// input. Origins are validated by a fresh wrapper around each shared pool.
+const maxOwnedClientPools = 128
+
+type ownedClientEntry struct {
+	key    string
+	client *http.Client
+}
+
+type ownedClientCache struct {
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	order   list.List
+}
+
+var ownedChannelClients = ownedClientCache{entries: make(map[string]*list.Element)}
+
+func (cache *ownedClientCache) get(key string) *http.Client {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if e := cache.entries[key]; e != nil {
+		cache.order.MoveToFront(e)
+		return e.Value.(ownedClientEntry).client
+	}
+	return nil
+}
+
+func (cache *ownedClientCache) store(key string, created *http.Client) *http.Client {
+	cache.mu.Lock()
+	if e := cache.entries[key]; e != nil {
+		cache.order.MoveToFront(e)
+		client := e.Value.(ownedClientEntry).client
+		cache.mu.Unlock()
+		created.CloseIdleConnections()
+		return client
+	}
+	cache.entries[key] = cache.order.PushFront(ownedClientEntry{key, created})
+	var idle *http.Client
+	if len(cache.entries) > maxOwnedClientPools {
+		entry := cache.order.Remove(cache.order.Back()).(ownedClientEntry)
+		delete(cache.entries, entry.key)
+		idle = entry.client
+	}
+	cache.mu.Unlock()
+	if idle != nil {
+		idle.CloseIdleConnections()
+	}
+	return created
+}
+
+func (cache *ownedClientCache) removeProxy(proxy string) []*http.Client {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	var removed []*http.Client
+	for key, e := range cache.entries {
+		if strings.HasPrefix(key, proxy+"\x00") {
+			removed = append(removed, cache.order.Remove(e).(ownedClientEntry).client)
+			delete(cache.entries, key)
+		}
+	}
+	return removed
+}
+
+func (cache *ownedClientCache) reset() []*http.Client {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	removed := make([]*http.Client, 0, len(cache.entries))
+	for _, e := range cache.entries {
+		removed = append(removed, e.Value.(ownedClientEntry).client)
+	}
+	clear(cache.entries)
+	cache.order.Init()
+	return removed
 }
 
 var ownedPublicNetwork = common.SSRFProtection{
@@ -276,40 +350,79 @@ func ownedHostMatches(host, authority string) bool {
 	return err == nil && target == authority
 }
 
+func (t ownedOriginTransport) CloseIdleConnections() {
+	if closer, ok := t.transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// NewModelDiscoveryClient is private to one preview (including all pages).
+// The caller closes idle connections after consuming the last response.
+func NewModelDiscoveryClient(settings dto.ChannelSettings) (*http.Client, error) {
+	if settings.OwnedBaseURL != nil {
+		return buildOwnedChannelClient(settings.Proxy, settings, false)
+	}
+	proxyURL, _, err := common.ParseProxyURLRuntime(settings.Proxy)
+	if err != nil {
+		return nil, err
+	}
+	client, err := newHTTPClientFromPolicy(NormalizeHTTPTransportPolicy(settings), proxyURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client, nil
+}
+
 func ownedChannelHTTPClient(rawProxy string, settings dto.ChannelSettings) (*http.Client, error) {
+	return buildOwnedChannelClient(rawProxy, settings, true)
+}
+
+func buildOwnedChannelClient(rawProxy string, settings dto.ChannelSettings, cached bool) (*http.Client, error) {
 	authority, err := OwnedChannelOrigin(*settings.OwnedBaseURL)
 	if err != nil {
 		return nil, err
 	}
 	policy := NormalizeHTTPTransportPolicy(settings)
 	policy.TLSInsecureSkipVerify = false
-	pool, ok := ownedChannelClients.get(rawProxy, policy)
-	if !ok {
-		p, _, err := common.ParseProxyURLRuntime(rawProxy)
+	var pool *http.Client
+	var p *url.URL
+	key := clientCacheKey(rawProxy, policy)
+	if cached {
+		pool = ownedChannelClients.get(key)
+	}
+	if pool == nil {
+		p, _, err = common.ParseProxyURLRuntime(rawProxy)
 		if err != nil {
 			return nil, err
 		}
-		var config *proxyURLConfig
-		if p != nil {
-			config = newProxyURLConfig(p)
+		if cached {
+			canonical := ""
+			if p != nil {
+				canonical = p.String()
+			}
+			if canonical != rawProxy {
+				key = clientCacheKey(canonical, policy)
+				pool = ownedChannelClients.get(key)
+			}
 		}
+	}
+	if pool == nil {
 		dial, err := ownedDialerForProxy(p)
 		if err != nil {
 			return nil, err
 		}
-		pool, err = ownedChannelClients.getOrCreate(rawProxy, config, policy, func() (*http.Client, error) {
-			return newHTTPClientFromTransportFactory(policy, func() *http.Transport {
-				tr := newRelayHTTPTransport()
-				tr.Proxy = nil
-				tr.DialContext = dial
-				tr.DialTLSContext = nil
-				tr.DialTLS = nil
-				tr.TLSClientConfig = &tls.Config{}
-				return tr
-			}), nil
+		pool = newHTTPClientFromTransportFactory(policy, func() *http.Transport {
+			tr := newRelayHTTPTransport()
+			tr.Proxy = nil
+			tr.DialContext = dial
+			tr.DialTLSContext = nil
+			tr.DialTLS = nil
+			tr.TLSClientConfig = &tls.Config{}
+			return tr
 		})
-		if err != nil {
-			return nil, err
+		if cached {
+			pool = ownedChannelClients.store(key, pool)
 		}
 	}
 	client := *pool

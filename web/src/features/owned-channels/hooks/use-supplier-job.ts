@@ -60,6 +60,8 @@ const task = z.object({
 
 export type JobOutcome = z.infer<typeof outcome>
 
+class InvalidJobProgress extends Error {}
+
 // Remember only an opaque task ID in this tab. The server still verifies the
 // owner of every poll. Browsers that prohibit storage can follow jobs in memory.
 function resumeJob(key: string) {
@@ -109,7 +111,10 @@ export function useSupplierJob(owner: number, kind: JobKind) {
   const path = `/api/owned-channel/${kind}`
   const client = useQueryClient()
   const storageKey = `owned-channel:task:${owner}:${kind}`
-  const [id, setId] = useState(() => resumeJob(storageKey))
+  // A null ID keeps the unavailable notice visible without polling a lost task.
+  const [id, setId] = useState<string | undefined | null>(() =>
+    resumeJob(storageKey)
+  )
   const start = useMutation({
     mutationFn: () => startJob(path, kind),
     retry: false,
@@ -127,9 +132,9 @@ export function useSupplierJob(owner: number, kind: JobKind) {
         `${path}/task/${id}`,
         { signal }
       )
-      const parsed = task.safeParse(requireServerSuccess(data).data)
+      const parsed = task.safeParse(requireServerSuccess(data)?.data)
       if (!parsed.success || parsed.data.task_id !== id) {
-        throw createServerError(data)
+        throw new InvalidJobProgress()
       }
       return parsed.data
     },
@@ -139,24 +144,35 @@ export function useSupplierJob(owner: number, kind: JobKind) {
       return status === 'pending' || status === 'running' ? 2000 : false
     },
     staleTime: Infinity,
+    gcTime: 0,
     refetchOnMount: 'always',
     retry: false,
     meta: { errorToast: false },
   })
   const status = progress.data?.status
   const done = status === 'succeeded' || status === 'failed'
-  const missing = getServerErrorStatus(progress.error) === 404
+  const errorStatus = getServerErrorStatus(progress.error)
+  const unavailable =
+    progress.error instanceof InvalidJobProgress ||
+    errorStatus === 400 ||
+    errorStatus === 403 ||
+    errorStatus === 404
   useEffect(() => {
-    if (id && (done || missing)) rememberJob(storageKey, id, true)
+    if (id && (done || unavailable)) rememberJob(storageKey, id, true)
+    if (id && unavailable) setId(null)
     if (done) {
       void client.invalidateQueries({ queryKey: ['owned-channels', owner] })
     }
-  }, [client, owner, done, id, missing, storageKey])
+  }, [client, owner, done, id, unavailable, storageKey])
   return {
     kind,
     start,
     progress,
-    missing,
-    busy: start.isPending || (!!id && !done && !missing),
+    missing: id === null || unavailable,
+    ignore: () => {
+      if (id) rememberJob(storageKey, id, true)
+      setId(undefined)
+    },
+    busy: start.isPending || (!!id && !done && !unavailable),
   }
 }

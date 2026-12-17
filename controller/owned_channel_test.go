@@ -63,6 +63,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	const ownerID, otherOwnerID = 71, 72
 	for _, id := range []int{ownerID, otherOwnerID} {
 		require.NoError(t, db.Create(&model.User{Id: id, AffCode: strconv.Itoa(id), Username: "owner" + strconv.Itoa(id), Role: common.RoleChannelAdminUser, Status: common.UserStatusEnabled}).Error)
+		seedSupplierSession(t, db, id)
 	}
 	other := model.Channel{
 		Name: "other channel", OwnerUserID: otherOwnerID, Type: constant.ChannelTypeOpenAI,
@@ -74,6 +75,7 @@ func TestOwnedChannelIsolationAndKeyRotation(t *testing.T) {
 	router.Use(func(c *gin.Context) {
 		userID, _ := strconv.Atoi(c.GetHeader("Test-User-ID"))
 		c.Set("id", userID)
+		setSupplierSession(c, userID)
 		c.Set("role", common.RoleChannelAdminUser)
 		c.Next()
 	})

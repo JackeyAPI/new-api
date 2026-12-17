@@ -150,3 +150,32 @@ func readPlatformChannelTag(c *gin.Context) (ChannelTag, model.ChannelOwnerScope
 	}
 	return body.ChannelTag, scope, true
 }
+
+// A scoped client sends scoped_ids so older nodes or a stripped query fail
+// closed. Existing callers may still supply ids with the owner query.
+func readPlatformIDBatch(c *gin.Context) (ChannelStatusBatchRequest, model.ChannelOwnerScope, bool) {
+	owner, ok := rootChannelOwnerFilter(c)
+	scope := model.ChannelOwnerScope{OwnerID: owner}
+	var req struct {
+		ChannelStatusBatchRequest
+		ScopedIDs []int           `json:"scoped_ids"`
+		BodyOwner json.RawMessage `json:"owner_user_id"`
+	}
+	if !ok {
+		return req.ChannelStatusBatchRequest, scope, false
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.BodyOwner != nil || req.ScopedIDs != nil && (owner == nil || req.Ids != nil) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return ChannelStatusBatchRequest{}, scope, false
+	}
+	if req.ScopedIDs != nil {
+		req.Ids = req.ScopedIDs
+	}
+	slices.Sort(req.Ids)
+	req.Ids = slices.Compact(req.Ids)
+	if len(req.Ids) == 0 || req.Ids[0] <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return ChannelStatusBatchRequest{}, scope, false
+	}
+	return req.ChannelStatusBatchRequest, scope, true
+}

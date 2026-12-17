@@ -100,9 +100,21 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Helper()
 	const mixed = `len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2)`
 	const flat = `tier("request", fixed(0.01))`
+	const shortInput = `tier("short_input", p * 8 + c * 40)`
 	const startingQuota = 2_000_000
 	astra, ok := billing_setting.GetBuiltinBillingExpr("gpt-6.2-astra")
 	require.True(t, ok)
+	// Use all input for the tier and bill each cache category exactly once.
+	// The eleven output tokens must not push a 272000 input into the long tier.
+	cachedAstra := func(input int) *dto.Usage {
+		return &dto.Usage{
+			PromptTokens: input, CompletionTokens: 11, TotalTokens: input + 11,
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens: 200000, CacheWriteTokens: 2000,
+				CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{TTL30mTokens: 1000, TTL12hTokens: 1000},
+			},
+		}
+	}
 	const imageExpression = `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`
 	imageUsage := &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100,
 		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 300, ImageTokens: 600, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: common.GetPointer(200)}}}
@@ -110,7 +122,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("fixed_billing_tool") })
 	for index, tc := range []struct {
 		name, expression                          string
-		failedStream                              bool
+		failedStream, estimateOnly                bool
 		estimate                                  int
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
@@ -121,9 +133,24 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
 	}{
-		{name: "Astra nil usage rechecks and settles long tier", expression: astra, estimate: 2, groupRatio: 0.5, want: 1088004, unit: billingexpr.BillingUnitToken},
-		{name: "Astra nil usage empty failure keeps zero", expression: astra, estimate: 2, stream: true, failedStream: true, groupRatio: 0.5, unit: billingexpr.BillingUnitToken},
-		{name: "Astra reported input bypasses recount", expression: astra, estimate: 2, groupRatio: 0.5, usage: &dto.Usage{PromptTokens: 10, TotalTokens: 10}, want: 20, unit: billingexpr.BillingUnitToken},
+		{name: "Astra nil usage rechecks and settles long tier", expression: astra, estimate: 272001, groupRatio: 0.5, want: 1088004, unit: billingexpr.BillingUnitToken},
+		{name: "Astra nil usage empty failure keeps zero", expression: astra, estimate: 272001, stream: true, failedStream: true, groupRatio: 0.5, unit: billingexpr.BillingUnitToken},
+		{name: "Astra reported input bypasses recount", expression: astra, estimate: 272001, groupRatio: 0.5, usage: &dto.Usage{PromptTokens: 10, TotalTokens: 10}, want: 20, unit: billingexpr.BillingUnitToken},
+		// Exercise nil usage with an estimate and no recount plan. At the 0.5 group
+		// ratio the quota is 2 per standard token and 4 per long-context token.
+		{name: "Astra estimate only 271999", expression: astra, estimate: 271999, estimateOnly: true, groupRatio: 0.5, want: 543998, unit: billingexpr.BillingUnitToken},
+		{name: "Astra estimate only 272000", expression: astra, estimate: 272000, estimateOnly: true, groupRatio: 0.5, want: 544000, unit: billingexpr.BillingUnitToken},
+		{name: "Astra estimate only 272001", expression: astra, estimate: 272001, estimateOnly: true, groupRatio: 0.5, want: 1088004, unit: billingexpr.BillingUnitToken},
+		{name: "Astra estimate only group and rounding", expression: astra, estimate: 272001, estimateOnly: true, groupRatio: 0.62, want: 1349125, unit: billingexpr.BillingUnitToken},
+		{name: "Astra explicit zero after long reservation", expression: astra, estimate: 272001, groupRatio: 0.5, usage: &dto.Usage{}, unit: billingexpr.BillingUnitToken},
+		{name: "Astra failed stream refunds estimate only", expression: astra, estimate: 272000, estimateOnly: true, stream: true, failedStream: true, groupRatio: 0.5, unit: billingexpr.BillingUnitToken},
+		{name: "Astra cached 271999 after long reservation", expression: astra, estimate: 272001, groupRatio: 0.5, usage: cachedAstra(271999), want: 167608, unit: billingexpr.BillingUnitToken},
+		{name: "Astra cached 272000 plus output", expression: astra, estimate: 272001, groupRatio: 0.5, usage: cachedAstra(272000), want: 167610, unit: billingexpr.BillingUnitToken},
+		{name: "Astra cached 272001 after short reservation", expression: astra, estimate: 272000, estimateOnly: true, groupRatio: 0.5, usage: cachedAstra(272001), want: 335169, unit: billingexpr.BillingUnitToken},
+		{name: "Astra 272001 charges positive tier delta once", expression: astra, estimate: 272000, estimateOnly: true, groupRatio: 0.5, usage: &dto.Usage{PromptTokens: 272001, TotalTokens: 272001}, want: 1088004, unit: billingexpr.BillingUnitToken},
+		{name: "Astra failed stream with actual usage", expression: astra, estimate: 272001, stream: true, failedStream: true, groupRatio: 0.5, usage: cachedAstra(272000), want: 167610, unit: billingexpr.BillingUnitToken},
+		{name: "nil usage settles short estimate through tier", expression: shortInput, estimate: 73, groupRatio: 0.5, want: 146, unit: billingexpr.BillingUnitToken},
+		{name: "explicitly empty usage keeps zero through tier", expression: shortInput, estimate: 73, usage: &dto.Usage{}, groupRatio: 0.5, unit: billingexpr.BillingUnitToken},
 		{name: "failed empty stream preserves fixed request price", expression: flat, stream: true, failedStream: true, estimate: 100, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "failed stream with nil usage never fills input", expression: `tier("token", p * 2)`, stream: true, failedStream: true, estimate: 50000, unit: billingexpr.BillingUnitToken},
 		{name: "failed stream keeps reported usage", expression: mixed, stream: true, failedStream: true, estimate: 100, usage: &dto.Usage{PromptTokens: 50000, TotalTokens: 50000}, want: 50000, unit: billingexpr.BillingUnitToken},
@@ -156,6 +183,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quota := startingQuota
+			noBillableUsage := tc.want == 0 && (tc.failedStream || tc.expression == shortInput || tc.expression == astra)
 			if tc.insufficient {
 				quota = 1
 			}
@@ -203,12 +231,19 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 				info.OriginModelName = "openai/gpt-6.2-astra-2026-12-01"
 				info.UpstreamModelName = "azure-alias"
 				common.SetContextKey(ctx, constant.ContextKeyOriginalModel, info.OriginModelName)
-				raw, err := common.Marshal(strings.Repeat("123", 272001))
-				require.NoError(t, err)
-				info.Request = &dto.OpenAIResponsesRequest{Model: info.OriginModelName, Input: raw}
-				n, err := EstimateRequestToken(ctx, info.Request.GetTokenCountMeta(), info, operation_setting.EstimateFast)
-				require.NoError(t, err)
-				require.Equal(t, tc.estimate, n)
+				if !tc.estimateOnly {
+					raw, err := common.Marshal(strings.Repeat("123", tc.estimate))
+					require.NoError(t, err)
+					info.Request = &dto.OpenAIResponsesRequest{Model: info.OriginModelName, Input: raw}
+					n, err := EstimateRequestToken(ctx, info.Request.GetTokenCountMeta(), info, operation_setting.EstimateFast)
+					require.NoError(t, err)
+					require.Equal(t, tc.estimate, n)
+				}
+				rate := 8.0
+				if tc.estimate > 272000 {
+					rate = 16
+				}
+				require.Equal(t, common.QuotaRound(float64(tc.estimate)*rate*group*common.QuotaPerUnit/1e6), reservation)
 			}
 			if tc.expression == imageExpression {
 				ctx.Request.URL.Path = "/v1/images/generations"
@@ -283,7 +318,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					require.NoError(t, logDB.Where("user_id = ?", user.Id).Take(&log).Error)
 					assert.Equal(t, tc.want, log.Quota)
 					assert.Equal(t, tc.stream, log.IsStream)
-					if tc.failedStream && tc.want == 0 {
+					if noBillableUsage {
 						assert.Zero(t, log.PromptTokens)
 						assert.Zero(t, log.CompletionTokens)
 					} else {
@@ -292,17 +327,58 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
+					if tc.expression == shortInput {
+						assert.Equal(t, "short_input", other["matched_tier"])
+						admin := other["admin_info"].(map[string]any)
+						assert.NotContains(t, admin, "input_recounted")
+						if tc.usage == nil {
+							assert.Equal(t, 73, log.PromptTokens)
+							assert.Equal(t, "estimated_input", admin["usage_source"])
+							assert.Equal(t, "local", admin["usage_billing_path"])
+							assert.Contains(t, admin, "upstream_usage")
+							assert.Nil(t, admin["upstream_usage"])
+						} else {
+							assert.NotContains(t, admin, "usage_source")
+						}
+					}
 					if tc.expression == astra {
-						recount := tc.usage == nil && !tc.failedStream
+						var count int64
+						require.NoError(t, logDB.Model(&model.Log{}).Where("user_id = ?", user.Id).Count(&count).Error)
+						assert.EqualValues(t, 1, count)
+						assert.Equal(t, "tiered_expr", other["billing_mode"])
+						assert.Equal(t, group, other["group_ratio"])
+						assert.Equal(t, "wallet", other["billing_source"])
+						local := tc.usage == nil && !tc.failedStream
+						recount := local && !tc.estimateOnly
 						assert.Equal(t, recount, info.PromptRecounted())
 						assert.Equal(t, tc.estimate, info.GetEstimatePromptTokens())
-						if recount {
-							require.Equal(t, 272001, log.PromptTokens)
-							assert.Equal(t, "long_context", other["matched_tier"])
+						wantInput := tc.estimate
+						if tc.usage != nil {
+							wantInput = tc.usage.PromptTokens
+							assert.Equal(t, tc.usage.CompletionTokens, log.CompletionTokens)
+							if tc.usage.PromptTokensDetails.CachedTokens > 0 {
+								assert.Equal(t, 200000.0, other["cache_tokens"])
+								assert.Equal(t, 2000.0, other["cache_write_tokens"])
+								assert.Equal(t, 1000.0, other["cache_creation_tokens_12h"])
+							}
+						} else if tc.failedStream {
+							wantInput = 0
+						}
+						require.Equal(t, wantInput, log.PromptTokens)
+						tier := "standard"
+						if wantInput > 272000 {
+							tier = "long_context"
+						}
+						assert.Equal(t, tier, other["matched_tier"])
+						if local {
 							admin, ok := other["admin_info"].(map[string]any)
 							require.True(t, ok)
 							assert.Equal(t, "estimated_input", admin["usage_source"])
-							assert.Equal(t, true, admin["input_recounted"])
+							if recount {
+								assert.Equal(t, true, admin["input_recounted"])
+							} else {
+								assert.NotContains(t, admin, "input_recounted")
+							}
 							assert.Equal(t, "local", admin["usage_billing_path"])
 							assert.Contains(t, admin, "upstream_usage")
 							assert.Nil(t, admin["upstream_usage"])
@@ -353,7 +429,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
 			assert.Equal(t, tc.want, user.UsedQuota)
 			assert.Equal(t, tc.want, token.UsedQuota)
-			if tc.failedStream && tc.want == 0 {
+			if noBillableUsage {
 				assert.Zero(t, user.RequestCount)
 			} else if !tc.refund && !tc.insufficient {
 				assert.Equal(t, 1, user.RequestCount)

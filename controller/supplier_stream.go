@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 )
 
 var (
@@ -17,13 +20,80 @@ var (
 	errSupplierUnsupported  = errors.New("unsupported supplier stream probe")
 )
 
-func probeSupplierStream(ctx context.Context, ch *model.Channel) error {
-	if ch.ChannelInfo.IsMultiKey || len(ch.GetKeys()) != 1 || !hasEnabledMultiKey(ch) || ch.PlatformBlocked {
-		return errSupplierUnsupported
+// Report fixed diagnostic codes only. A hostname still needs full DNS and
+// public-address validation when the actual recovery probe dials it.
+func supplierStreamProbeIssue(ch *model.Channel) string {
+	keys := ch.GetKeys()
+	status := ch.ChannelInfo.MultiKeyStatusList[0]
+	if ch.ChannelInfo.IsMultiKey || len(keys) != 1 || strings.TrimSpace(keys[0]) == "" ||
+		status != 0 && status != common.ChannelStatusEnabled || ch.PlatformBlocked {
+		return "credential"
 	}
 	switch ch.Type {
 	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeNewAPI, constant.ChannelTypeSub2API, constant.ChannelTypeDeepSeek, constant.ChannelTypeAdvancedCustom:
 	default:
+		return "channel_type"
+	}
+	host, _, err := net.SplitHostPort(channelOrigin(ch.GetBaseURL()))
+	if err != nil || !probeHostAllowed(host) {
+		return "endpoint"
+	}
+	settings, other, issue := ownedProbeSettings(ch)
+	if issue != "" {
+		return issue
+	}
+	if proxy, err := common.ParseProxyURLStrict(settings.Proxy); err != nil || proxy != nil && !probeHostAllowed(proxy.Hostname()) {
+		return "proxy"
+	}
+	if validateOwnedCloudChannel(ch, keys, false) != nil {
+		return "cloud"
+	}
+	var mapping map[string]string
+	if raw := ch.GetModelMapping(); raw != "" && common.UnmarshalJsonStr(raw, &mapping) != nil {
+		return "model_mapping"
+	}
+	models := ch.GetModels()
+	if len(models) == 0 {
+		return "model_mapping"
+	}
+	if ch.Type == constant.ChannelTypeAdvancedCustom && validateOwnedAdvancedCustom(other.AdvancedCustom) != nil {
+		return "stream_route"
+	}
+	for _, name := range models {
+		target, _, err := helper.ResolveChannelModel(mapping, name)
+		if err != nil || ch.Type == constant.ChannelTypeAzure && !ownedAzureModel.MatchString(target) {
+			return "model_mapping"
+		}
+		if ch.Type == constant.ChannelTypeAdvancedCustom {
+			matched := false
+			for _, endpoint := range ownedAdvancedEndpoints {
+				if _, ok := other.AdvancedCustom.MatchPathForModel(endpoint.path, name); !ok {
+					continue
+				}
+				// A recovery batch must pass on every configured endpoint.
+				if endpoint.kind != constant.EndpointTypeOpenAI && endpoint.kind != constant.EndpointTypeOpenAIResponse {
+					return "stream_route"
+				}
+				matched = true
+			}
+			if !matched {
+				return "stream_route"
+			}
+		}
+	}
+	return ""
+}
+
+func probeHostAllowed(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		return service.IsOwnedPublicIP(ip)
+	}
+	return host != "" && host != "localhost" && !strings.HasSuffix(host, ".localhost") && !strings.Contains(host, "%")
+}
+
+func probeSupplierStream(ctx context.Context, ch *model.Channel) error {
+	if supplierStreamProbeIssue(ch) != "" {
 		return errSupplierUnsupported
 	}
 	_, err := probeOwnedChannelEndpoints(ctx, ch, nil, nil, "", true, ownedProbeRecovery)

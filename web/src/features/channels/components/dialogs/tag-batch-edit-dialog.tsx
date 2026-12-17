@@ -97,6 +97,10 @@ export function TagBatchEditDialog({
 
   const handleSave = async () => {
     if (!currentTag) return
+    if (newTag !== currentTag && newTag !== '' && !newTag.trim()) {
+      toast.warning(t('Invalid parameters'))
+      return
+    }
 
     // Validate model mapping JSON if provided
     if (modelMapping.trim()) {
@@ -115,7 +119,7 @@ export function TagBatchEditDialog({
       }
 
       if (newTag !== currentTag) {
-        params.new_tag = newTag || undefined
+        params.new_tag = newTag.trim()
       }
 
       if (
@@ -135,7 +139,12 @@ export function TagBatchEditDialog({
       }
 
       // Check if there are any changes
-      if (Object.keys(params).length === 1) {
+      const hasChanges =
+        params.new_tag !== undefined ||
+        params.models !== undefined ||
+        params.groups !== undefined ||
+        params.model_mapping !== undefined
+      if (!hasChanges) {
         toast.warning(t('No changes made'))
         return
       }
@@ -208,7 +217,7 @@ export function TagBatchEditDialog({
             <AlertCircle className='h-4 w-4' />
             <AlertDescription>
               {t(
-                'All edits are overwrite operations. Leave fields empty to keep current values unchanged.'
+                'All channels with this tag across all owners will be updated. Clear the tag to remove it.'
               )}
             </AlertDescription>
           </Alert>

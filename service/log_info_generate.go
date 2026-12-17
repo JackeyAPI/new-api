@@ -78,6 +78,25 @@ func appendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
 		appendUsageEvidence(other, &relayInfo.UsageEvidence, logType)
+		if review := relayInfo.UsageEvidence.Review; review != nil {
+			fields := map[string]any{
+				"reason":           review.Reason,
+				"output_observed":  review.OutputObserved,
+				"prompt_estimate":  relayInfo.GetEstimatePromptTokens(),
+				"input_estimated":  relayInfo.UsageEvidence.EstimatedInput,
+				"output_estimated": relayInfo.UsageEvidence.EstimatedOutput,
+			}
+			if ss := relayInfo.StreamStatus; ss != nil {
+				outcome := ss.OutcomeSnapshot()
+				fields["frames"] = review.Frames
+				fields["end_reason"] = string(outcome.EndReason)
+				fields["response_status"] = string(outcome.Response)
+				if ss.HasErrors() {
+					fields["error_count"] = ss.TotalErrorCount()
+				}
+			}
+			other.SetAdmin("usage_review", fields)
+		}
 		if relayInfo.UsageEvidence.EstimatedInput && relayInfo.PromptRecounted() {
 			other.SetAdmin("input_recounted", true)
 		}
@@ -142,7 +161,7 @@ func appendUsageEvidence(other *model.LogOther, e *relaycommon.UsageEvidence, lo
 	other.SetAdmin("usage_source", source)
 	// Error rows always have zero settlement columns, and an SSE error
 	// frame may report usage even when the final bill is empty or estimated.
-	keepCounters := logType == model.LogTypeError || e.ErrorFrame
+	keepCounters := logType == model.LogTypeError || e.ErrorFrame || e.Review != nil
 	if e.ResponseID != "" && (keepCounters || source != "upstream" || e.IsIncomplete() || e.Refusal || e.ContentFilter) {
 		other.SetAdmin("response_id", e.ResponseID)
 	}
@@ -284,16 +303,20 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 			streamInfo["error_type"] = errorType
 		}
 	}
-	if ss.EndError != nil {
+	// OpenAI scanner/codec errors may contain customer text. Keep the
+	// classification and count but never copy free-form diagnostics.
+	if ss.EndError != nil && !relayInfo.UsageEvidence.Observed {
 		streamInfo["end_error"] = ss.EndError.Error()
 	}
 	if ss.ErrorCount > 0 {
 		streamInfo["error_count"] = ss.ErrorCount
-		messages := make([]string, 0, len(ss.Errors))
-		for _, e := range ss.Errors {
-			messages = append(messages, e.Message)
+		if !relayInfo.UsageEvidence.Observed {
+			messages := make([]string, 0, len(ss.Errors))
+			for _, e := range ss.Errors {
+				messages = append(messages, e.Message)
+			}
+			streamInfo["errors"] = messages
 		}
-		streamInfo["errors"] = messages
 	}
 	other.SetPublic("stream_status", streamInfo)
 }

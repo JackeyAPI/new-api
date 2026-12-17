@@ -23,18 +23,45 @@ var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
 
 // Param override rules are re-parsed for every request, so compiled patterns are
 // shared by pattern text instead of being stored on the parsed operations.
-var paramOverrideRegexCache sync.Map // map[string]*regexp.Regexp
+const maxOverridePatterns = 256
+
+// FIFO eviction keeps hits read-only. Unusually large rules still work but
+// cannot occupy the shared cache or retain a large parsed request buffer.
+var paramOverrideRegexCache = struct {
+	sync.RWMutex
+	entries map[string]*regexp.Regexp
+	slots   [maxOverridePatterns]string
+	next    int
+}{entries: make(map[string]*regexp.Regexp)}
 
 func getParamOverrideRegex(pattern string) (*regexp.Regexp, error) {
-	if cached, ok := paramOverrideRegexCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp), nil
+	if len(pattern) > 4096 {
+		return regexp.Compile(pattern)
 	}
+	cache := &paramOverrideRegexCache
+	cache.RLock()
+	hit := cache.entries[pattern]
+	cache.RUnlock()
+	if hit != nil {
+		return hit, nil
+	}
+	pattern = strings.Clone(pattern)
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := paramOverrideRegexCache.LoadOrStore(pattern, compiled)
-	return actual.(*regexp.Regexp), nil
+	cache.Lock()
+	defer cache.Unlock()
+	if hit = cache.entries[pattern]; hit != nil {
+		return hit, nil
+	}
+	if len(cache.entries) == maxOverridePatterns {
+		delete(cache.entries, cache.slots[cache.next])
+	}
+	cache.entries[pattern] = compiled
+	cache.slots[cache.next] = pattern
+	cache.next = (cache.next + 1) % maxOverridePatterns
+	return compiled, nil
 }
 
 const (

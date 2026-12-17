@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient } from '@tanstack/react-query'
 import type { Table } from '@tanstack/react-table'
 import { Power, PowerOff, Tag, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTableBulkActions as BulkActionsToolbar } from '@/components/data-table'
@@ -46,15 +46,16 @@ import {
   handleBatchEnable,
   handleBatchSetTag,
 } from '../lib'
-import type { Channel } from '../types'
 import { useChannels } from './channels-provider'
 
 interface DataTableBulkActionsProps<TData> {
+  selectedIds: number[]
   table: Table<TData>
 }
 
 export function DataTableBulkActions<TData>({
   table,
+  selectedIds,
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -69,60 +70,78 @@ export function DataTableBulkActions<TData>({
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
 
-  const selectedRows = table.getFilteredSelectedRowModel().rows
-  const selectedIds = selectedRows.reduce<number[]>((ids, row) => {
-    const id = (row.original as Channel).id
-
-    if (typeof id === 'number') {
-      ids.push(id)
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
+  const lock = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const submit = async (allowed: boolean, action: () => Promise<void>) => {
+    if (!allowed || lock.current || !selectedIds.length) return
+    lock.current = true
+    setBusy(true)
+    try {
+      await action()
+    } finally {
+      lock.current = false
+      setBusy(false)
     }
-
-    return ids
-  }, [])
-
-  const handleClearSelection = () => {
-    table.resetRowSelection()
   }
-
-  const handleEnableAll = () => {
-    handleBatchEnable(selectedIds, queryClient, handleClearSelection)
-  }
-
-  const handleDisableAll = () => {
-    handleBatchDisable(selectedIds, queryClient, handleClearSelection)
-  }
-
-  const handleDeleteAll = () => {
-    if (!canEditSensitive) return
-    handleBatchDelete(selectedIds, queryClient, () => {
-      setShowDeleteConfirm(false)
-      handleClearSelection()
-    })
-  }
-
-  const handleSetTag = () => {
-    handleBatchSetTag(
-      selectedIds,
-      tagValue || null,
-      queryClient,
-      () => {
-        setShowTagDialog(false)
-        setTagValue('')
-        handleClearSelection()
-      },
-      ownerUserId
+  const clear = () => table.resetRowSelection()
+  const handleEnableAll = () =>
+    submit(canOperate, () =>
+      handleBatchEnable(selectedIds, queryClient, clear, ownerUserId)
     )
-  }
-
+  const handleDisableAll = () =>
+    submit(canOperate, () =>
+      handleBatchDisable(selectedIds, queryClient, clear, ownerUserId)
+    )
+  const handleDeleteAll = () =>
+    submit(canEditSensitive, () =>
+      handleBatchDelete(
+        selectedIds,
+        queryClient,
+        () => {
+          setShowDeleteConfirm(false)
+          clear()
+        },
+        ownerUserId
+      )
+    )
+  const handleSetTag = () =>
+    submit(canWrite, () =>
+      handleBatchSetTag(
+        selectedIds,
+        tagValue || null,
+        queryClient,
+        () => {
+          setShowTagDialog(false)
+          setTagValue('')
+          clear()
+        },
+        ownerUserId
+      )
+    )
   return (
     <>
-      <BulkActionsToolbar table={table} entityName='channel'>
+      <BulkActionsToolbar
+        selectedCount={selectedIds.length}
+        table={table}
+        entityName='channel'
+      >
         <Tooltip>
           <TooltipTrigger
             render={
               <Button
                 variant='outline'
                 size='icon'
+                disabled={!canOperate || busy}
                 onClick={handleEnableAll}
                 className='size-8'
                 aria-label={t('Enable selected channels')}
@@ -144,6 +163,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
+                disabled={!canOperate || busy}
                 onClick={handleDisableAll}
                 className='size-8'
                 aria-label={t('Disable selected channels')}
@@ -165,6 +185,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
+                disabled={!canWrite || busy}
                 onClick={() => setShowTagDialog(true)}
                 className='size-8'
                 aria-label={t('Set tag for selected channels')}
@@ -189,10 +210,10 @@ export function DataTableBulkActions<TData>({
                 variant='destructive'
                 size='icon'
                 onClick={() => {
-                  if (!canEditSensitive) return
+                  if (!canEditSensitive || busy) return
                   setShowDeleteConfirm(true)
                 }}
-                aria-disabled={!canEditSensitive}
+                disabled={!canEditSensitive || busy}
                 className={cn(
                   'size-8',
                   !canEditSensitive && 'cursor-not-allowed opacity-50'
@@ -244,7 +265,9 @@ export function DataTableBulkActions<TData>({
             >
               {t('Cancel')}
             </Button>
-            <Button onClick={handleSetTag}>{t('Set Tag')}</Button>
+            <Button disabled={!canWrite || busy} onClick={handleSetTag}>
+              {t('Set Tag')}
+            </Button>
           </>
         }
       >
@@ -285,7 +308,7 @@ export function DataTableBulkActions<TData>({
             <Button
               variant='destructive'
               onClick={handleDeleteAll}
-              disabled={!canEditSensitive}
+              disabled={!canEditSensitive || busy}
             >
               {t('Delete')}
             </Button>

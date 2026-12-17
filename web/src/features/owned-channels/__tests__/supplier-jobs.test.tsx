@@ -324,9 +324,43 @@ test('a mismatched task response never displays the other task results or retrie
   const { user } = await openPanel()
   await user.click(startButton('Test All Channels'))
   await confirm(user)
-  expect(await screen.findByText(/Progress unavailable/)).toBeVisible()
+  expect(await screen.findByText('Unavailable')).toBeVisible()
+  expect(startButton('Test All Channels')).toBeEnabled()
+  expect(sessionStorage.getItem(`owned-channel:task:${owner}:test`)).toBeNull()
   expect(screen.queryByText(/#4738/)).not.toBeInTheDocument()
   expect(post).toHaveBeenCalledTimes(1)
+})
+
+test.each([400, 403])(
+  'a %s poll clears the invalid task without a duplicate launch',
+  async (status) => {
+    const key = `owned-channel:task:${owner}:test`
+    sessionStorage.setItem(key, taskId)
+    vi.spyOn(api, 'get').mockRejectedValue({ response: { status } })
+    const post = vi.spyOn(api, 'post')
+    await openPanel()
+    expect(await screen.findByText('Unavailable')).toBeVisible()
+    expect(startButton('Test All Channels')).toBeEnabled()
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(post).not.toHaveBeenCalled()
+  }
+)
+
+test('ignoring a transient poll failure forgets only that task without a POST', async () => {
+  const key = `owned-channel:task:${owner}:test`
+  const other = `owned-channel:task:${owner}:update_balance`
+  sessionStorage.setItem(key, taskId)
+  sessionStorage.setItem(other, 'second')
+  vi.spyOn(api, 'get').mockRejectedValue({ response: { status: 503 } })
+  const post = vi.spyOn(api, 'post')
+  const { user } = await openPanel()
+  const card = within(screen.getByRole('region', { name: 'Test All Channels' }))
+  expect(startButton('Test All Channels')).toBeDisabled()
+  await user.click(await card.findByRole('button', { name: 'Ignore' }))
+  expect(startButton('Test All Channels')).toBeEnabled()
+  expect(sessionStorage.getItem(key)).toBeNull()
+  expect(sessionStorage.getItem(other)).toBe('second')
+  expect(post).not.toHaveBeenCalled()
 })
 
 test('reloading the page resumes only pending task IDs with GET and clears each one independently', async () => {

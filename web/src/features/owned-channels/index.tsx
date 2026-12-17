@@ -827,7 +827,13 @@ function OwnedChannelActions({
     },
   })
   function quickTest() {
-    const model = channel.models.split(',')[0]?.trim()
+    const models = channel.models
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean)
+    const preferred = channel.test_model?.trim()
+    const model =
+      preferred && models.includes(preferred) ? preferred : models[0]
     if (model) probe.mutate(model)
     else test()
   }

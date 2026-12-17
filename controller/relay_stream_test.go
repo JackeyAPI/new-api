@@ -48,6 +48,9 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 		failedEvent  = `{"type":"response.failed","response":{"id":"` + responseID + `","status":"failed","usage":null,"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"` + privateError + `"}}}`
 	)
 	user, token := setupResponsesWSRequestTest(t)
+	previousEstimation := operation_setting.GPTTokenEstimationMode()
+	require.NoError(t, operation_setting.ApplyGPTTokenEstimation("exact"))
+	t.Cleanup(func() { require.NoError(t, operation_setting.ApplyGPTTokenEstimation(string(previousEstimation))) })
 	previousBatch, previousLogs, previousDebug := common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DebugEnabled
 	common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DebugEnabled = false, true, false
 	previousTimeout := constant.StreamingTimeout
@@ -82,6 +85,7 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 		outputPath   string
 		errorCode    string
 		errorType    string
+		review       string
 	}{
 		{
 			name:         "chat uses new token limit and Azure deployment URL",
@@ -104,6 +108,28 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 			wantBody:     `{"model":"east-prod-astra","input":"Hi","max_output_tokens":64}`,
 			reply:        `{"id":"resp_local","object":"response","model":"east-prod-astra","status":"completed","output":[{"id":"msg_local","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Hello","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}`,
 			outputPath:   "output.0.content.0.text",
+		},
+		{
+			name:         "native Responses with absent usage settles visible output",
+			path:         "/v1/responses",
+			format:       types.RelayFormatOpenAIResponses,
+			incoming:     `{"model":"gpt-6.2-astra","input":"Hi"}`,
+			upstreamPath: "/openai/v1/responses",
+			version:      "preview",
+			wantBody:     `{"model":"east-prod-astra","input":"Hi"}`,
+			reply:        `{"id":"resp_review","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}]}`,
+			review:       "missing_usage",
+		},
+		{
+			name:         "created only then upstream EOF releases reservation with evidence",
+			path:         "/v1/responses",
+			format:       types.RelayFormatOpenAIResponses,
+			incoming:     `{"model":"gpt-6.2-astra","input":"Hi","stream":true}`,
+			upstreamPath: "/openai/v1/responses",
+			version:      "preview",
+			wantBody:     `{"model":"east-prod-astra","input":"Hi","stream":true}`,
+			reply:        "data: " + `{"type":"response.created","response":{"id":"resp_review","status":"in_progress"}}` + "\n\n",
+			review:       "upstream_empty",
 		},
 		{
 			name:         "incomplete Responses records reason and real upstream output",
@@ -158,8 +184,10 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 					assert.JSONEq(t, test.wantBody, string(body))
 				}
 				upstream := probeTestReply(http.StatusOK, test.reply)
-				if test.errorCode != "" {
+				if test.errorCode != "" || test.review == "upstream_empty" {
 					upstream.Header.Set("Content-Type", "text/event-stream")
+				}
+				if test.errorCode != "" || test.review != "" {
 					upstream.Header.Set("apim-request-id", azureTraceID)
 				}
 				return upstream, nil
@@ -190,6 +218,10 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Authorization", "Bearer sk-"+token.Key)
 			response := httptest.NewRecorder()
+			before, err := model.GetUserQuota(user.Id, true)
+			require.NoError(t, err)
+			beforeToken, err := model.GetTokenById(token.Id)
+			require.NoError(t, err)
 			gateway.ServeHTTP(response, request)
 			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 			assert.Equal(t, 1, calls)
@@ -197,6 +229,36 @@ func TestRelayAzureGPT62Astra(t *testing.T) {
 			requestID := response.Header().Get(common.RequestIdKey)
 			require.NotEmpty(t, requestID)
 			require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", requestID, model.LogTypeConsume).Take(&logged).Error)
+			if test.review != "" {
+				after, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				afterToken, err := model.GetTokenById(token.Id)
+				require.NoError(t, err)
+				assert.Equal(t, logged.Quota, before-after)
+				assert.Equal(t, logged.Quota, beforeToken.RemainQuota-afterToken.RemainQuota)
+				assert.Equal(t, azureTraceID, logged.UpstreamRequestId)
+				assert.Equal(t, "resp_review", gjson.Get(logged.Other, "admin_info.response_id").String())
+				assert.Equal(t, test.review, gjson.Get(logged.Other, "admin_info.usage_review.reason").String())
+				assert.EqualValues(t, 1, gjson.Get(logged.Other, "admin_info.usage_review.prompt_estimate").Int())
+				assert.Equal(t, "null", gjson.Get(logged.Other, "admin_info.upstream_usage").Raw)
+				assert.NotContains(t, logged.Other, "Hello")
+				if test.review == "upstream_empty" {
+					assert.Zero(t, logged.PromptTokens)
+					assert.Zero(t, logged.CompletionTokens)
+					assert.Zero(t, logged.Quota)
+					assert.Equal(t, "failed", gjson.Get(logged.Other, "stream_status.response_status").String())
+					assert.Equal(t, "none", gjson.Get(logged.Other, "admin_info.usage_billing_path").String())
+					assert.Contains(t, response.Body.String(), "upstream_stream_truncated")
+				} else {
+					assert.Equal(t, 1, logged.PromptTokens)
+					assert.Equal(t, 1, logged.CompletionTokens)
+					assert.Equal(t, 24, logged.Quota)
+					assert.Equal(t, "local", gjson.Get(logged.Other, "admin_info.usage_billing_path").String())
+					assert.Equal(t, "estimated_both", gjson.Get(logged.Other, "admin_info.usage_source").String())
+					assert.JSONEq(t, test.reply, response.Body.String())
+				}
+				return
+			}
 			if test.errorCode == "" {
 				assert.Equal(t, "upstream", gjson.Get(logged.Other, "admin_info.usage_source").String())
 				assert.NotContains(t, logged.Other, privateInput)
@@ -569,4 +631,53 @@ func TestResponsesReconciliationErrorRow(t *testing.T) {
 	assert.Zero(t, row.CompletionTokens)
 	assert.Equal(t, "resp_fixture", gjson.Get(row.Other, "admin_info.response_id").String())
 	assert.JSONEq(t, `{"input_tokens":70,"output_tokens":11,"cached_tokens":50,"cache_write_tokens":5}`, gjson.Get(row.Other, "admin_info.upstream_usage").Raw)
+}
+
+// An interrupted buffered attempt fails before consumption settlement. Keep
+// its reconciliation evidence even when general error logging is off.
+func TestBufferedAttemptEvidenceSurvivesExport(t *testing.T) {
+	user, token := setupResponsesWSRequestTest(t)
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	wasError, wasConsume := constant.ErrorLogEnabled, common.LogConsumeEnabled
+	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, true
+	t.Cleanup(func() {
+		constant.ErrorLogEnabled, common.LogConsumeEnabled = wasError, wasConsume
+		require.NoError(t, model.LOG_DB.Where("token_id = ?", token.Id).Delete(&model.Log{}).Error)
+	})
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx.Set("id", user.Id)
+	ctx.Set("token_id", token.Id)
+	ctx.Set(common.RequestIdKey, "req_reconcile_test")
+	ctx.Set(common.UpstreamRequestIdKey, "up_reconcile_test")
+	info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+	info.UsageEvidence.Observed = true
+	info.UsageEvidence.ResponseID = "resp_evidence"
+	info.SetEstimatePromptTokens(601)
+	apiErr := types.WithOpenAIError(types.OpenAIError{Type: "server_error", Code: "server_error", Message: "private upstream text"}, http.StatusBadGateway)
+	service.RecordRelayErrorLog(ctx, 42, apiErr, info) // ordinary non-billing error
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	p := service.StreamProgress{Frames: 1}
+	p.Finish(info, false, false)
+	service.RecordRelayErrorLog(ctx, 43, apiErr, info)
+	var records []model.Log
+	require.NoError(t, model.LOG_DB.Where("token_id = ?", token.Id).Find(&records).Error)
+	require.Len(t, records, 1)
+	row := records[0]
+	require.Equal(t, model.LogTypeError, row.Type)
+	require.Equal(t, 43, row.ChannelId)
+	require.Zero(t, row.Quota)
+	require.NotContains(t, row.Other+row.Content, "private upstream text")
+	require.Equal(t, "upstream_empty", gjson.Get(row.Other, "admin_info.usage_review.reason").String())
+	require.EqualValues(t, 601, gjson.Get(row.Other, "admin_info.usage_review.prompt_estimate").Int())
+	require.Equal(t, "null", gjson.Get(row.Other, "admin_info.upstream_usage").Raw)
+	admin := callLogHandler(t, ExportAllLogs, user.Id, common.RoleRootUser, "request_id=req_reconcile_test")
+	require.Len(t, admin, 2)
+	require.Contains(t, admin[0]["other"], "usage_review")
+	require.Equal(t, "up_reconcile_test", admin[0]["upstream_request_id"])
+	personal := callLogHandler(t, ExportUserLogs, user.Id, common.RoleCommonUser, "request_id=req_reconcile_test")
+	require.Len(t, personal, 2)
+	require.NotContains(t, personal[0]["other"], "usage_review")
+	require.NotContains(t, personal[0], "upstream_request_id")
 }

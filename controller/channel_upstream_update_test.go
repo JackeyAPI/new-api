@@ -147,6 +147,22 @@ func TestFetchAdvancedCustomModelsRejectsNonOKResponse(t *testing.T) {
 	require.Nil(t, models)
 }
 
+func TestFetchAdvancedCustomModelsStopsAtRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Error("model discovery followed a redirect")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusFound)
+	}))
+	defer server.Close()
+	channel := newAdvancedCustomModelListChannel(server.URL, "fixture-key", "/v1/models", nil)
+	models, err := fetchChannelUpstreamModelIDs(channel)
+	require.ErrorContains(t, err, "status code: 302")
+	require.Nil(t, models)
+}
+
 func TestFetchAdvancedCustomModelsRedactsQueryKeyFromTransportErrors(t *testing.T) {
 	const secret = "secret key/+"
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -244,7 +260,7 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	require.Equal(t, "Bearer create-preview-key", <-receivedAuthorization)
 }
 
-func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *testing.T) {
+func TestFetchModelsAdvancedCustomEditPreviewBindsSavedCredentials(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	receivedHeaders := make(chan http.Header, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -273,6 +289,14 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	require.Equal(t, "http://127.0.0.1:1", preserved.GetBaseURL())
 	require.Equal(t, savedHeaderOverride, *preserved.HeaderOverride)
 	require.Equal(t, "http://127.0.0.1:1", preserved.GetSetting().Proxy)
+	require.Equal(t, savedChannel.Key, preserved.Key)
+	replacement, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{
+		ChannelID: savedChannel.Id,
+		Key:       "replacement-preview-key",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "replacement-preview-key", replacement.Key)
+	require.False(t, replacement.ChannelInfo.IsMultiKey)
 
 	previewConfig := dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
 		IncomingPath: dto.AdvancedCustomModelListPath,
@@ -288,13 +312,46 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 		ChannelID:      savedChannel.Id,
 		BaseURL:        &baseURL,
 		Type:           constant.ChannelTypeAdvancedCustom,
-		Key:            "request-key-must-be-ignored",
+		Key:            "replacement-preview-key",
 		AdvancedCustom: &rawConfig,
 		HeaderOverride: &explicitEmpty,
 		Proxy:          &explicitEmpty,
 	}
+	for _, change := range []fetchModelsRequest{
+		{BaseURL: &baseURL}, {AdvancedCustom: &rawConfig}, {HeaderOverride: &explicitEmpty},
+		{Proxy: &explicitEmpty},
+	} {
+		change.ChannelID = savedChannel.Id
+		_, err = buildAdvancedCustomModelPreviewChannel(change)
+		require.ErrorIs(t, err, errSavedModelPreviewTarget)
+		raw, err := common.Marshal(change)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(raw))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		FetchModels(ctx)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+	// The outcome of a preview must not disclose whether an explicitly
+	// supplied credential matches a saved key, even a disabled one.
+	for _, typed := range []string{"enabled-saved-key", "disabled-saved-key", "unrelated-key"} {
+		preview := req
+		preview.Key = typed
+		got, err := buildAdvancedCustomModelPreviewChannel(preview)
+		require.NoError(t, err)
+		require.Equal(t, typed, got.Key)
+		require.False(t, got.ChannelInfo.IsMultiKey)
+		require.Empty(t, got.GetSetting().Proxy)
+		require.Empty(t, *got.HeaderOverride)
+		preview.HeaderOverride, preview.Proxy = nil, nil
+		_, err = buildAdvancedCustomModelPreviewChannel(preview)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, errSavedModelPreviewTarget)
+	}
 	cleared, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{
 		ChannelID:      savedChannel.Id,
+		Key:            "replacement-preview-key",
 		BaseURL:        &explicitEmpty,
 		AdvancedCustom: &rawConfig,
 		HeaderOverride: &explicitEmpty,
@@ -325,11 +382,14 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	require.True(t, response.Success, response.Message)
 	require.Equal(t, []string{"edited-preview-model"}, response.Data)
 	require.NotContains(t, recorder.Body.String(), "enabled-saved-key")
-	require.NotContains(t, recorder.Body.String(), "request-key-must-be-ignored")
+	require.NotContains(t, recorder.Body.String(), "replacement-preview-key")
 
 	headers := <-receivedHeaders
-	require.Equal(t, "Bearer enabled-saved-key", headers.Get("Authorization"))
+	require.Equal(t, "Bearer replacement-preview-key", headers.Get("Authorization"))
 	require.Empty(t, headers.Get("X-Saved"))
+	require.NoError(t, db.Model(savedChannel).Update("owner_user_id", 123).Error)
+	_, err = buildAdvancedCustomModelPreviewChannel(req)
+	require.ErrorIs(t, err, errSavedModelPreviewTarget)
 }
 
 func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {

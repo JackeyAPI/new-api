@@ -2137,53 +2137,89 @@ test('model configuration is available for a plugin channel without upstream dis
   expect(trigger).toBeDisabled()
 })
 
-test('advanced custom edits preview draft connection settings with the saved key', async () => {
-  editingChannel = {
-    ...editingChannel,
-    type: 58,
-    settings: JSON.stringify({
-      advanced_custom: {
-        advanced_routes: [
-          {
-            incoming_path: '/v1/models',
-            upstream_path: '/v1/models',
-            converter: 'none',
-          },
-        ],
-      },
-    }),
-  }
-  const post = vi
-    .spyOn(api, 'post')
-    .mockResolvedValue({ data: { success: true, data: ['preview-model'] } })
-  const user = userEvent.setup()
-  render(<ConfigurationHarness currentRow={editingChannel} />)
-  await screen.findByDisplayValue('Existing channel')
-  fireEvent.change(screen.getByDisplayValue('https://saved.example'), {
-    target: { value: 'https://draft.example' },
-  })
-  fireEvent.change(screen.getByLabelText('API Key *'), {
-    target: { value: 'unsaved-key' },
-  })
-  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
-  expect(
-    await screen.findByRole('checkbox', { name: 'preview-model' })
-  ).toBeVisible()
-  expect(post).toHaveBeenCalledWith(
-    '/api/channel/fetch_models',
-    expect.objectContaining({
+test.each([
+  {
+    scenario: 'send the newly typed key to a changed target',
+    owner: 0,
+    url: 'https://draft.example',
+    input: ' unsaved-key\nsecond-key',
+    expected: 'unsaved-key',
+  },
+  {
+    scenario: 'use a replacement on the original target',
+    owner: 0,
+    url: 'https://saved.example',
+    input: 'replacement',
+    expected: 'replacement',
+  },
+  {
+    scenario: 'omit the key when left blank',
+    owner: 0,
+    url: 'https://saved.example',
+    input: '  ',
+    expected: undefined,
+  },
+  {
+    scenario: 'never send a platform edit key for a supplier channel',
+    owner: 173,
+    url: 'https://saved.example',
+    input: 'unsaved-key',
+    expected: undefined,
+  },
+])(
+  'advanced custom edits $scenario',
+  async ({ owner, url, input, expected }) => {
+    editingChannel = {
+      ...editingChannel,
       type: 58,
-      channel_id: 42,
-      base_url: 'https://draft.example',
-      key: undefined,
-    }),
-    expect.anything()
-  )
-  expect(api.get).not.toHaveBeenCalledWith(
-    '/api/channel/fetch_models/42',
-    expect.anything()
-  )
-})
+      owner_user_id: owner,
+      key: 'server-only',
+      settings: JSON.stringify({
+        advanced_custom: {
+          advanced_routes: [
+            {
+              incoming_path: '/v1/models',
+              upstream_path: '/v1/models',
+              converter: 'none',
+            },
+          ],
+        },
+      }),
+    }
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { success: true, data: ['preview-model'] } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    fireEvent.change(screen.getByDisplayValue('https://saved.example'), {
+      target: { value: url },
+    })
+    const keyField = screen.getByLabelText('API Key *')
+    expect(keyField).toHaveValue('')
+    fireEvent.change(keyField, { target: { value: input } })
+    await user.click(
+      screen.getByRole('button', { name: 'Fetch from Upstream' })
+    )
+    expect(
+      await screen.findByRole('checkbox', { name: 'preview-model' })
+    ).toBeVisible()
+    expect(post).toHaveBeenCalledWith(
+      '/api/channel/fetch_models',
+      expect.objectContaining({
+        type: 58,
+        channel_id: 42,
+        base_url: url,
+        key: expected,
+      }),
+      expect.anything()
+    )
+    expect(api.get).not.toHaveBeenCalledWith(
+      '/api/channel/fetch_models/42',
+      expect.anything()
+    )
+  }
+)
 
 test('an operator without sensitive write permission can discover saved models and update routing', async () => {
   useAuthStore.setState({

@@ -417,15 +417,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	var tieredTokens billingexpr.TokenParams
 	tieredBillingApplied := false
 	snap := relayInfo.TieredBillingSnapshot
-	// A nil response that needed a local recount must feed the same input
-	// to the usage log and tier program. Preserve the existing fixed-price
-	// fallback, and never generate upstream usage from the local count.
-	if billingUsage == nil && relayInfo.PromptRecounted() && summary.PromptTokens > 0 {
+	// A nil usage may have a local prompt estimate even without a recount.
+	// Keep the log and tier program aligned. Explicit failures and empty
+	// usage objects already have a non-nil billingUsage and stay untouched.
+	if billingUsage == nil && summary.PromptTokens > 0 && (relayInfo.PromptRecounted() || snap != nil && snap.BillingMode == "tiered_expr") {
 		relayInfo.UsageEvidence.Observed = true
 		relayInfo.UsageEvidence.EstimatedInput = true
 		common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
 	}
-	if billingUsage == nil && snap != nil && (relayInfo.PromptRecounted() || billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash)) {
+	if billingUsage == nil && snap != nil && (snap.BillingMode == "tiered_expr" && summary.TotalTokens > 0 || relayInfo.PromptRecounted() || billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash)) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
 	if billingUsage != nil {
@@ -498,7 +498,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	evidence := &relayInfo.UsageEvidence
+	if evidence.Review != nil && !summary.hasBillableUsage() {
+		other.SetAdmin("usage_billing_path", "none")
+	} else {
+		appendUsageBillingPathForLog(other, evidence.EstimatedInput || evidence.EstimatedOutput || common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	}
 	// The current upstream usage DTO has no presence bit for a reported zero.
 	// Preserve known reasoning counts for diagnostics without changing settlement.
 	if originUsage != nil && originUsage.CompletionTokenDetails.ReasoningTokens > 0 {

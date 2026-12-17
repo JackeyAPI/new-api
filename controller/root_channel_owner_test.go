@@ -188,3 +188,43 @@ func TestRootChannelOwnerInvalidSelectors(t *testing.T) {
 		})
 	}
 }
+
+func TestRootScopedBatchGuards(t *testing.T) {
+	db, rows := ownerFixtures(t)
+	const scope = "owner_user_id=1720"
+	call := func(h gin.HandlerFunc, query, data string, success bool) {
+		t.Helper()
+		w := ownerCall(t, common.RoleRootUser, h, query, data)
+		require.Contains(t, w.Body.String(), fmt.Sprintf(`"success":%t`, success))
+	}
+	for _, id := range []int{rows[1].Id, 9876543} {
+		body := fmt.Sprintf(`{"ids":[%d,%d],"status":2}`, rows[0].Id, id)
+		call(BatchUpdateChannelStatus, scope, body, false)
+		call(DeleteChannelBatch, scope, body, false)
+	}
+	one := fmt.Sprintf(`{"scoped_ids":[%d,%d],"status":2}`, rows[0].Id, rows[0].Id)
+	call(BatchUpdateChannelStatus, "", one, false)
+	call(BatchUpdateChannelStatus, scope, one, true)
+	call(DeleteDisabledChannel, scope, "", false)
+	call(BatchSetChannelTag, scope, fmt.Sprintf(`{"ids":[%d,%d],"tag":"A"}`, rows[0].Id, rows[0].Id), true)
+	var row model.Channel
+	require.NoError(t, db.First(&row, rows[0].Id).Error)
+	require.Equal(t, "A", row.GetTag())
+	require.True(t, row.PlatformBlocked)
+	call(DeleteChannelBatch, scope, one, true)
+	var count int64
+	require.NoError(t, db.Model(&model.Channel{}).Count(&count).Error)
+	require.Equal(t, int64(3), count)
+	w := ownerCall(t, common.RoleAdminUser, SearchChannels, "keyword=not-for-list", "")
+	require.Contains(t, w.Body.String(), `"total":0`)
+}
+func TestRootTagEditDoesNotReleaseIsolation(t *testing.T) {
+	db, rows := ownerFixtures(t)
+	require.NoError(t, db.Model(&rows[0]).Update("other_info", `{"automation_state":"trial"}`).Error)
+	w := ownerCall(t, common.RoleRootUser, EditTagChannels, "owner_user_id=1720", `{"scoped_tag":"T6","weight":50}`)
+	require.Contains(t, w.Body.String(), `"success":false`)
+	var stored model.Channel
+	require.NoError(t, db.First(&stored, rows[0].Id).Error)
+	require.Equal(t, 10, stored.GetWeight())
+	require.True(t, model.HasActiveChannelAutomation(stored.GetOtherInfo()))
+}

@@ -49,6 +49,38 @@ afterEach(() => {
   window.history.replaceState({}, '', '/')
 })
 
+it('isolates cancellable GET requests and still shares identical ordinary requests', async () => {
+  const adapter = vi.fn<AxiosAdapter>(async (config) => ({
+    data: 'ok',
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  }))
+  api.defaults.adapter = adapter
+  const url = '/api/owned-channel/log'
+  const controller = new AbortController()
+  const cancelled = api.get(url, { signal: controller.signal })
+  const active = api.get(url, { signal: new AbortController().signal })
+  const shared = api.get(url)
+  const duplicate = api.get(url)
+  controller.abort()
+  const results = await Promise.allSettled([
+    cancelled,
+    active,
+    shared,
+    duplicate,
+  ])
+  expect(results.map((result) => result.status)).toEqual([
+    'rejected',
+    'fulfilled',
+    'fulfilled',
+    'fulfilled',
+  ])
+  expect(shared).toBe(duplicate)
+  expect(adapter).toHaveBeenCalledTimes(2)
+})
+
 it('reports the pricing rejection once when the request error reaches multiple handlers', async () => {
   const message = 'model_pricing: unknown name fixed (1:16)'
   const notify = vi.spyOn(toast, 'error').mockReturnValue('pricing-error')
@@ -277,9 +309,13 @@ it('handles circular error causes and prioritizes translated stable error codes'
   expect(notify).toHaveBeenCalledTimes(1)
 })
 
-it.each([200, 401])(
-  'refreshes a 401 through the real auth client and only reports a terminal failure (refresh HTTP %i)',
-  async (refreshStatus) => {
+it.each([
+  { refreshStatus: 200, streaming: false },
+  { refreshStatus: 401, streaming: false },
+  { refreshStatus: 200, streaming: true },
+])(
+  'refreshes a 401 through the real auth client and only reports a terminal failure (refresh HTTP $refreshStatus, streaming $streaming)',
+  async ({ refreshStatus, streaming }) => {
     window.history.replaceState({}, '', '/sign-in')
     const original: AuthBundle = {
       access_token: 'expired-access',
@@ -304,29 +340,32 @@ it.each([200, 401])(
       access_expires_at: 2_000_000_000,
     }
     const open = vi.spyOn(XMLHttpRequest.prototype, 'open')
-    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(
-      function (this: XMLHttpRequest) {
-        Object.defineProperties(this, {
-          status: { value: refreshStatus, configurable: true },
-          statusText: { value: 'Refresh response', configurable: true },
-          responseText: {
-            value: JSON.stringify({
-              success: refreshStatus === 200,
-              data: fresh,
-            }),
-            configurable: true,
-          },
-          readyState: { value: 4, configurable: true },
-        })
-        this.onloadend?.(new ProgressEvent('loadend'))
-      }
-    )
+    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (
+      this: XMLHttpRequest
+    ) {
+      Object.defineProperties(this, {
+        status: { value: refreshStatus, configurable: true },
+        statusText: { value: 'Refresh response', configurable: true },
+        responseText: {
+          value: JSON.stringify({
+            success: refreshStatus === 200,
+            data: fresh,
+          }),
+          configurable: true,
+        },
+        readyState: { value: 4, configurable: true },
+      })
+      this.onloadend?.(new ProgressEvent('loadend'))
+    })
     let requests = 0
+    const cancel = vi.fn()
     api.defaults.adapter = async (config) => {
       requests++
       if (!config.authRetry) {
         throw new AxiosError('HTTP 401', 'ERR_BAD_REQUEST', config, undefined, {
-          data: { message: 'Access token expired' },
+          data: streaming
+            ? new ReadableStream({ cancel })
+            : { message: 'Access token expired' },
           status: 401,
           statusText: 'Unauthorized',
           headers: {},
@@ -347,7 +386,10 @@ it.each([200, 401])(
     await client
       .fetchQuery({
         queryKey: ['refresh', refreshStatus],
-        queryFn: () => api.get('/protected'),
+        queryFn: () =>
+          api.get('/protected', {
+            responseType: streaming ? 'stream' : 'json',
+          }),
         retry: false,
       })
       .catch(handleServerError)
@@ -355,6 +397,7 @@ it.each([200, 401])(
     expect(open.mock.calls[0][1]).toBe('/api/user/auth/refresh')
     if (refreshStatus === 200) {
       expect(requests).toBe(2)
+      if (streaming) expect(cancel).toHaveBeenCalledOnce()
       expect(notify).not.toHaveBeenCalled()
       expect(useAuthStore.getState().auth.accessToken).toBe('fresh-access')
     } else {

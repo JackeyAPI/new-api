@@ -1,17 +1,43 @@
 package service
 
 import (
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestResponsesEstimateUsesFileReferencesWithoutFetchingOpaqueData(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(ctx, constant.ContextKeyOriginalModel, model)
+	opaque := strings.Repeat("QUJD", 80000)
+	request := &dto.OpenAIResponsesRequest{Model: model, Input: []byte(`[
+		{"type":"message","content":[
+		{"type":"input_image","detail":"low","file_id":"file_unavailable"},
+		{"type":"input_file","file_data":"data:application/pdf;base64,` + opaque + `"}]},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"OK"}],"encrypted_content":"` + opaque + `"}]`)}
+	info := &relaycommon.RelayInfo{OriginModelName: model, Request: request, RelayMode: relayconstant.RelayModeResponses, RelayFormat: types.RelayFormatOpenAIResponses, IsStream: true}
+	meta := request.GetTokenCountMeta()
+	got, err := EstimateRequestToken(ctx, meta, info, operation_setting.EstimateFast)
+	require.NoError(t, err)
+	assert.Equal(t, 4096+tokenkit.ImageTokens(model, tokenkit.Image{Detail: "low"})+tokenkit.Estimate(model, "OK"), got)
+	info.SetEstimatePromptTokens(got)
+	assert.Equal(t, got, info.FallbackPromptTokens())
+	assert.False(t, info.PromptRecounted())
+}
 
 func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	operation_setting.SetToolPriceForTest("responses_priced_fn", 5)
@@ -363,7 +389,7 @@ func TestResponsesReconciliationEvidence(t *testing.T) {
 	}{
 		{"complete", `{"type":"response.completed","response":{"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":50,"cache_write_tokens":5}}}}`, "", "upstream", "", 70, 11},
 		{"zero output reported", `{"type":"response.completed","response":{"usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}`, "", "upstream", "", 70, 0},
-		{"missing output", `{"type":"response.completed","response":{"usage":{"input_tokens":70}}}`, "", "partial", `{"output_tokens":null,"cached_tokens":null}`, 70, 0},
+		{"missing output", `{"type":"response.completed","response":{"usage":{"input_tokens":70}}}`, "", "partial", `{"input_tokens":70,"output_tokens":null,"cached_tokens":null,"cache_write_tokens":null}`, 70, 0},
 		{"zero input replaced", `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":11}}}`, "", "estimated_input", `{"input_tokens":0,"cached_tokens":null}`, 71, 11},
 		{"zero output replaced", `{"type":"response.incomplete","response":{"usage":{"input_tokens":70,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}`, "hello", "estimated_output", `{"output_tokens":0}`, 70, estimated},
 		{"error with unbilled counters", `{"type":"error","response":{"usage":{"input_tokens":70,"output_tokens":11,"input_tokens_details":{"cached_tokens":50,"cache_write_tokens":5}}}}`, "", "upstream", `{"input_tokens":70,"output_tokens":11,"cached_tokens":50,"cache_write_tokens":5}`, 0, 0},
@@ -421,4 +447,27 @@ func TestResponsesReconciliationOutputLimit(t *testing.T) {
 	log := model.NewLogOther()
 	appendUsageEvidence(log, &info.UsageEvidence, model.LogTypeConsume)
 	assert.JSONEq(t, `{"admin_info":{"usage_source":"upstream","response_id":"resp_incomplete","incomplete_reason":"content_filter","content_filter":true,"refusal":true,"max_output_tokens":16,"client_max_output_tokens":64}}`, log.JSONString())
+}
+
+func TestUsageReviewTerminalMissingVersusDisconnect(t *testing.T) {
+	for _, tc := range []struct{ frame, reason string }{
+		{`{"type":"response.completed","response":{"status":"completed"}}`, "missing_usage"},
+		{`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12}}}`, "partial_usage"},
+		{`{"type":"response.created","response":{"id":"resp_one"}}`, "upstream_truncated"},
+	} {
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}, StreamStatus: relaycommon.NewStreamStatus()}
+		info.SetEstimatePromptTokens(71)
+		acc := NewResponsesUsageAccumulator(info)
+		acc.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: "ok"}, nil)
+		var event dto.ResponsesStreamResponse
+		require.NoError(t, common.UnmarshalJsonStr(tc.frame, &event))
+		acc.Observe(&event, []byte(tc.frame))
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		usage := acc.Finish()
+		require.Positive(t, usage.CompletionTokens)
+		require.NotNil(t, info.UsageEvidence.Review)
+		require.Equal(t, tc.reason, info.UsageEvidence.Review.Reason)
+		require.True(t, info.UsageEvidence.Review.OutputObserved)
+		require.Equal(t, 2, info.UsageEvidence.Review.Frames)
+	}
 }

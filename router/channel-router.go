@@ -116,6 +116,7 @@ func registerOwnedChannelRoutes(apiRouter *gin.RouterGroup) {
 }
 
 var channelPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/sku-5648/automation/counts", permission: authz.ChannelRead, handler: controller.GetChannelAutomationCounts},
 	{method: http.MethodGet, path: "/sku-5648/automation", permission: authz.ChannelRead, handler: controller.GetChannelAutomation},
 	{method: http.MethodPost, path: "/sku-5648/automation/:id", permission: authz.ChannelWrite, handler: controller.ApplyChannelAutomation},
 	{method: http.MethodGet, path: "/priority/order", permission: authz.ChannelRead, handler: controller.GetChannelPriorityOrder},
