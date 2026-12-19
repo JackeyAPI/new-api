@@ -409,8 +409,21 @@ func SearchChannels(c *gin.Context) {
 	if !ok {
 		return
 	}
-	scope := model.ChannelOwnerScope{OwnerID: owner, AllowKeyLookup: c.GetInt("role") == common.RoleRootUser}
+	scope := model.ChannelOwnerScope{OwnerID: owner, AllowKeyLookup: c.GetInt("role") == common.RoleRootUser,
+		AllowPlatformKeyLookup: c.GetInt("role") == common.RoleAdminUser}
 	keyword := c.Query("keyword")
+	// Keep legacy GET clients working. The web editor sends search terms in
+	// the body to keep exact keys out of browser history and proxy access logs.
+	if c.Request.Method == http.MethodPost {
+		var body struct {
+			Keyword string `json:"keyword"`
+		}
+		if c.Request.URL.Query().Has("keyword") || c.ShouldBindJSON(&body) != nil || strings.TrimSpace(body.Keyword) == "" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		keyword = body.Keyword
+	}
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
 	statusParam := c.Query("status")
@@ -1245,7 +1258,7 @@ func EditTagChannels(c *gin.Context) {
 	var notices []model.Channel
 	audit := recordOwnedPlatformChange(c, "channel.tag_edit", "platform_tag_edit")
 	err := scope.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride, func(tx *gorm.DB, before, after *model.Channel) error {
-		if err := checkPlatformCredentialBinding(tx, c, before, after, false); err != nil {
+		if err := checkPlatformCredentialBinding(tx, c, before, after, false, nil); err != nil {
 			return err
 		}
 		if before.Group != after.Group || before.GetWeight() != after.GetWeight() || before.GetPriority() != after.GetPriority() || ownedTargetChanged(before, after) {
@@ -1622,7 +1635,7 @@ func UpdateChannel(c *gin.Context) {
 			return err
 		}
 		replace := strings.TrimSpace(channel.Key) != "" && (channel.KeyMode == nil || *channel.KeyMode != "append") && current.Key == channel.Key
-		if err := checkPlatformCredentialBinding(tx, c, &before, &current, replace); err != nil {
+		if err := checkPlatformCredentialBinding(tx, c, &before, &current, replace, requestData); err != nil {
 			return err
 		}
 		if err := current.UpdateAbilities(tx); err != nil {
@@ -1656,6 +1669,9 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if !equalStringPtr(channel.BaseURL, originChannel.BaseURL) {
 		changedFields = append(changedFields, "base_url")
+	}
+	if proxyChanged {
+		changedFields = append(changedFields, "proxy")
 	}
 	if keyChanged {
 		changedFields = append(changedFields, "key")

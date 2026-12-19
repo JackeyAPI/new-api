@@ -614,6 +614,46 @@ test('configuration navigation retains its height when the form content overflow
   expect(screen.getByRole('dialog')).toHaveClass('sm:max-w-7xl')
 })
 
+test('an authorized administrator can edit the URL and proxy without replacing the saved key', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 2,
+        username: 'admin',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: { write: true, sensitive_write: true },
+          },
+        },
+      },
+    },
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  fireEvent.change(await screen.findByDisplayValue('https://saved.example'), {
+    target: { value: 'https://new.example' },
+  })
+  expect(screen.getByLabelText('API Key')).toHaveValue('')
+  await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+  fireEvent.change(screen.getByLabelText('Proxy Address'), {
+    target: { value: 'https://proxy.example:8443' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1]
+  expect(payload).toMatchObject({
+    id: 42,
+    base_url: 'https://new.example',
+    setting: expect.stringContaining('https://proxy.example:8443'),
+  })
+  expect(payload).not.toHaveProperty('key')
+})
+
 test('without plugin binding permission only built-in providers are offered', () => {
   useAuthStore.setState({
     auth: {
@@ -1900,7 +1940,7 @@ test('ordinary edits discover models with saved settings and keep removed draft 
   fireEvent.change(screen.getByDisplayValue('https://saved.example'), {
     target: { value: 'https://draft.example' },
   })
-  fireEvent.change(screen.getByLabelText('API Key *'), {
+  fireEvent.change(screen.getByLabelText('API Key'), {
     target: { value: 'new-key' },
   })
   await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
@@ -2195,7 +2235,7 @@ test.each([
     fireEvent.change(screen.getByDisplayValue('https://saved.example'), {
       target: { value: url },
     })
-    const keyField = screen.getByLabelText('API Key *')
+    const keyField = screen.getByLabelText('API Key')
     expect(keyField).toHaveValue('')
     fireEvent.change(keyField, { target: { value: input } })
     await user.click(
@@ -2244,7 +2284,7 @@ test('an operator without sensitive write permission can discover saved models a
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   expect(screen.getByRole('button', { name: 'Change provider' })).toBeDisabled()
-  expect(screen.getByLabelText('API Key *')).toBeDisabled()
+  expect(screen.getByLabelText('API Key')).toBeDisabled()
   const quick = within(screen.getByRole('group', { name: 'Quick options' }))
   for (const name of [
     'Pass Through Body',
@@ -2382,7 +2422,7 @@ test.each(['append', 'replace'])(
         screen.getByRole('option', { name: 'Replace all existing keys' })
       )
     }
-    fireEvent.change(screen.getByLabelText('API Key *'), {
+    fireEvent.change(screen.getByLabelText('API Key'), {
       target: { value: 'next-key' },
     })
     await user.click(screen.getByRole('button', { name: 'Update Channel' }))

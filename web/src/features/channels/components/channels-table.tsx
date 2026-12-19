@@ -26,7 +26,7 @@ import type {
   ColumnDef,
 } from '@tanstack/react-table'
 import { Eye, EyeOff, RefreshCw } from 'lucide-react'
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useId } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -120,31 +120,34 @@ export function ChannelsTable() {
     setSensitiveVisible,
     priorityActionContainer,
     ownerUserId,
+    keyword: globalFilter,
+    keywordRevision,
+    setKeyword,
   } = useChannels()
   const user = useAuthStore((state) => state.auth.user)
   const isRoot = user?.role === ROLE.SUPER_ADMIN
   const navigate = route.useNavigate()
+  const search = route.useSearch()
+  const searchScope = useId()
   const isMobile = useMediaQuery('(max-width: 640px)')
 
   const idSort = sorting[0]?.id === 'id'
 
   // URL state management
   const {
-    globalFilter,
-    onGlobalFilterChange,
     columnFilters,
     onColumnFiltersChange,
     pagination,
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
+    search,
     navigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
     },
-    globalFilter: { enabled: true, key: 'filter' },
+    globalFilter: { enabled: false },
     columnFilters: [
       {
         columnId: 'status',
@@ -163,6 +166,24 @@ export function ChannelsTable() {
       { columnId: 'model', searchKey: 'model', type: 'string' },
     ],
   })
+
+  // Import legacy links once and replace the current history entry.
+  useEffect(() => {
+    if (search.filter === undefined) return
+    setKeyword(search.filter.trim())
+    void navigate({
+      replace: true,
+      search: (prev) => ({ ...prev, filter: undefined }),
+    })
+  }, [search.filter, setKeyword, navigate])
+
+  const onGlobalFilterChange: OnChangeFn<string> = (updater) => {
+    const next = typeof updater === 'function' ? updater(globalFilter) : updater
+    setKeyword(next.trim())
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
 
   const handleColumnFiltersChange: OnChangeFn<ColumnFiltersState> = (
     updater
@@ -244,7 +265,7 @@ export function ChannelsTable() {
 
   const listParams = {
     ...(ownerUserId === undefined ? {} : { owner_user_id: ownerUserId }),
-    ...(shouldSearch ? { keyword: globalFilter, model: modelFilter } : {}),
+    ...(shouldSearch ? { model: modelFilter } : {}),
     group:
       groupFilter.length > 0 && !groupFilter.includes('all')
         ? groupFilter[0]
@@ -265,19 +286,28 @@ export function ChannelsTable() {
   }
   const { data, isLoading, isFetching, isPlaceholderData, isError, refetch } =
     useQuery({
-      queryKey: channelsQueryKeys.list({ ...listParams, isRoot }),
+      enabled: search.filter === undefined,
+      queryKey: channelsQueryKeys.list({
+        ...listParams,
+        isRoot,
+        ...(globalFilter ? { searchScope, keywordRevision } : {}),
+      }),
+      gcTime: globalFilter ? 0 : undefined,
       queryFn: async () => {
         const response = requireServerSuccess(
           await (shouldSearch
-            ? searchChannels(listParams)
+            ? searchChannels({ ...listParams, keyword: globalFilter })
             : getChannels(listParams))
         )
         // Never present selectable cross-owner rows if an older node ignores the filter.
         if (
-          ownerUserId !== undefined &&
-          response.data?.items?.some(
-            (channel) => channel.owner_user_id !== ownerUserId
-          )
+          (globalFilter &&
+            (response?.success !== true ||
+              !Array.isArray(response.data?.items))) ||
+          (ownerUserId !== undefined &&
+            response.data?.items?.some(
+              (channel) => channel.owner_user_id !== ownerUserId
+            ))
         ) {
           throw createServerError(
             undefined,
@@ -287,7 +317,7 @@ export function ChannelsTable() {
         return response
       },
       placeholderData:
-        batchMode || ownerUserId !== undefined
+        batchMode || ownerUserId !== undefined || globalFilter
           ? undefined
           : (previousData) => previousData,
     })
@@ -329,7 +359,7 @@ export function ChannelsTable() {
     idSort,
     enableTagMode,
     columnFilters,
-    globalFilter,
+    keywordRevision,
     pagination,
     channels.map((channel) => [channel.id, channel.priority]),
   ])
@@ -427,7 +457,7 @@ export function ChannelsTable() {
     batchMode,
     sorting,
     columnFilters,
-    globalFilter,
+    keywordRevision,
     modelFilter,
     enableTagMode,
   ])
@@ -516,6 +546,7 @@ export function ChannelsTable() {
             variant='outline'
             size='sm'
             onClick={() => {
+              setKeyword('')
               resetModelFilterInput()
               void navigate({ search: (prev) => ({ pageSize: prev.pageSize }) })
             }}

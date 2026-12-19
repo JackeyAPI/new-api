@@ -193,7 +193,11 @@ export async function getChannels(
 export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
-  const res = await api.get('/api/channel/search', { params })
+  // Keywords can be full upstream credentials. Never retry a POST as a GET.
+  const { keyword, ...filters } = params
+  const res = keyword?.trim()
+    ? await api.post('/api/channel/search', { keyword }, { params: filters })
+    : await api.get('/api/channel/search', { params: filters })
   requireOwnerFilter(params.owner_user_id, res.headers)
   return res.data
 }

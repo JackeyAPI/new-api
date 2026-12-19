@@ -23,6 +23,7 @@ import React, {
   createContext,
   useContext,
   useState,
+  useReducer,
   useCallback,
   useMemo,
   useEffect,
@@ -55,6 +56,9 @@ type UpstreamUpdateState = ReturnType<typeof useChannelUpstreamUpdates>
 
 type ChannelsContextType = {
   ownerUserId?: number
+  keyword: string
+  keywordRevision: number
+  setKeyword: (value: string) => void
   open: DialogType
   setOpen: (open: DialogType) => void
   currentRow: Channel | null
@@ -89,6 +93,14 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 type ChannelsProviderProps = { children: React.ReactNode; ownerUserId?: number }
 
 export function ChannelsProvider(props: ChannelsProviderProps) {
+  // Keep the search across owner changes, outside URL and persistent storage.
+  const [{ keyword, keywordRevision }, setKeyword] = useReducer(
+    (state, value: string) =>
+      state.keyword === value
+        ? state
+        : { keyword: value, keywordRevision: state.keywordRevision + 1 },
+    { keyword: '', keywordRevision: 0 }
+  )
   const [enableTagMode, setEnableTagMode] = useState(() => {
     return localStorage.getItem('enable-tag-mode') === 'true'
   })
@@ -114,6 +126,9 @@ export function ChannelsProvider(props: ChannelsProviderProps) {
       key={props.ownerUserId ?? 'all'}
       {...props}
       {...{
+        keyword,
+        keywordRevision,
+        setKeyword,
         enableTagMode,
         setEnableTagMode,
         sorting,
@@ -131,6 +146,9 @@ function ScopedChannelsProvider(
   props: ChannelsProviderProps &
     Pick<
       ChannelsContextType,
+      | 'keyword'
+      | 'keywordRevision'
+      | 'setKeyword'
       | 'enableTagMode'
       | 'setEnableTagMode'
       | 'sorting'
@@ -144,6 +162,9 @@ function ScopedChannelsProvider(
   const {
     children,
     ownerUserId,
+    keyword,
+    keywordRevision,
+    setKeyword,
     enableTagMode,
     setEnableTagMode,
     sorting,
@@ -171,6 +192,9 @@ function ScopedChannelsProvider(
   const value = useMemo<ChannelsContextType>(
     () => ({
       ownerUserId,
+      keyword,
+      keywordRevision,
+      setKeyword,
       open,
       setOpen,
       currentRow,
@@ -191,6 +215,9 @@ function ScopedChannelsProvider(
     }),
     [
       ownerUserId,
+      keyword,
+      keywordRevision,
+      setKeyword,
       setEnableTagMode,
       setSorting,
       setBatchMode,

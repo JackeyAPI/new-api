@@ -216,7 +216,36 @@ func TestRootScopedBatchGuards(t *testing.T) {
 	require.NoError(t, db.Model(&model.Channel{}).Count(&count).Error)
 	require.Equal(t, int64(3), count)
 	w := ownerCall(t, common.RoleAdminUser, SearchChannels, "keyword=not-for-list", "")
-	require.Contains(t, w.Body.String(), `"total":0`)
+	require.Contains(t, w.Body.String(), `"total":1`)
+	require.Contains(t, w.Body.String(), "fixture-2")
+	require.NotContains(t, w.Body.String(), "not-for-list")
+}
+
+func TestAdminExactPlatformKeySearch(t *testing.T) {
+	db, rows := ownerFixtures(t)
+	require.NoError(t, db.Model(&rows[2]).Update("key", "Abc_secret%25").Error)
+	for _, tc := range []struct {
+		query, body string
+		total       int
+	}{
+		{"keyword=Abc_secret%2525", "", 1},
+		{"", `{"keyword":"Abc_secret%25"}`, 1},
+		{"", `{"keyword":"abc_secret%25"}`, 0},
+		{"keyword=Abc_secret", "", 0},
+		{"keyword=not-for-list", "", 0},
+		{"group=alt", `{"keyword":"Abc_secret%25"}`, 0},
+		{"", `{"keyword":"fixture-0"}`, 1},
+	} {
+		w := ownerCall(t, common.RoleAdminUser, SearchChannels, tc.query, tc.body)
+		require.Equal(t, 200, w.Code)
+		require.Contains(t, w.Body.String(), fmt.Sprintf(`"total":%d`, tc.total))
+		require.NotContains(t, w.Body.String(), "Abc_secret")
+	}
+	for _, body := range []string{`{}`, `{"keyword":" "}`, `{"keyword":3}`} {
+		require.Equal(t, 400, ownerCall(t, common.RoleAdminUser, SearchChannels, "", body).Code)
+	}
+	require.Equal(t, 400, ownerCall(t, common.RoleAdminUser, SearchChannels, "keyword=one", `{"keyword":"two"}`).Code)
+	require.Equal(t, 403, ownerCall(t, common.RoleAdminUser, SearchChannels, "owner_user_id=1720", `{"keyword":"fixture"}`).Code)
 }
 func TestRootTagEditDoesNotReleaseIsolation(t *testing.T) {
 	db, rows := ownerFixtures(t)

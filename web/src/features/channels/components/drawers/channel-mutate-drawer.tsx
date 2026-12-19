@@ -5238,9 +5238,7 @@ function ChannelMutateDrawerContent({
                     }
                     return (
                       <FormItem>
-                        <FormLabel
-                          required={!isOwned || !isEditing || needsOwnedKey}
-                        >
+                        <FormLabel required={!isEditing || needsOwnedKey}>
                           {t('API Key')}
                         </FormLabel>
                         <FormControl>

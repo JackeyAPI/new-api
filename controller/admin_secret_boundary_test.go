@@ -103,6 +103,7 @@ func TestAdminPlatformCredentialBoundary(t *testing.T) {
 		{"header_override": `{"X-Example":"changed"}`},
 		{"type": constant.ChannelTypeAzure},
 		{"BASE_URL": "https://new.example"},
+		{"base_url": "https://new.example", "setting": `{"tls_insecure_skip_verify":true}`},
 	} {
 		c := &model.Channel{Name: "origin", Type: constant.ChannelTypeOpenAI, Key: "first\nsecond", BaseURL: common.GetPointer("https://old.example"), Models: "x", Group: "default", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2}}
 		require.NoError(t, db.Create(c).Error)
@@ -113,6 +114,11 @@ func TestAdminPlatformCredentialBoundary(t *testing.T) {
 			role int
 			pat  bool
 		}{{common.RoleAdminUser, false}, {common.RoleAdminUser, true}, {common.RoleRootUser, true}} {
+			// The positive admin cases use separate rows below. A limited Root
+			// token must still be denied even on the two endpoint-only edits.
+			if actor.role == common.RoleAdminUser && (i == 0 || i == 2) {
+				continue
+			}
 			w := adminBoundaryRequest(t, actor.role, actor.pat, "PUT", "/api/channel/", string(data), c.Id, UpdateChannel)
 			require.Contains(t, w.Body.String(), `"success":false`, "case %d: %s", i, w.Body.String())
 			require.NotContains(t, w.Body.String(), "first")
@@ -121,6 +127,53 @@ func TestAdminPlatformCredentialBoundary(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, c.Key, saved.Key)
 		require.Equal(t, c.GetBaseURL(), saved.GetBaseURL())
+	}
+}
+
+func TestAdminEndpointEditKeepsCredential(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, authz.Init(db))
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSensitiveWrite: true, authz.ActionWrite: true}}))
+	for _, pat := range []bool{false, true} {
+		for _, multi := range []bool{false, true} {
+			ch := model.Channel{Name: "endpoint", Type: constant.ChannelTypeOpenAI, Key: "stored-first", BaseURL: common.GetPointer("https://old.example"), Models: "x", Group: "default"}
+			if multi {
+				ch.Key += "\nstored-second"
+				ch.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2}
+			}
+			require.NoError(t, db.Create(&ch).Error)
+			for _, tc := range []struct{ fields, url, proxy string }{
+				{`"base_url":"https://new.example"`, "https://new.example", ""},
+				{`"setting":"{\"proxy\":\"https://proxy.example\"}","key":""`, "https://new.example", "https://proxy.example"},
+				{`"base_url":"https://third.example"`, "https://third.example", "https://proxy.example"},
+				{`"base_url":"https://next.example","setting":"{\"proxy\":\"\"}"`, "https://next.example", ""},
+			} {
+				body := fmt.Sprintf(`{"id":%d,%s}`, ch.Id, tc.fields)
+				w := adminBoundaryRequest(t, common.RoleAdminUser, pat, "PUT", "/api/channel/", body, ch.Id, UpdateChannel)
+				require.Contains(t, w.Body.String(), `"success":true`)
+				require.NotContains(t, w.Body.String(), "stored-")
+				saved, err := model.GetChannelById(ch.Id, true)
+				require.NoError(t, err)
+				require.Equal(t, ch.Key, saved.Key)
+				require.Equal(t, tc.url, saved.GetBaseURL())
+				require.Equal(t, tc.proxy, saved.GetSetting().Proxy)
+			}
+			body := fmt.Sprintf(`{"id":%d,"base_url":"https://denied.example"}`, ch.Id)
+			if !pat {
+				require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionWrite: true}}))
+			}
+			w := adminBoundaryRequest(t, common.RoleAdminUser, pat, "PUT", "/api/channel/", body, ch.Id, func(c *gin.Context) {
+				if pat {
+					c.Set("access_token_scopes", []string{"channel:write"})
+				}
+				UpdateChannel(c)
+			})
+			require.Contains(t, w.Body.String(), `"success":false`)
+			saved, err := model.GetChannelById(ch.Id, true)
+			require.NoError(t, err)
+			require.Equal(t, "https://next.example", saved.GetBaseURL())
+			require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSensitiveWrite: true, authz.ActionWrite: true}}))
+		}
 	}
 }
 

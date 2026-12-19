@@ -88,15 +88,26 @@ afterEach(() => {
 async function renderChannelsPage(searchGate: () => Promise<void>) {
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/channel/search') {
-      await searchGate()
       return {
         data: {
           success: true,
-          data: { items: [channel('prod')], total: 1, type_counts: {} },
+          data: { items: [channel('by model')], total: 1 },
         },
       }
     }
     return { data: { success: true, data: ['vip'] } }
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/channel/search') {
+      await searchGate()
+      return {
+        data: {
+          success: true,
+          data: { items: [channel('prod')], total: 300, type_counts: {} },
+        },
+      }
+    }
+    throw new Error('Unexpected POST')
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -114,7 +125,7 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     ),
   })
   const initialEntry =
-    '/channels/?filter=prod&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
+    '/channels/?filter=prod&page=2&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([channelsRoute])]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
@@ -128,16 +139,20 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     </I18nextProvider>
   )
   expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
-  return get
+  return { post, get, router, client }
 }
 
 it('refetches the channel list with the current filters and marks Refresh busy while it runs', async () => {
   let gate = Promise.resolve()
-  const get = await renderChannelsPage(() => gate)
+  const { post, router } = await renderChannelsPage(() => gate)
   const searchCalls = () =>
-    get.mock.calls.filter(([url]) => url === '/api/channel/search')
+    post.mock.calls.filter(([url]) => url === '/api/channel/search')
   const refresh = screen.getByRole('button', { name: 'Refresh' })
   expect(searchCalls()).toHaveLength(1)
+  expect(router.state.location.href).not.toContain('filter=')
+  expect(searchCalls()[0][1]).toEqual({ keyword: 'prod' })
+  expect(searchCalls()[0][2]?.params).toMatchObject({ p: 2, group: 'vip' })
+  expect(searchCalls()[0][2]?.params).not.toHaveProperty('keyword')
   expect(refresh).toHaveAttribute('aria-busy', 'false')
 
   let release!: () => void
@@ -148,8 +163,57 @@ it('refetches the channel list with the current filters and marks Refresh busy w
   await userEvent.setup().keyboard('{Enter}')
 
   await waitFor(() => expect(searchCalls()).toHaveLength(2))
-  expect(searchCalls()[1][1]?.params).toEqual(searchCalls()[0][1]?.params)
+  expect(searchCalls()[1]).toEqual(searchCalls()[0])
   expect(refresh).toHaveAttribute('aria-busy', 'true')
   release()
   await waitFor(() => expect(refresh).toHaveAttribute('aria-busy', 'false'))
+})
+
+it('keeps keywords out of URLs and query keys, resets pagination and clears to model search', async () => {
+  const { post, get, router, client } = await renderChannelsPage(() =>
+    Promise.resolve()
+  )
+  const user = userEvent.setup()
+  const input = screen.getByDisplayValue('prod')
+  const keyword = 'sk-test-full-key'
+  await user.clear(input)
+  await user.type(input, keyword)
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/channel/search',
+      { keyword },
+      expect.objectContaining({
+        params: expect.objectContaining({ p: 1, model: 'gpt-4o' }),
+      })
+    )
+  )
+  expect(router.state.location.href).not.toContain(keyword)
+  expect(
+    JSON.stringify(
+      client
+        .getQueryCache()
+        .getAll()
+        .map((q) => q.queryKey)
+    )
+  ).not.toContain(keyword)
+  expect(JSON.stringify(get.mock.calls)).not.toContain(keyword)
+  expect(JSON.stringify(post.mock.calls.map((call) => call[2]))).not.toContain(
+    keyword
+  )
+  await user.clear(input)
+  await screen.findByText('by model')
+  expect(get).toHaveBeenCalledWith('/api/channel/search', {
+    params: expect.objectContaining({ p: 1, model: 'gpt-4o' }),
+  })
+})
+
+it('does not fall back to GET or show unfiltered rows if a legacy node lacks POST search', async () => {
+  const { post, get } = await renderChannelsPage(() => Promise.resolve())
+  post.mockResolvedValue({ data: '<html>old version</html>' })
+  await userEvent.setup().type(screen.getByDisplayValue('prod'), '2')
+  await screen.findByText('Failed to fetch channels. Please try again later')
+  expect(screen.queryByText('prod')).toBeNull()
+  expect(get.mock.calls.some(([url]) => url.startsWith('/api/channel'))).toBe(
+    false
+  )
 })

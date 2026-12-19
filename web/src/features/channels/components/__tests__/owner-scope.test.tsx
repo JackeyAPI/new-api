@@ -230,7 +230,7 @@ it.each(['table', 'card'])(
 it('tag search and disable carry the same owner even when unassigned is selected', async () => {
   localStorage.setItem('enable-tag-mode', 'true')
   const { user, get, post } = await mount(
-    '/channels/?owner_user_id=0&filter=channel'
+    '/channels/?owner_user_id=0&model=gpt'
   )
   await screen.findByText(/Tag：T6/)
   expect(get).toHaveBeenCalledWith(
